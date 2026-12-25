@@ -117,6 +117,46 @@ if(NEON_BUILD_TESTS)
     target_include_directories(neon_tests PRIVATE "${CMAKE_SOURCE_DIR}")
 endif()
 
+# ---- GPU Renderer 2.0 (Windows + OpenGL 3.3 HDR PBR) ---------------------------
+if(WIN32)
+    add_library(neon_gpu STATIC
+        gpu/gl33.cpp
+        gpu/renderer.cpp)
+    target_link_libraries(neon_gpu PUBLIC neon_engine opengl32 gdi32 user32)
+    target_include_directories(neon_gpu PUBLIC
+        "${CMAKE_SOURCE_DIR}/engine"
+        "${CMAKE_SOURCE_DIR}/gpu"
+        "${CMAKE_SOURCE_DIR}")
+endif()
+
+# ---- NEON: GRAND CITY open-world simulation & game -----------------------------
+add_library(neon_grand_city_sim STATIC game/grand_city/grand_city_sim.cpp)
+target_link_libraries(neon_grand_city_sim PUBLIC neon_engine)
+target_include_directories(neon_grand_city_sim PUBLIC
+    "${CMAKE_SOURCE_DIR}/engine"
+    "${CMAKE_SOURCE_DIR}")
+
+if(NEON_BUILD_TESTS)
+    target_link_libraries(neon_tests PRIVATE neon_grand_city_sim)
+    target_include_directories(neon_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+endif()
+
+if(WIN32)
+    add_executable(neon_grand_city
+        game/grand_city/main.cpp
+        game/grand_city/grand_city_view.cpp
+        game/grand_city/grand_city_audio.cpp)
+    target_link_libraries(neon_grand_city PRIVATE neon_grand_city_sim neon_gpu winmm opengl32 gdi32 user32)
+    target_include_directories(neon_grand_city PRIVATE
+        "${CMAKE_SOURCE_DIR}/engine"
+        "${CMAKE_SOURCE_DIR}/gpu"
+        "${CMAKE_SOURCE_DIR}")
+    if(NEON_BUILD_TESTS)
+        add_test(NAME neon_grand_city_selftest COMMAND neon_grand_city --selftest)
+        set_tests_properties(neon_grand_city_selftest PROPERTIES PASS_REGULAR_EXPRESSION "\"passed\": true")
+    endif()
+endif()
+
 # ---- Playable game: NEON: NIGHT RUN (Windows + OpenGL 3.3) ---------------------
 if(WIN32)
     add_executable(neon_night_run

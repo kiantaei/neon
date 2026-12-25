@@ -4,6 +4,7 @@
 #include "render/glb_io.h"
 
 #include "core/platform/fs.h"
+#include "render/png_writer.h"
 #include "serialization/json.h"
 #include "stb_image.h"
 
@@ -273,6 +274,8 @@ private:
     std::vector<Material> materials_;
     std::vector<int> material_base_texture_index_; // image index per material (-1 if none)
     std::vector<int> material_emissive_texture_index_;
+    std::vector<int> material_normal_texture_index_;
+    std::vector<f32> material_normal_scale_;
     std::vector<GlbTexture> decoded_images_; // lazily filled cache keyed by image index
     std::vector<bool> image_decoded_;
 
@@ -313,6 +316,24 @@ private:
                     em_img = textures[static_cast<usize>(et)]["source"].as_int(-1);
             }
             material_emissive_texture_index_.push_back(em_img);
+            int nrm_img = -1;
+            if (m["normalTexture"].is_object()) {
+                const int nt = m["normalTexture"]["index"].as_int(-1);
+                const auto& textures = root_["textures"];
+                if (textures.is_array() && nt >= 0 && static_cast<usize>(nt) < textures.size())
+                    nrm_img = textures[static_cast<usize>(nt)]["source"].as_int(-1);
+            }
+            material_normal_texture_index_.push_back(nrm_img);
+            material_normal_scale_.push_back(m["normalTexture"].is_object()
+                ? static_cast<f32>(m["normalTexture"]["scale"].as_number(1.0)) : 1.0f);
+            // KHR_materials_emissive_strength: boost HDR emission above 1.0.
+            if (m["extensions"].is_object() &&
+                m["extensions"]["KHR_materials_emissive_strength"].is_object()) {
+                const f32 strength = static_cast<f32>(
+                    m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_number(1.0));
+                mat.emission = mat.emission * strength;
+                materials_.back().emission = mat.emission;
+            }
         }
     }
 
@@ -354,6 +375,18 @@ private:
         static const GlbTexture empty;
         if (mat_index < 0 || static_cast<usize>(mat_index) >= material_emissive_texture_index_.size()) return empty;
         const int img_idx = material_emissive_texture_index_[static_cast<usize>(mat_index)];
+        if (img_idx < 0 || static_cast<usize>(img_idx) >= decoded_images_.size()) return empty;
+        if (!image_decoded_[static_cast<usize>(img_idx)]) {
+            image_decoded_[static_cast<usize>(img_idx)] = true;
+            decode_image_into(img_idx, decoded_images_[static_cast<usize>(img_idx)]);
+        }
+        return decoded_images_[static_cast<usize>(img_idx)];
+    }
+
+    const GlbTexture& material_normal_texture(int mat_index) {
+        static const GlbTexture empty;
+        if (mat_index < 0 || static_cast<usize>(mat_index) >= material_normal_texture_index_.size()) return empty;
+        const int img_idx = material_normal_texture_index_[static_cast<usize>(mat_index)];
         if (img_idx < 0 || static_cast<usize>(img_idx) >= decoded_images_.size()) return empty;
         if (!image_decoded_[static_cast<usize>(img_idx)]) {
             image_decoded_[static_cast<usize>(img_idx)] = true;
@@ -665,6 +698,9 @@ private:
             const int mat_i = prim["material"].as_int(-1);
             entry.base_color_texture = material_texture(mat_i);
             entry.emissive_texture = material_emissive_texture(mat_i);
+            entry.normal_texture = material_normal_texture(mat_i);
+            if (mat_i >= 0 && static_cast<usize>(mat_i) < material_normal_scale_.size())
+                entry.normal_scale = material_normal_scale_[static_cast<usize>(mat_i)];
             if (entry.emissive_texture.valid()) entry.material.emission = mat.emission;
             if (!entry.emissive_texture.valid()) { /* emissive factor alone is fine */ }
             out_.meshes.push_back(std::move(entry));
@@ -734,7 +770,10 @@ bool encode_glb(const GlbDocument& doc, std::vector<u8>& out, std::string* error
         json::Value meshes(json::Type::Array);
         json::Value nodes(json::Type::Array);
         json::Value materials(json::Type::Array);
+        json::Value images(json::Type::Array);
+        json::Value textures(json::Type::Array);
         json::Value scene_nodes(json::Type::Array);
+        bool needs_emissive_strength = false;
 
         auto add_view = [&](const u8* data, usize size, u32 target) -> int {
             pad4(bin);
@@ -742,9 +781,32 @@ bool encode_glb(const GlbDocument& doc, std::vector<u8>& out, std::string* error
             views[static_cast<usize>(index)]["buffer"] = json::Value(0);
             views[static_cast<usize>(index)]["byteOffset"] = json::Value(static_cast<int64_t>(bin.size()));
             views[static_cast<usize>(index)]["byteLength"] = json::Value(static_cast<int64_t>(size));
-            views[static_cast<usize>(index)]["target"] = json::Value(static_cast<int>(target));
+            if (target != 0) views[static_cast<usize>(index)]["target"] = json::Value(static_cast<int>(target));
             bin.insert(bin.end(), data, data + size);
             return index;
+        };
+
+        // Encode a GlbTexture as an embedded PNG image + sampler + texture, deduplicated.
+        struct TexRef { int texture = -1; };
+        std::unordered_map<const GlbTexture*, TexRef> tex_cache;
+        auto add_texture = [&](const GlbTexture& tex) -> int {
+            if (!tex.valid()) return -1;
+            const auto found = tex_cache.find(&tex);
+            if (found != tex_cache.end()) return found->second.texture;
+            std::string png_error;
+            std::vector<u8> png = encode_png(tex.width, tex.height, tex.rgba, &png_error);
+            if (png.empty()) {
+                throw GlbError("failed to encode texture PNG: " + png_error);
+            }
+            const int bv = add_view(png.data(), png.size(), 0);
+            const int img_index = static_cast<int>(images.size());
+            images[static_cast<usize>(img_index)]["bufferView"] = json::Value(bv);
+            images[static_cast<usize>(img_index)]["mimeType"] = json::Value("image/png");
+            const int tex_index = static_cast<int>(textures.size());
+            textures[static_cast<usize>(tex_index)]["sampler"] = json::Value(0); // shared repeat sampler
+            textures[static_cast<usize>(tex_index)]["source"] = json::Value(img_index);
+            tex_cache[&tex] = TexRef{tex_index};
+            return tex_index;
         };
         auto add_accessor = [&](int view, u32 count, u32 component_type,
                                 const std::string& type, const std::vector<f32>* minv = nullptr,
@@ -819,6 +881,40 @@ bool encode_glb(const GlbDocument& doc, std::vector<u8>& out, std::string* error
                 json::Value(static_cast<double>(mat.emission[k]));
             mj["doubleSided"] = json::Value(mesh.double_sided);
 
+            const GlbMesh& gm = doc.meshes[m];
+            const int bc_tex = add_texture(gm.base_color_texture);
+            if (bc_tex >= 0) {
+                mj["pbrMetallicRoughness"]["baseColorTexture"]["index"] = json::Value(bc_tex);
+                // Neutral base color factor so the image shows its own colors.
+                if (mat.albedo == math::Vec3(1.0f, 1.0f, 1.0f)) {
+                    for (int k = 0; k < 3; ++k)
+                        mj["pbrMetallicRoughness"]["baseColorFactor"][static_cast<usize>(k)] = json::Value(1.0);
+                }
+            }
+            const int em_tex = add_texture(gm.emissive_texture);
+            if (em_tex >= 0) {
+                mj["emissiveTexture"]["index"] = json::Value(em_tex);
+                const f32 em_len = std::max({mat.emission.x, mat.emission.y, mat.emission.z});
+                if (em_len < 1e-4f) {
+                    for (int k = 0; k < 3; ++k)
+                        mj["emissiveFactor"][static_cast<usize>(k)] = json::Value(1.0);
+                }
+            }
+            const int nrm_tex = add_texture(gm.normal_texture);
+            if (nrm_tex >= 0) {
+                mj["normalTexture"]["index"] = json::Value(nrm_tex);
+                mj["normalTexture"]["scale"] = json::Value(static_cast<double>(gm.normal_scale));
+            }
+            const f32 max_em = std::max({mat.emission.x, mat.emission.y, mat.emission.z});
+            if (max_em > 1.0f) {
+                needs_emissive_strength = true;
+                mj["emissiveFactor"][static_cast<usize>(0)] = json::Value(static_cast<double>(mat.emission.x / max_em));
+                mj["emissiveFactor"][static_cast<usize>(1)] = json::Value(static_cast<double>(mat.emission.y / max_em));
+                mj["emissiveFactor"][static_cast<usize>(2)] = json::Value(static_cast<double>(mat.emission.z / max_em));
+                mj["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] =
+                    json::Value(static_cast<double>(max_em));
+            }
+
             const int mesh_index = static_cast<int>(meshes.size());
             json::Value& mdef = meshes[static_cast<usize>(mesh_index)];
             mdef["name"] = json::Value(doc.meshes[m].name);
@@ -835,12 +931,34 @@ bool encode_glb(const GlbDocument& doc, std::vector<u8>& out, std::string* error
             const int node_index = static_cast<int>(nodes.size());
             nodes[static_cast<usize>(node_index)]["name"] = json::Value(doc.meshes[m].name);
             nodes[static_cast<usize>(node_index)]["mesh"] = json::Value(mesh_index);
+            const math::Mat4 ident = math::Mat4::identity();
+            bool non_identity = false;
+            for (int k = 0; k < 16; ++k) if (std::abs(mesh.transform.m[k] - ident.m[k]) > 1e-7f) non_identity = true;
+            if (non_identity) {
+                json::Value mat_arr(json::Type::Array);
+                for (int k = 0; k < 16; ++k) mat_arr.push_back(json::Value(static_cast<double>(mesh.transform.m[k])));
+                nodes[static_cast<usize>(node_index)]["matrix"] = mat_arr;
+            }
             scene_nodes.push_back(json::Value(node_index));
         }
 
         if (scene_nodes.empty()) {
             if (error) *error = "GLB document has no renderable meshes";
             return false;
+        }
+        if (textures.size() > 0) {
+            json::Value samplers(json::Type::Array);
+            samplers[0]["magFilter"] = json::Value(9729); // LINEAR
+            samplers[0]["minFilter"] = json::Value(9987); // LINEAR_MIPMAP_LINEAR
+            samplers[0]["wrapS"] = json::Value(10497);    // REPEAT
+            samplers[0]["wrapT"] = json::Value(10497);
+            root["samplers"] = samplers;
+            root["images"] = images;
+            root["textures"] = textures;
+        }
+        if (needs_emissive_strength) {
+            root["extensionsUsed"] = json::Value(json::Type::Array);
+            root["extensionsUsed"].push_back(json::Value("KHR_materials_emissive_strength"));
         }
         pad4(bin);
         root["scene"] = json::Value(0);

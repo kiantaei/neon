@@ -40,6 +40,23 @@ AAA engine or a graphics/physics/audio product.
   [docs/AGENTS.md](docs/AGENTS.md).
 - `neon` CLI, CMake presets, Catch2 tests, and a CPU `EngineValidation` sample.
 
+## License and usage terms
+
+NEON Engine uses a **dual free-personal / paid-commercial license** (see
+[`LICENSE`](LICENSE)):
+
+- **Personal users — FREE.** If you are an individual person, you can download,
+  use, modify, and build your own personal projects with NEON **free of charge**
+  and without problems or issues. Hobby projects, learning, schoolwork, mods,
+  prototypes, and personal creations are all welcome at no cost.
+- **Businesses and commercial use — PAID LICENSE REQUIRED.** Companies, studios,
+  and other commercial entities (or anyone using NEON for paid commercial work,
+  revenue-generating products, or client projects on behalf of a business)
+  **must purchase a commercial license** from the copyright holders. Do not use
+  NEON commercially without a paid commercial license agreement.
+- **Third-party components** (Catch2, stb, Python/Qt packages, imported Khronos
+  sample assets, etc.) stay under their own original licenses.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
 [docs/CLI.md](docs/CLI.md) for the command reference.
 

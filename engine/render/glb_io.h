@@ -34,6 +34,8 @@ struct GlbMesh {
     std::string name;
     GlbTexture base_color_texture; // embedded baseColor image (if present)
     GlbTexture emissive_texture;   // embedded emissive image (if present)
+    GlbTexture normal_texture;     // embedded tangent-space normal image (if present)
+    f32 normal_scale = 1.0f;
 };
 
 struct GlbDocument {

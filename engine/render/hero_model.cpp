@@ -61,10 +61,11 @@ struct Builder {
                                  {tx, y1, z_center + tz}, {-tx, y1, z_center + tz}};
         for (int i = 0; i < 4; ++i) {
             const int j = (i + 1) % 4;
-            add_quad(b[i], b[j], t[j], t[i]);
+            // Outward-facing winding for b = (-,-z),(+x,-z),(+x,+z),(-x,+z) perimeter.
+            add_quad(b[j], b[i], t[i], t[j]);
         }
-        add_quad(t[0], t[1], t[2], t[3]);
-        add_quad(b[3], b[2], b[1], b[0]);
+        add_quad(t[0], t[3], t[2], t[1]);
+        add_quad(b[0], b[1], b[2], b[3]);
     }
 
     // Wheel / cylinder along X axis with `segments` sides and closed caps.

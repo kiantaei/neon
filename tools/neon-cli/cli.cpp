@@ -17,6 +17,7 @@
 #include "render/renderer.h"
 #include "render/glb_io.h"
 #include "render/hero_model.h"
+#include "render/city_models.h"
 #include "profiling/profiler.h"
 #include "serialization/json.h"
 #include "scene/scene.h"
@@ -104,7 +105,7 @@ void print_help() {
               << "  ai profile [--json]         Benchmark A* queries and crowd steering\n"
               << "  render <scene.json> [--out f.png] [--width N] [--height N] [--samples N] [--json]\n"
               << "                            Ray-trace a render scene or neon.scene (CPU)\n"
-              << "  model create|info|import  Create (procedural), inspect, or import OBJ models\n"
+              << "  model create|info|import|city-pack  Create/import models or export city GLB pack\n"
               << "  dashboard [--json]        Open the interactive editor-style dashboard\n"
               << "  test [--all]              Run the complete Catch2 suite\n"
               << "  -h, --help                Show this help\n";
@@ -1034,7 +1035,8 @@ int model_command(const std::vector<std::string>& args) {
         "usage: neon model create <shape|interceptor|runner> <out.obj|out.glb> [--size S] [--height H] "
         "[--segments N] [--rings N] [--seed N] [--style hills|mountains|dunes|islands] [--json]\n"
         "       neon model info <file.obj|file.glb> [--json]\n"
-        "       neon model import <source.obj|source.glb> <dest.obj|dest.glb> [--json]";
+        "       neon model import <source.obj|source.glb> <dest.obj|dest.glb> [--json]\n"
+        "       neon model city-pack <out-dir> [--json]";
     if (args.size() < 2) return option_error(usage);
     const std::string& op = args[1];
     bool json_output = false;
@@ -1065,6 +1067,28 @@ int model_command(const std::vector<std::string>& args) {
         const std::string ext = fs::ext(p);
         return ext == ".glb" || ext == ".GLB";
     };
+
+    if (op == "city-pack") {
+        if (positional.size() != 1) return option_error(usage);
+        const std::vector<std::string> written = render::export_city_model_library(positional[0], &error);
+        if (written.empty()) {
+            std::cerr << "neon: " << (error.empty() ? "city model export failed" : error) << '\n';
+            return 1;
+        }
+        if (json_output) {
+            json::Value root(json::Type::Object);
+            root["ok"] = json::Value(true);
+            root["directory"] = json::Value(positional[0]);
+            root["count"] = json::Value(static_cast<int64_t>(written.size()));
+            root["files"] = json::Value(json::Type::Array);
+            for (const auto& f : written) root["files"].push_back(json::Value(f));
+            std::cout << json::stringify(root, 2) << '\n';
+        } else {
+            std::cout << "Exported " << written.size() << " city GLB models to " << positional[0] << '\n';
+            for (const auto& f : written) std::cout << "  " << f << '\n';
+        }
+        return 0;
+    }
 
     if (op == "create") {
         if (positional.size() != 2) return option_error(usage);

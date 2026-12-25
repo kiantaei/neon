@@ -1,21 +1,54 @@
-MIT License
+NEON ENGINE LICENSE — PERSONAL USE FREE, COMMERCIAL USE PAID
+Version 1.0 (2026)
+Copyright (c) 2026 NEON Engine contributors. All rights reserved.
 
-Copyright (c) 2026 NEON Engine contributors
+1. DEFINITIONS
+   "Software" means the NEON Engine source code, binaries, tools, game code,
+   procedural models/textures, documentation, and associated files in this
+   repository, excluding third-party components listed in Section 5.
+   "Personal Use" means use by an individual person for their own non-commercial
+   learning, hobby, evaluation, modding, or personal projects, and non-revenue
+   educational or academic use by students and educators.
+   "Commercial Use" means any use by or for a business, company, studio,
+   organization, government body, or commercial entity (including nonprofits
+   using the Software operationally), or any use intended for commercial
+   advantage, monetary compensation, revenue generation, paid client work,
+   commercial products/services, or paid distribution (excluding monetized
+   personal content such as an individual's own gameplay videos/streams unless
+   produced on behalf of a business).
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+2. PERSONAL USE — FREE OF CHARGE
+   Permission is granted, free of charge, to any individual person to download,
+   use, copy, modify, and run the Software for Personal Use, and to create,
+   publish, and share their own personal projects made with the Software, at no
+   cost and without royalty payments to the copyright holders, provided that:
+     a) this license and copyright notice are kept with copies of the Software;
+     b) the Software itself is not sold, sublicensed, or relicensed as a
+        standalone engine, asset pack, or competing commercial product;
+     c) modifications made for Personal Use are shared (if distributed) under
+        these same terms.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+3. BUSINESS AND COMMERCIAL USE — PAID LICENSE REQUIRED
+   Any Commercial Use is NOT permitted under the free grant in Section 2.
+   Businesses, companies, studios, and other commercial entities must purchase
+   a separate written Commercial License from the copyright holders before
+   using, testing-in-production, integrating, or distributing the Software.
+   Commercial license terms and fees are agreed per customer/project by
+   contacting the copyright holders / repository owner. Until a paid Commercial
+   License is granted in writing, all Commercial Use is prohibited.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+4. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+5. THIRD-PARTY COMPONENTS
+   Third-party libraries, assets, and tools included or referenced by this
+   repository (including Catch2 under third_party/catch2 and stb headers under
+   third_party/stb, Python/Qt packages used by the optional editor, and any
+   imported sample models such as Khronos glTF sample assets) remain governed
+   by their own respective licenses, which are not modified by this license.

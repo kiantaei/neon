@@ -84,10 +84,14 @@ TEST_CASE("Render scene JSON can reference GLB models directly", "[glb]") {
     render::RenderScene scene;
     std::string error;
     REQUIRE(render::load_render_scene(doc, scene, &error));
-    REQUIRE(scene.meshes.size() == 1);
-    REQUIRE(scene.materials.size() == 1);
-    REQUIRE(scene.meshes[0].indices.size() > 1800);
+    REQUIRE(scene.meshes.size() == 7);   // per-primitive materials preserved
+    REQUIRE(scene.materials.size() == 7);
+    usize total_indices = 0;
+    for (const auto& m : scene.meshes) total_indices += m.indices.size();
+    REQUIRE(total_indices > 1800);
     REQUIRE(scene.materials[0].metallic > 0.5f);
+    // Glass cabin (submesh 1) has low roughness and dark albedo, distinct from body paint.
+    REQUIRE(scene.materials[1].roughness < scene.materials[0].roughness);
 }
 
 TEST_CASE("GLB loader decodes embedded baseColor textures from online models", "[glb]") {

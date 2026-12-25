@@ -6,6 +6,7 @@
 #include "render/renderer.h"
 #include "render/primitives.h"
 #include "render/glb_io.h"
+#include "core/math/quat.h"
 
 #include "core/platform/fs.h"
 
@@ -32,12 +33,44 @@ math::Mat4 transform_from_json(const json::Value& value) {
     const math::Vec3 translation = vec3_from_json(value["position"], math::Vec3(0, 0, 0));
     const math::Vec3 scale = vec3_from_json(value["scale"], math::Vec3(1, 1, 1));
     math::Mat4 transform = math::Mat4::translation(translation) * math::Mat4::scaling(scale);
+    if (value.contains("rotation")) {
+        const auto& r = value["rotation"];
+        if (r.is_array() && r.size() == 4) {
+            math::Quat q(static_cast<f32>(r[0].as_number(0.0)), static_cast<f32>(r[1].as_number(0.0)),
+                         static_cast<f32>(r[2].as_number(0.0)), static_cast<f32>(r[3].as_number(1.0)));
+            const f32 len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            if (len > 1e-6f) {
+                q = math::Quat(q.x / len, q.y / len, q.z / len, q.w / len);
+                transform = transform * q.to_matrix();
+            }
+        }
+    }
     if (value.contains("rotation_deg")) {
         const math::Vec3 rotation = vec3_from_json(value["rotation_deg"], math::Vec3(0, 0, 0));
         transform = transform * math::Mat4::rotation_euler(
             rotation.x * DEG2RAD, rotation.y * DEG2RAD, rotation.z * DEG2RAD);
     }
     return transform;
+}
+
+// Average sRGB-weighted color of an image texture (used by CPU ray tracing when
+// a submesh's appearance comes from a baseColor texture rather than a factor).
+math::Vec3 texture_average_color(const GlbTexture& tex) {
+    if (!tex.valid()) return math::Vec3(1.0f, 1.0f, 1.0f);
+    double r = 0.0, g = 0.0, b = 0.0;
+    const usize n = static_cast<usize>(tex.width) * tex.height;
+    // Subsample very large images for speed while staying deterministic.
+    const usize stride = n > 65536 ? n / 65536 : 1;
+    usize count = 0;
+    for (usize i = 0; i < n; i += stride) {
+        r += tex.rgba[i * 4 + 0] / 255.0;
+        g += tex.rgba[i * 4 + 1] / 255.0;
+        b += tex.rgba[i * 4 + 2] / 255.0;
+        ++count;
+    }
+    if (!count) return math::Vec3(1.0f, 1.0f, 1.0f);
+    auto to_linear = [](double s) { return static_cast<f32>(std::pow(s, 2.2)); };
+    return math::Vec3(to_linear(r / count), to_linear(g / count), to_linear(b / count));
 }
 
 Material material_from_json(const json::Value& value) {
@@ -178,7 +211,9 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
         if (error) *error = "render scene must be a JSON object";
         return false;
     }
-    scene.settings = RenderSettings::from_json(root["settings"], error);
+    const json::Value settings_json = root["settings"].is_object()
+        ? root["settings"] : json::Value(json::Type::Object);
+    scene.settings = RenderSettings::from_json(settings_json, error);
     if (error && !error->empty()) return false;
 
     if (root.contains("camera")) {
@@ -255,23 +290,24 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
                 if (error) *error = "GLB has no renderable geometry: " + glb_path;
                 return false;
             }
-            // Flatten all primitives into a single mesh, preserving per-primitive
-            // material by using the first primitive's material for the entry.
+            // Keep one render mesh per GLB primitive so multi-material models
+            // (car paint, glass, tires, headlights, neon) render with their own
+            // materials instead of collapsing into the first submesh material.
             const math::Mat4 extra_transform = transform_from_json(entry["transform"]);
             for (const auto& item : doc.meshes) {
-                const u32 base = static_cast<u32>(mesh.vertices.size());
-                for (const Vertex& v : item.mesh.vertices) {
-                    Vertex copy = v;
-                    copy.position = extra_transform.transform_point(v.position);
-                    copy.normal = extra_transform.transform_dir(v.normal).normalized();
-                    mesh.vertices.push_back(copy);
-                }
-                for (u32 idx : item.mesh.indices) mesh.indices.push_back(base + idx);
-                mesh.double_sided = mesh.double_sided || item.mesh.double_sided;
+                Mesh sub;
+                sub.vertices = item.mesh.vertices;
+                sub.indices = item.mesh.indices;
+                sub.transform = extra_transform * item.mesh.transform;
+                sub.double_sided = item.mesh.double_sided ||
+                                   (entry["double_sided"].is_bool() && entry["double_sided"].as_bool());
+                Material mat = entry.contains("material")
+                    ? material_from_json(entry["material"]) : item.material;
+                if (!entry.contains("material") && item.base_color_texture.valid())
+                    mat.albedo = mat.albedo * texture_average_color(item.base_color_texture);
+                scene.meshes.push_back(std::move(sub));
+                scene.materials.push_back(mat);
             }
-            scene.materials.push_back(entry.contains("material")
-                ? material_from_json(entry["material"]) : doc.meshes[0].material);
-            scene.meshes.push_back(std::move(mesh));
             continue;
         } else {
             const std::string shape = entry["shape"].as_string("box");
