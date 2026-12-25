@@ -35,6 +35,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -176,21 +178,16 @@ jobs:
           PY
           ls -lh "${{ matrix.bundle_zip }}"
 
-      - name: Report engine diagnostics
+      - name: Publish build diagnostics
         if: failure()
         shell: bash
-        run: |
-          set +e
-          PY=$(command -v python3 || command -v python)
-          "$PY" .github/scripts/report-errors.py --limit 10 --prefix cmake-
-
-      - name: Report Rust diagnostics
-        if: failure()
-        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           PY=$(command -v python3 || command -v python)
           "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
+          bash .github/scripts/publish-diagnostics.sh 160
 
       - name: Upload the platform archive
         uses: actions/upload-artifact@v4

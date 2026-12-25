@@ -25,6 +25,8 @@ jobs:
   core:
     name: Rust core, MCP server and packager
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -81,10 +83,13 @@ jobs:
           PY
           cargo run --quiet -p neon-mcp -- --call project_info --arguments '{}'
 
-      - name: Report Rust diagnostics
+      - name: Publish build diagnostics
         if: failure()
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           PY=$(command -v python3 || command -v python)
           "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
+          bash .github/scripts/publish-diagnostics.sh 120
