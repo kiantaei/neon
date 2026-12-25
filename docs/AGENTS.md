@@ -1,12 +1,14 @@
 # Connecting AI agents to NEON (MCP)
 
-`neon-mcp` is a Model Context Protocol server. It gives an AI agent tools to create
-scenes, add and move entities, validate edits, run profiles, and run the test suite,
-all through the real `neon` engine CLI. Edits are atomic: the engine validates a new
-scene before it replaces the file, so a bad edit never corrupts your scene.
+`neon-mcp` is a Model Context Protocol server written in Rust. It gives an AI agent
+tools to create scenes, add and move entities, validate edits, run profiles, and run
+the test suite, all through the real `neon` engine CLI. Edits are atomic: the engine
+validates a new scene before it replaces the file, so a bad edit never corrupts your
+scene.
 
-The open NEON editor reloads a scene when an agent changes it on disk, so you can watch
-an agent's edits appear in the 3D view.
+The NEON IDE (`neon-editor`, a GPUI application) reloads a scene when an agent changes
+it on disk, so you can watch an agent's edits appear in the 3D view as they happen.
+The IDE's MCP panel can also write the `.mcp.json` shown below for you.
 
 ## 1. Know your two paths
 
@@ -21,7 +23,9 @@ the editor shows what the agent writes.
 ## 2. Pick an executable
 
 - **Release bundle:** `neon-mcp` (Linux) or `neon-mcp.exe` (Windows), next to `neon`.
-- **From source:** `python tools/neon-mcp/server.py` with `pip install -r tools/neon-mcp/requirements.txt`.
+- **From source:** `cargo build --release -p neon-mcp` (the binary lands in
+  `target/release/`). A Python reference server still exists in
+  `tools/neon-mcp/server.py`, but it is no longer shipped.
 
 Examples below use `/abs/path/neon-mcp`. On Windows use `C:\\path\\to\\neon-mcp.exe`.
 
