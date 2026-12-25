@@ -285,7 +285,8 @@ impl TextBuffer {
             return;
         }
         self.checkpoint();
-        let mut parts = text.replace("\r\n", "\n").split('\n');
+        let normalised = text.replace("\r\n", "\n");
+        let mut parts = normalised.split('\n');
         if let Some(first) = parts.next() {
             let row = self.cursor.row;
             let col = self.cursor.col;

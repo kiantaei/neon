@@ -187,7 +187,7 @@ jobs:
           set +e
           PY=$(command -v python3 || command -v python)
           "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
-          bash .github/scripts/publish-diagnostics.sh 160
+          bash .github/scripts/publish-diagnostics.sh 45000
 
       - name: Upload the platform archive
         uses: actions/upload-artifact@v4
