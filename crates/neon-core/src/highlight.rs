@@ -329,7 +329,7 @@ impl Highlighter {
         let mut tokens = Vec::new();
         let trimmed = text.trim_start();
         let offset = text.len() - trimmed.len();
-        if words_start_with(trimmed, '#') || (self.language == Language::CMake && trimmed.starts_with('#')) {
+        if trimmed.starts_with('#') {
             tokens.push(Token::new(offset, text.len(), TokenKind::Comment));
             return tokens;
         }
@@ -393,10 +393,6 @@ impl Highlighter {
         }
         merge(tokens)
     }
-}
-
-fn words_start_with(text: &str, prefix: &str) -> bool {
-    text.starts_with(prefix)
 }
 
 fn is_ident_start(byte: u8) -> bool {

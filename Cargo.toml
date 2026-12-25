@@ -12,10 +12,8 @@ default-members = ["crates/neon-core", "crates/neon-editor", "crates/neon-mcp"]
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
-authors = ["NEON Engine contributors"]
 license-file = "LICENSE"
 repository = "https://github.com/kiantaei/neon"
-homepage = "https://github.com/kiantaei/neon"
 
 [workspace.dependencies]
 neon-core = { path = "crates/neon-core", version = "0.2.0" }
