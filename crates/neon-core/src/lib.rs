@@ -11,11 +11,16 @@
 
 pub mod buffer;
 pub mod commands;
+pub mod debug;
+pub mod game;
 pub mod highlight;
 pub mod json;
 pub mod mcp;
+pub mod mesh;
+pub mod model;
 pub mod process;
 pub mod project;
+pub mod render;
 pub mod scene;
 pub mod theme;
 pub mod viewport;
@@ -23,6 +28,7 @@ pub mod zip;
 
 pub use json::Json;
 pub use mcp::McpServer;
+pub use model::ModelDocument;
 pub use project::Project;
 pub use scene::{Entity, Scene, Transform};
 pub use theme::Theme;
