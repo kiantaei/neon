@@ -108,8 +108,16 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
+    /// Wraps a tool payload. Tools may return `ok: false` together with a
+    /// diagnosis instead of an error (for example when the engine refuses an
+    /// edit and the file is deliberately left untouched); that must reach the
+    /// caller as a failed call, not as a success.
     fn success(payload: Json) -> Self {
-        Self { ok: true, payload }
+        let ok = payload
+            .get("ok")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        Self { ok, payload }
     }
 
     fn failure(message: impl Into<String>) -> Self {

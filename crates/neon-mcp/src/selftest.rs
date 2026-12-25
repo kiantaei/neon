@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use neon_core::json::Json;
-use neon_core::mcp::McpServer;
+use neon_core::mcp::{McpServer, ToolOutcome};
 use neon_core::scene::Scene;
 use neon_core::Project;
 
@@ -108,7 +108,7 @@ pub fn run() -> ExitCode {
     checks.push((
         "scene_create".to_string(),
         created.ok,
-        "scene document created".to_string(),
+        describe(&created, "scene document created"),
     ));
 
     let added = server.call_tool(
@@ -126,17 +126,26 @@ pub fn run() -> ExitCode {
             ),
         ]),
     );
+    // The engine's `scene create` seeds a "root" entity, so never assume the
+    // first numeric handle: use the one the tool reports.
+    let handle = added
+        .payload
+        .get("entity")
+        .and_then(|entity| entity.get("handle"))
+        .and_then(Json::as_str)
+        .unwrap_or("1")
+        .to_string();
     checks.push((
         "scene_add_entity".to_string(),
         added.ok,
-        "entity added to the open scene".to_string(),
+        describe(&added, "entity added to the open scene"),
     ));
 
     let moved = server.call_tool(
         "scene_set_entity_transform",
         &Json::obj([
             ("path", Json::from("assets/selftest.scene.json")),
-            ("handle", Json::from("1")),
+            ("handle", Json::from(handle.as_str())),
             (
                 "position",
                 Json::Array(vec![
@@ -150,7 +159,7 @@ pub fn run() -> ExitCode {
     checks.push((
         "scene_set_entity_transform".to_string(),
         moved.ok,
-        "transform updated".to_string(),
+        describe(&moved, &format!("transform updated for handle {handle}")),
     ));
 
     let document = project.root().join("assets/selftest.scene.json");
@@ -158,9 +167,12 @@ pub fn run() -> ExitCode {
     let persisted = reloaded
         .as_ref()
         .map(|scene| {
-            scene.entities.len() == 1
-                && scene.entities[0].name == "Cube"
-                && scene.entities[0].transform.position == [4.0, 0.0, -2.0]
+            scene
+                .entities
+                .iter()
+                .any(|entity| {
+                    entity.name == "Cube" && entity.transform.position == [4.0, 0.0, -2.0]
+                })
         })
         .unwrap_or(false);
     checks.push((
@@ -202,7 +214,7 @@ pub fn run() -> ExitCode {
     checks.push((
         "scene_validate".to_string(),
         validated.ok,
-        "engine (or local fallback) validated the scene".to_string(),
+        describe(&validated, "engine (or local fallback) validated the scene"),
     ));
 
     // 8. the tool-call envelope carries text content.
@@ -258,6 +270,30 @@ pub fn run() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Reports the tool payload when a call failed, so the CI log names the real
+/// reason instead of only the check that noticed it.
+fn describe(outcome: &ToolOutcome, success: &str) -> String {
+    if outcome.ok {
+        return success.to_string();
+    }
+    let mut detail = outcome
+        .payload
+        .get("error")
+        .and_then(Json::as_str)
+        .map(|text| text.to_string())
+        .unwrap_or_else(|| outcome.text());
+    for key in ["validation", "problems"] {
+        if let Some(value) = outcome.payload.get(key) {
+            detail.push_str(&format!(" | {key}: {}", value.to_pretty_string()));
+        }
+    }
+    let mut trimmed: String = detail.chars().take(500).collect();
+    if detail.chars().count() > 500 {
+        trimmed.push('\u{2026}');
+    }
+    trimmed
 }
 
 fn request(id: i64, method: &str, params: Json) -> Json {

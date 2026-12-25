@@ -52,7 +52,8 @@ START = re.compile(
     r"thread '.*' panicked|test result: FAILED|failures:|---- |"
     r"\s*left:|\s*right:|assertion|undefined reference|collect2: error|"
     r"error C\d{4}|error LNK\d{4}|LNK\d{4}|"
-    r"\s*[A-Za-z]:\\.*: (error|fatal error) |\s*\d+>.*error )"
+    r"\s*[A-Za-z]:\\.*: (error|fatal error) |\s*\d+>.*error |"
+    r"\s*\"ok\": false|\s*\"passed\": false|failed to )"
 )
 
 CONTEXT = 5
@@ -98,7 +99,12 @@ for path in logs_by_recency():
             previous = index
 
     if not picked:
-        continue
+        # Small logs (self-test reports, packaging output) have no compiler
+        # diagnostics but their tail is exactly what explains the failure.
+        body = [line for line in lines if line.strip()]
+        if len(body) > 400 or not body:
+            continue
+        picked = body[-30:]
 
     block: list[str] = []
     size = 0
