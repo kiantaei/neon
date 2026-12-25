@@ -31,10 +31,12 @@ use neon_core::process::{self, Job, LogLine, Stream};
 use neon_core::project::{FileEntry, Project};
 use neon_core::scene::{Scene, Transform};
 use neon_core::theme::{Metrics, Theme, MONO_FAMILY};
+use neon_core::mesh::PrimitiveKind;
 use neon_core::viewport::Camera;
 use neon_core::VERSION;
 
 use crate::panels::code::{self as code_panel, CodePaint, CodeRow};
+use crate::studio::Studio;
 use crate::panels::viewport::{self as viewport_panel, ViewportPaint};
 
 /// The center pane currently shown.
@@ -46,6 +48,8 @@ pub enum Pane {
     Viewport,
     /// MCP tooling panel.
     Mcp,
+    /// Studio: modelling, play mode and the debug log.
+    Studio,
 }
 
 /// Everything a click (or key) can trigger.
@@ -62,6 +66,10 @@ enum Action {
     SetPane(Pane),
     NudgePosition { axis: usize, delta: f32 },
     NudgeScale { axis: usize, delta: f32 },
+    /// Adds a primitive kind (indexed by `PrimitiveKind::ALL`) to the model.
+    StudioPrimitive(usize),
+    /// Selects a model node by index.
+    StudioSelect(usize),
 }
 
 /// One open editor tab.
@@ -167,6 +175,8 @@ pub struct NeonIde {
     playing: bool,
     dragging: Option<Dragging>,
 
+    studio: Studio,
+
     mcp_tools: Vec<(String, String)>,
     mcp_recent: Vec<String>,
     server: McpServer,
@@ -256,6 +266,7 @@ impl NeonIde {
             })
             .collect::<Vec<_>>();
         let server = McpServer::with_cli(project.clone(), cli.clone());
+        let studio = Studio::new(&project);
 
         let mut this = Self {
             project,
@@ -285,6 +296,7 @@ impl NeonIde {
             camera: Camera::default(),
             playing: false,
             dragging: None,
+            studio,
             mcp_tools,
             mcp_recent: Vec::new(),
             server,
@@ -397,6 +409,7 @@ impl NeonIde {
             }
         }
 
+        self.studio.advance();
         self.reload_scene_if_changed();
     }
 
@@ -711,6 +724,16 @@ impl NeonIde {
             Action::SelectTool(index) => self.run_mcp_tool(index),
             Action::PalettePick(index) => self.pick_palette(index, window, cx),
             Action::SetPane(pane) => self.pane = pane,
+            Action::StudioPrimitive(index) => {
+                if let Some(kind) = PrimitiveKind::ALL.get(index) {
+                    self.studio.add_primitive(*kind);
+                    self.pane = Pane::Studio;
+                }
+            }
+            Action::StudioSelect(index) => {
+                self.studio.select(index);
+                self.pane = Pane::Studio;
+            }
             Action::NudgePosition { axis, delta } => self.nudge(axis, delta, false),
             Action::NudgeScale { axis, delta } => self.nudge(axis, delta, true),
         }
@@ -747,6 +770,49 @@ impl NeonIde {
             "view.editor" => self.pane = Pane::Code,
             "view.viewport" => self.pane = Pane::Viewport,
             "view.mcp" => self.pane = Pane::Mcp,
+            "view.studio" => self.pane = Pane::Studio,
+            "studio.play" => {
+                self.pane = Pane::Studio;
+                if self.studio.is_playing() {
+                    self.studio.pause();
+                } else {
+                    self.studio.play();
+                }
+                self.status = self.studio.status.clone();
+            }
+            "studio.stop" => {
+                self.studio.stop();
+                self.status = "studio: stopped".to_string();
+            }
+            "studio.restart" => {
+                self.studio.restart();
+                self.pane = Pane::Studio;
+            }
+            "studio.game_new" => {
+                self.studio.new_game("Neon Game");
+                self.pane = Pane::Studio;
+                self.status = self.studio.status.clone();
+            }
+            "studio.capture" => {
+                self.studio.capture();
+                self.pane = Pane::Studio;
+                self.status = self.studio.status.clone();
+            }
+            "studio.export" => {
+                self.studio.export_model();
+                self.status = self.studio.status.clone();
+            }
+            "studio.model_save" => {
+                self.studio.save_model();
+                self.status = self.studio.status.clone();
+            }
+            "studio.capture_frame" => {
+                self.studio.capture();
+                self.push_line(
+                    Stream::Stdout,
+                    "capture   → dist/studio-preview.png (1280x720)".to_string(),
+                );
+            }
             "view.console" => self.console_visible = !self.console_visible,
             "view.sidebar" => self.sidebar_visible = !self.sidebar_visible,
             "view.palette" => self.open_palette(),
@@ -1151,6 +1217,8 @@ impl NeonIde {
                 ("1", _) => Some("view.editor"),
                 ("2", _) => Some("view.viewport"),
                 ("3", _) => Some("view.mcp"),
+                ("4", _) => Some("view.studio"),
+                ("5", _) => Some("studio.model_save"),
                 ("t", true) => Some("view.theme"),
                 (".", _) => Some("project.stop"),
                 _ => None,
@@ -1187,7 +1255,11 @@ impl NeonIde {
                     cx.notify();
                 }
             }
-            Pane::Viewport => {
+            Pane::Viewport | Pane::Studio => {
+                if self.studio.steer(key) {
+                    cx.notify();
+                    return;
+                }
                 let step = if modifiers.shift { 2.5 } else { 0.9 };
                 match key {
                     "w" => self.camera.fly(step, 0.0),
@@ -1588,6 +1660,7 @@ impl NeonIde {
         for (pane, label) in [
             (Pane::Code, "Code"),
             (Pane::Viewport, "Viewport"),
+            (Pane::Studio, "Studio"),
             (Pane::Mcp, "MCP"),
         ] {
             let active = self.pane == pane;
@@ -1595,6 +1668,7 @@ impl NeonIde {
                 match pane {
                     Pane::Code => "pane-code",
                     Pane::Viewport => "pane-viewport",
+                    Pane::Studio => "pane-studio",
                     Pane::Mcp => "pane-mcp",
                 },
                 label,
@@ -1916,6 +1990,246 @@ impl NeonIde {
             .on_scroll(cx.listener(|ide, event: &ScrollEvent, window, cx| {
                 ide.on_viewport_scroll(event, window, cx);
             }))
+            .into_any_element()
+    }
+
+    fn render_studio(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let playing = self.studio.is_playing();
+        let hud = self.studio.hud();
+        let errors = self.studio.errors();
+        let capture = self
+            .studio
+            .capture
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "dist/studio-preview.png".to_string());
+        let nodes: Vec<(usize, String, String)> = self
+            .studio
+            .model
+            .nodes
+            .iter()
+            .enumerate()
+            .take(18)
+            .map(|(index, node)| {
+                (
+                    index,
+                    node.name.clone(),
+                    format!(
+                        "{} · {:.1}, {:.1}, {:.1}",
+                        node.kind.as_str(),
+                        node.position[0],
+                        node.position[1],
+                        node.position[2]
+                    ),
+                )
+            })
+            .collect();
+        let selected = self.studio.selected;
+        let log = self.studio.log_tail(12);
+        let node_count = self.studio.model.nodes.len();
+
+        let mut header = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(14.0))
+            .border_b_1()
+            .border_color(rgb(theme.border_soft))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.accent))
+                    .child("NEON Studio"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child(hud),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.chip(
+                        "chip-play",
+                        if playing { "Pause" } else { "Play" },
+                        Action::Command("studio.play"),
+                        true,
+                        cx,
+                    ))
+                    .child(self.chip(
+                        "chip-restart",
+                        "Restart",
+                        Action::Command("studio.restart"),
+                        false,
+                        cx,
+                    ))
+                    .child(self.chip(
+                        "chip-stop",
+                        "Stop",
+                        Action::Command("studio.stop"),
+                        false,
+                        cx,
+                    ))
+                    .child(self.chip(
+                        "chip-capture",
+                        "Capture 1280x720",
+                        Action::Command("studio.capture"),
+                        false,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.chip(
+                        "chip-game",
+                        "New game",
+                        Action::Command("studio.game_new"),
+                        false,
+                        cx,
+                    ))
+                    .child(self.chip(
+                        "chip-save-model",
+                        "Save model",
+                        Action::Command("studio.model_save"),
+                        false,
+                        cx,
+                    ))
+                    .child(self.chip(
+                        "chip-export",
+                        "Export OBJ",
+                        Action::Command("studio.export"),
+                        false,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme.text_faint))
+                    .child(format!("capture → {capture} · {errors} errors in the debug log")),
+            );
+
+        let mut primitives = div().flex().items_center().gap(px(4.0)).px(px(14.0)).py(px(8.0));
+        for (index, kind) in PrimitiveKind::ALL.into_iter().enumerate() {
+            primitives = primitives.child(self.chip(
+                &format!("primitive-{index}"),
+                kind.as_str(),
+                Action::StudioPrimitive(index),
+                false,
+                cx,
+            ));
+        }
+
+        let mut list = div().flex().flex_col().px(px(8.0)).py(px(4.0));
+        if nodes.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_faint))
+                    .child("No nodes yet — add a primitive above."),
+            );
+        }
+        for (index, name, detail) in nodes {
+            let active = index == selected;
+            let background = if active {
+                theme.bg_hover
+            } else {
+                theme.bg_panel
+            };
+            let colour = if active { theme.accent } else { theme.text };
+            list = list.child(
+                div()
+                    .id(format!("studio-node-{index}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(background))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(colour))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme.text_faint))
+                            .child(detail),
+                    )
+                    .on_click(cx.listener(move |ide, _event: &ClickEvent, window, cx| {
+                        ide.dispatch(Action::StudioSelect(index), window, cx);
+                    })),
+            );
+        }
+
+        let mut tools = div().flex().items_center().gap(px(4.0)).px(px(14.0)).py(px(6.0));
+        for (label, action) in [
+            ("X−", Action::NudgePosition { axis: 0, delta: -0.5 }),
+            ("X+", Action::NudgePosition { axis: 0, delta: 0.5 }),
+            ("Y−", Action::NudgePosition { axis: 1, delta: -0.5 }),
+            ("Y+", Action::NudgePosition { axis: 1, delta: 0.5 }),
+            ("Z−", Action::NudgePosition { axis: 2, delta: -0.5 }),
+            ("Z+", Action::NudgePosition { axis: 2, delta: 0.5 }),
+        ] {
+            tools = tools.child(self.chip(&format!("studio-{label}"), label, action, false, cx));
+        }
+
+        let mut log_rows = div().flex().flex_col().gap(px(1.0)).px(px(14.0)).py(px(6.0));
+        for line in &log {
+            let colour = if line.starts_with('!') {
+                theme.danger
+            } else if line.starts_with('~') {
+                theme.warning
+            } else {
+                theme.text_muted
+            };
+            log_rows = log_rows.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(colour))
+                    .child(line.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(theme.bg_panel))
+            .child(header)
+            .child(primitives)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme.text_faint))
+                    .px(px(14.0))
+                    .child(format!("model · {node_count} nodes")),
+            )
+            .child(div().flex().flex_col().flex_1().min_h_0().child(list))
+            .child(tools)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme.text_faint))
+                    .px(px(14.0))
+                    .child("debug"),
+            )
+            .child(log_rows)
             .into_any_element()
     }
 
@@ -2456,6 +2770,7 @@ impl Render for NeonIde {
         center = center.child(match self.pane {
             Pane::Code => self.render_code(cx),
             Pane::Viewport => self.render_viewport(cx),
+            Pane::Studio => self.render_studio(cx),
             Pane::Mcp => self.render_mcp(cx),
         });
         if self.console_visible {

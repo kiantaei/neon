@@ -1,0 +1,638 @@
+//! The IDE studio: model, play and debug without leaving the editor.
+//!
+//! [`Studio`] owns the three things that make the IDE self-sufficient:
+//!
+//! * a [`ModelDocument`] the modeler edits and exports as OBJ/MTL for the
+//!   engine,
+//! * a playable [`Runtime`] the Play button ticks with keyboard input,
+//! * a [`DebugLog`] that classifies everything the engine and the game print.
+//!
+//! The renderer behind the viewport is [`neon_core::render`], a deterministic
+//! CPU rasteriser (shadows, specular, tone mapping, supersampling) whose output
+//! the GPU canvas composites — CPU geometry and shading with GPU presentation.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use neon_core::debug::{self, DebugLog, Level, Stream};
+use neon_core::game::{self, GameConfig, Input, Runtime, Status};
+use neon_core::mesh::PrimitiveKind;
+use neon_core::model::ModelDocument;
+use neon_core::render::Settings;
+use neon_core::viewport::{Camera, Vec3};
+use neon_core::Project;
+
+/// How many ticks a key press keeps steering (about a third of a second).
+const KEY_HOLD_TICKS: u32 = 12;
+
+/// Studio state kept next to the editor.
+pub struct Studio {
+    /// Project root, used for saving and exporting.
+    root: PathBuf,
+    /// The model being edited.
+    pub model: ModelDocument,
+    /// Where the model is saved, when it has a path yet.
+    pub model_path: Option<PathBuf>,
+    /// Selected node index.
+    pub selected: usize,
+    /// The playable session, once the user pressed Play.
+    pub game: Option<Runtime>,
+    /// Whether the game is ticking.
+    pub playing: bool,
+    /// Classified output of the game and the engine.
+    pub log: DebugLog,
+    /// One-line status for the pane header.
+    pub status: String,
+    /// Last capture written to disk.
+    pub capture: Option<PathBuf>,
+    /// Steering held for a few ticks after a key press.
+    steer_forward: f32,
+    steer_strafe: f32,
+    hold: u32,
+    jump: bool,
+    last_tick: Instant,
+}
+
+impl Studio {
+    /// Opens the project's model if there is one, otherwise a starter model.
+    pub fn new(project: &Project) -> Self {
+        let root = project.root().to_path_buf();
+        let mut studio = Self {
+            root: root.clone(),
+            model: ModelDocument::starter("model"),
+            model_path: None,
+            selected: 0,
+            game: None,
+            playing: false,
+            log: DebugLog::new(2000),
+            status: "studio ready".to_string(),
+            capture: None,
+            steer_forward: 0.0,
+            steer_strafe: 0.0,
+            hold: 0,
+            jump: false,
+            last_tick: Instant::now(),
+        };
+        match find_model(&root) {
+            Some(path) => match ModelDocument::load(&path) {
+                Ok(model) => {
+                    studio.model = model;
+                    studio.model_path = Some(path);
+                    studio.refresh_status();
+                }
+                Err(error) => studio.note(Stream::Stderr, error),
+            },
+            None => studio.refresh_status(),
+        }
+        studio
+    }
+
+    /// Advances the running game by the time since the last tick.
+    pub fn advance(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        if !self.playing {
+            return;
+        }
+        let input = if self.hold > 0 {
+            Input {
+                forward: self.steer_forward,
+                strafe: self.steer_strafe,
+                jump: self.jump,
+            }
+        } else {
+            Input::default()
+        };
+        self.hold = self.hold.saturating_sub(1);
+        self.jump = false;
+        let Some(game) = self.game.as_mut() else {
+            return;
+        };
+        game.input = input;
+        // Clamp the step so a stalled UI never teleports the player.
+        game.update(dt.min(0.1));
+        if game.status != Status::Running {
+            self.playing = false;
+            let status = game.status;
+            self.note(
+                Stream::Ide,
+                format!("run finished: {} ({})", status.as_str(), game.hud()),
+            );
+        }
+    }
+
+    /// `true` when the game is running.
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// Starts (or resumes) the game.
+    pub fn play(&mut self) {
+        if self.game.is_none() {
+            self.game = Some(Runtime::starter(GameConfig::load(self.root.join("game.neon.json"))
+                .unwrap_or_else(|_| GameConfig::named("NEON Game"))));
+        }
+        let Some(game) = self.game.as_ref() else {
+            return;
+        };
+        if game.status.is_over() {
+            if let Some(game) = self.game.as_mut() {
+                game.restart();
+            }
+        }
+        self.playing = true;
+        self.last_tick = Instant::now();
+        self.note(Stream::Ide, "play: WASD moves, Space jumps, F5 pauses".to_string());
+        self.refresh_status();
+    }
+
+    /// Pauses the game.
+    pub fn pause(&mut self) {
+        if self.playing {
+            self.playing = false;
+            self.note(Stream::Ide, "play: paused".to_string());
+            self.refresh_status();
+        }
+    }
+
+    /// Stops and clears the session.
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.game = None;
+        self.note(Stream::Ide, "play: stopped".to_string());
+        self.refresh_status();
+    }
+
+    /// Restarts the level from the beginning.
+    pub fn restart(&mut self) {
+        if let Some(game) = self.game.as_mut() {
+            game.restart();
+            self.playing = true;
+            self.last_tick = Instant::now();
+            self.note(Stream::Ide, "play: restarted".to_string());
+            self.refresh_status();
+        }
+    }
+
+    /// Writes a new game project into `games/<name>` and loads its model.
+    pub fn new_game(&mut self, name: &str) {
+        let directory = self.root.join("games").join(name.replace(' ', "_").to_lowercase());
+        match game::scaffold(&directory, name) {
+            Ok(scaffold) => {
+                self.note(
+                    Stream::Ide,
+                    format!(
+                        "game: created {} ({} files)",
+                        display(&directory, &self.root),
+                        scaffold.files.len()
+                    ),
+                );
+                let model_path = directory.join("assets/level.model.json");
+                match ModelDocument::load(&model_path) {
+                    Ok(model) => {
+                        self.model = model;
+                        self.model_path = Some(model_path);
+                        self.selected = 0;
+                    }
+                    Err(error) => self.note(Stream::Stderr, error),
+                }
+                self.game = Some(Runtime::starter(scaffold.config));
+                self.playing = false;
+                self.refresh_status();
+            }
+            Err(error) => self.note(Stream::Stderr, format!("game: {error}")),
+        }
+    }
+
+    /// Adds a primitive to the model and selects it.
+    pub fn add_primitive(&mut self, kind: PrimitiveKind) {
+        let index = self.model.add_primitive(kind);
+        self.selected = index;
+        let name = self
+            .model
+            .nodes
+            .get(index)
+            .map(|node| node.name.clone())
+            .unwrap_or_default();
+        self.note(Stream::Ide, format!("model: added {name}"));
+        self.refresh_status();
+    }
+
+    /// Selects a node.
+    pub fn select(&mut self, index: usize) {
+        if index < self.model.nodes.len() {
+            self.selected = index;
+            self.refresh_status();
+        }
+    }
+
+    /// Moves the selection by one nudge step.
+    pub fn select_next(&mut self, delta: i32) {
+        if self.model.nodes.is_empty() {
+            return;
+        }
+        let count = self.model.nodes.len() as i32;
+        let next = (self.selected as i32 + delta).rem_euclid(count);
+        self.selected = next as usize;
+        self.refresh_status();
+    }
+
+    /// Nudges the selected node along one axis.
+    pub fn nudge(&mut self, axis: usize, delta: f32) {
+        if self.model.nudge(self.selected, axis, delta) {
+            self.refresh_status();
+        }
+    }
+
+    /// Scales the selected node.
+    pub fn scale(&mut self, factor: f32) {
+        if self.model.scale_by(self.selected, factor) {
+            self.refresh_status();
+        }
+    }
+
+    /// Duplicates the selected node.
+    pub fn duplicate(&mut self) {
+        if let Some(index) = self.model.duplicate(self.selected) {
+            self.selected = index;
+            self.note(Stream::Ide, "model: duplicated node".to_string());
+            self.refresh_status();
+        }
+    }
+
+    /// Deletes the selected node.
+    pub fn remove(&mut self) {
+        if self.model.remove(self.selected).is_some() {
+            self.selected = self.selected.saturating_sub(1);
+            self.note(Stream::Ide, "model: deleted node".to_string());
+            self.refresh_status();
+        }
+    }
+
+    /// Saves the model, defaulting to `assets/level.model.json`.
+    pub fn save_model(&mut self) {
+        let path = self
+            .model_path
+            .clone()
+            .unwrap_or_else(|| self.root.join("assets").join("level.model.json"));
+        match self.model.save(&path) {
+            Ok(()) => {
+                self.note(
+                    Stream::Ide,
+                    format!("model: saved {}", display(&path, &self.root)),
+                );
+                self.model_path = Some(path);
+            }
+            Err(error) => self.note(Stream::Stderr, format!("model: {error}")),
+        }
+        self.refresh_status();
+    }
+
+    /// Exports the model as OBJ + MTL for the C++ engine.
+    pub fn export_model(&mut self) {
+        let stem = self.export_target();
+        match self.model.export_obj(&stem) {
+            Ok((obj, mtl, triangles)) => self.note(
+                Stream::Ide,
+                format!(
+                    "model: exported {} + {} ({triangles} triangles)",
+                    display(&obj, &self.root),
+                    display(&mtl, &self.root)
+                ),
+            ),
+            Err(error) => self.note(Stream::Stderr, format!("model: {error}")),
+        }
+        self.refresh_status();
+    }
+
+    /// Renders a high-quality preview to `dist/studio-preview.png`.
+    pub fn capture(&mut self) {
+        let settings = Settings::high_quality(1280, 720);
+        let started = Instant::now();
+        let frame = if let Some(game) = self.game.as_ref() {
+            game.render(&game.chase_camera(), settings)
+        } else {
+            self.model.render_preview(settings)
+        };
+        let path = self.root.join("dist").join("studio-preview.png");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match frame.save_png(&path) {
+            Ok(()) => {
+                self.note(
+                    Stream::Ide,
+                    format!(
+                        "capture: {} ({}x{}, {} triangles, {} ms)",
+                        display(&path, &self.root),
+                        frame.width,
+                        frame.height,
+                        frame.triangles,
+                        started.elapsed().as_millis()
+                    ),
+                );
+                self.capture = Some(path);
+            }
+            Err(error) => self.note(Stream::Stderr, format!("capture: {error}")),
+        }
+        self.refresh_status();
+    }
+
+    /// Steers the game from a key press. Returns `true` when the key was used.
+    pub fn steer(&mut self, key: &str) -> bool {
+        if !self.playing {
+            return false;
+        }
+        match key {
+            "w" | "up" => {
+                self.steer_forward = 1.0;
+                self.steer_strafe = 0.0;
+            }
+            "s" | "down" => {
+                self.steer_forward = -1.0;
+                self.steer_strafe = 0.0;
+            }
+            "a" | "left" => {
+                self.steer_forward = 0.0;
+                self.steer_strafe = -1.0;
+            }
+            "d" | "right" => {
+                self.steer_forward = 0.0;
+                self.steer_strafe = 1.0;
+            }
+            "space" => {
+                self.jump = true;
+                self.hold = KEY_HOLD_TICKS;
+                return true;
+            }
+            _ => return false,
+        }
+        self.hold = KEY_HOLD_TICKS;
+        true
+    }
+
+    /// The camera to draw: the chase camera while playing, otherwise a framed
+    /// view of the model.
+    pub fn camera(&self) -> Camera {
+        if let Some(game) = self.game.as_ref() {
+            return game.chase_camera();
+        }
+        let mut camera = Camera::default();
+        if let Some((minimum, maximum)) = self.model.bounds() {
+            camera.frame(minimum, maximum);
+        }
+        camera
+    }
+
+    /// The camera target, for the viewport overlay.
+    pub fn target(&self) -> Vec3 {
+        self.camera().target
+    }
+
+    /// HUD line: game state while playing, model stats otherwise.
+    pub fn hud(&self) -> String {
+        if let Some(game) = self.game.as_ref() {
+            return game.hud();
+        }
+        format!(
+            "model · {} nodes · {} triangles · {} vertices",
+            self.model.nodes.len(),
+            self.model.triangles(),
+            self.model.vertices()
+        )
+    }
+
+    /// Title shown on the viewport overlay.
+    pub fn viewport_title(&self) -> String {
+        if let Some(game) = self.game.as_ref() {
+            return format!("PLAY · {}", game.config.name);
+        }
+        self.model.name.clone()
+    }
+
+    /// The last `count` log lines, formatted for the pane.
+    pub fn log_tail(&self, count: usize) -> Vec<String> {
+        self.log
+            .tail(count)
+            .into_iter()
+            .map(|entry| {
+                let marker = match entry.level {
+                    Level::Error => "!",
+                    Level::Warning => "~",
+                    _ => " ",
+                };
+                format!("{marker} {}", entry.render())
+            })
+            .collect()
+    }
+
+    /// Number of captured errors, for the pane badge.
+    pub fn errors(&self) -> usize {
+        self.log.error_count()
+    }
+
+    /// Records one line of engine or IDE output.
+    pub fn note(&mut self, stream: Stream, text: impl Into<String>) {
+        self.log.push(stream, text);
+    }
+
+    /// Classifies a finished command's output and reports a crash, if any.
+    pub fn report_run(&mut self, label: &str, output: &str, success: bool, code: Option<i32>) {
+        self.log.push_block(Stream::Stdout, output);
+        match debug::diagnose(output, code, success) {
+            Some(report) => {
+                self.note(Stream::Stderr, format!("{label}: {}", report.summary));
+                for detail in report.details {
+                    self.note(Stream::Stderr, format!("  {detail}"));
+                }
+            }
+            None => self.note(
+                Stream::Ide,
+                format!("{label}: finished cleanly (exit {})", code.unwrap_or(0)),
+            ),
+        }
+        self.refresh_status();
+    }
+
+    /// Where [`Self::export_model`] writes the OBJ.
+    fn export_target(&self) -> PathBuf {
+        if let Some(path) = self.model_path.as_ref() {
+            let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = name
+                .trim_end_matches(".model.json")
+                .trim_end_matches(".json")
+                .to_string();
+            return parent.join(format!("{stem}.obj"));
+        }
+        let slug: String = self
+            .model
+            .name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join("assets").join(format!("{slug}.obj"))
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = self.hud();
+    }
+}
+
+/// Finds the first `*.model.json` under `assets/` of the project.
+fn find_model(root: &Path) -> Option<PathBuf> {
+    let directory = root.join("assets");
+    let entries = std::fs::read_dir(&directory).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().ends_with(".model.json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// Project-relative path when possible.
+fn display(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_project(label: &str) -> Project {
+        let directory = std::env::temp_dir().join(format!(
+            "neon-studio-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("assets")).unwrap();
+        std::fs::write(directory.join("CMakeLists.txt"), "project(studio)\n").unwrap();
+        Project::open(&directory).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_studio_starts_from_the_starter_model() {
+        let project = scratch_project("fresh");
+        let studio = Studio::new(&project);
+        assert_eq!(studio.model.nodes.len(), 3);
+        assert!(studio.model_path.is_none());
+        assert!(!studio.is_playing());
+        assert!(studio.hud().contains("triangles"));
+        assert_eq!(studio.errors(), 0);
+    }
+
+    #[test]
+    fn primitives_can_be_added_selected_and_removed() {
+        let project = scratch_project("primitives");
+        let mut studio = Studio::new(&project);
+        studio.add_primitive(PrimitiveKind::Cone);
+        assert_eq!(studio.model.nodes.len(), 4);
+        assert_eq!(studio.selected, 3);
+        studio.nudge(1, 0.5);
+        assert_eq!(studio.model.nodes[3].position[1], 0.5);
+        studio.scale(2.0);
+        assert_eq!(studio.model.nodes[3].scale[0], 2.0);
+        studio.duplicate();
+        assert_eq!(studio.model.nodes.len(), 5);
+        studio.remove();
+        assert_eq!(studio.model.nodes.len(), 4);
+        studio.select_next(1);
+        assert_eq!(studio.selected, 0);
+    }
+
+    #[test]
+    fn the_model_saves_and_exports_into_the_project() {
+        let project = scratch_project("save");
+        let mut studio = Studio::new(&project);
+        studio.save_model();
+        let path = studio.model_path.clone().unwrap();
+        assert!(path.exists());
+        studio.export_model();
+        assert!(project.root().join("assets").join("level.obj").exists());
+        let text = std::fs::read_to_string(project.root().join("assets/level.obj")).unwrap();
+        assert!(text.contains("f "));
+        assert!(studio.status.contains("triangles") || studio.status.contains("nodes"));
+        let _ = std::fs::remove_dir_all(project.root());
+    }
+
+    #[test]
+    fn capture_writes_a_png() {
+        let project = scratch_project("capture");
+        let mut studio = Studio::new(&project);
+        studio.capture();
+        let path = studio.capture.clone().expect("capture path");
+        assert!(path.exists());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        assert!(bytes.len() > 1000);
+        let _ = std::fs::remove_dir_all(project.root());
+    }
+
+    #[test]
+    fn playing_advances_the_game_and_steering_moves_the_player() {
+        let project = scratch_project("play");
+        let mut studio = Studio::new(&project);
+        studio.play();
+        assert!(studio.is_playing());
+        let start = studio.game.as_ref().unwrap().position.z;
+        assert!(studio.steer("w"));
+        for _ in 0..20 {
+            studio.last_tick = Instant::now() - std::time::Duration::from_millis(16);
+            studio.advance();
+        }
+        let end = studio.game.as_ref().unwrap().position.z;
+        assert!(end < start, "forward must reduce z: {start} -> {end}");
+        studio.pause();
+        assert!(!studio.is_playing());
+        studio.restart();
+        assert!(studio.is_playing());
+        studio.stop();
+        assert!(studio.game.is_none());
+    }
+
+    #[test]
+    fn a_new_game_scaffolds_and_loads() {
+        let project = scratch_project("newgame");
+        let mut studio = Studio::new(&project);
+        studio.new_game("Studio Demo");
+        assert!(project.root().join("games/studio_demo/game.neon.json").exists());
+        assert_eq!(studio.model.nodes.len(), 3);
+        assert!(studio.game.is_some());
+        assert!(studio.log_tail(5).iter().any(|line| line.contains("created")));
+        let _ = std::fs::remove_dir_all(project.root());
+    }
+
+    #[test]
+    fn diagnosis_is_surfaced_in_the_log() {
+        let project = scratch_project("report");
+        let mut studio = Studio::new(&project);
+        studio.report_run("engine build", "error: CMake failed\n", false, Some(1));
+        assert!(studio.errors() >= 1);
+        assert!(studio.log_tail(8).iter().any(|line| line.contains("CMake failed")));
+        studio.report_run("engine build", "done\n", true, Some(0));
+        assert!(studio
+            .log_tail(4)
+            .iter()
+            .any(|line| line.contains("finished cleanly")));
+        let _ = std::fs::remove_dir_all(project.root());
+    }
+}

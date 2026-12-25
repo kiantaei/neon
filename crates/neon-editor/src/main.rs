@@ -16,6 +16,7 @@
 mod app;
 mod panels;
 mod selftest;
+mod studio;
 
 use std::borrow::Cow;
 use std::path::PathBuf;

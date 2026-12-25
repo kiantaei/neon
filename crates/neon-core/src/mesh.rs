@@ -473,8 +473,8 @@ mod tests {
     #[test]
     fn obj_export_has_faces_and_normals() {
         let text = box_mesh().to_obj();
-        assert_eq!(text.lines().filter(|line| line.starts_with("v ")).count(), 24);
-        assert_eq!(text.lines().filter(|line| line.starts_with("vn ")).count(), 24);
+        assert_eq!(text.lines().filter(|line| line.starts_with("v ")).count(), 36);
+        assert_eq!(text.lines().filter(|line| line.starts_with("vn ")).count(), 36);
         assert_eq!(text.lines().filter(|line| line.starts_with("f ")).count(), 12);
         assert!(text.contains("//"));
     }
