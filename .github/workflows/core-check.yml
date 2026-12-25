@@ -1,22 +1,16 @@
-name: Build, test, and release
+name: Rust core checks
 
-# One pipeline for Linux x64 and Windows x64.
+# Fast feedback on the dependency-free Rust crates that do not need a GPU or a
+# display server: neon-core (editor/MCP model layer), neon-mcp (the agent-facing
+# stdio server) and xtask (the release packager).
 #
-#   core     builds and tests the dependency-free Rust core, the MCP server and
-#            the packager on every push (fast feedback, no GPU required).
-#   build    compiles the untouched C++ engine with CMake, builds the GPUI IDE,
-#            runs the engine and tooling test suites, and packages one archive
-#            per platform.
-#   release  publishes dist/neon-linux-amd64.zip and
-#            dist/neon-windows-amd64.zip as a GitHub pre-release for v*-rc tags
-#            and as a full release for plain v* tags.
+# The GPUI IDE and the C++ engine are built and tested by build-and-release.yml,
+# which also produces the two release archives.
 
 on:
   push:
     branches:
       - "**"
-    tags:
-      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -32,7 +26,8 @@ jobs:
     name: Rust core, MCP server and packager
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -47,11 +42,11 @@ jobs:
           key: core-${{ runner.os }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: core-${{ runner.os }}-
 
-      - name: Check the dependency-free core
-        run: cargo check --workspace --all-targets --verbose
+      - name: Check the engine-independent crates
+        run: cargo check -p neon-core -p neon-mcp -p xtask --all-targets --verbose
 
       - name: Unit tests
-        run: cargo test --workspace --verbose
+        run: cargo test -p neon-core -p neon-mcp -p xtask --verbose
 
       - name: MCP protocol self-test (real binary, no display)
         run: cargo run --quiet -p neon-mcp -- --selftest
