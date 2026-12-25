@@ -374,7 +374,7 @@ fn entity_faces(
 /// Builds ground grid lines and the two coloured axes.
 pub fn grid_lines(camera: &Camera, width: f32, height: f32, extent: f32, step: f32) -> Vec<GridLine> {
     let mut lines = Vec::new();
-    if step <= 0.0 {
+    if step <= 0.0 || width <= 1.0 || height <= 1.0 {
         return lines;
     }
     let count = (extent / step).ceil() as i32;
@@ -382,35 +382,80 @@ pub fn grid_lines(camera: &Camera, width: f32, height: f32, extent: f32, step: f
     for index in -count..=count {
         let coordinate = index as f32 * step;
         let major = index % 5 == 0;
-        let axis = if index == 0 { Some(0) } else { None };
 
-        // Line parallel to Z.
-        if let (Some(start), Some(end)) = (
-            project(camera, width, height, Vec3::new(coordinate, 0.0, -extent_snapped)),
-            project(camera, width, height, Vec3::new(coordinate, 0.0, extent_snapped)),
+        // Line parallel to Z, drawn red on the world Z axis.
+        if let Some((start, end)) = project_segment(
+            camera,
+            width,
+            height,
+            Vec3::new(coordinate, 0.0, -extent_snapped),
+            Vec3::new(coordinate, 0.0, extent_snapped),
         ) {
             lines.push(GridLine {
-                start: [start.x, start.y],
-                end: [end.x, end.y],
+                start,
+                end,
                 major,
-                axis,
+                axis: if index == 0 { Some(0) } else { None },
             });
         }
-        // Line parallel to X.
-        let axis = if index == 0 { Some(1) } else { None };
-        if let (Some(start), Some(end)) = (
-            project(camera, width, height, Vec3::new(-extent_snapped, 0.0, coordinate)),
-            project(camera, width, height, Vec3::new(extent_snapped, 0.0, coordinate)),
+        // Line parallel to X, drawn blue-ish on the world X axis.
+        if let Some((start, end)) = project_segment(
+            camera,
+            width,
+            height,
+            Vec3::new(-extent_snapped, 0.0, coordinate),
+            Vec3::new(extent_snapped, 0.0, coordinate),
         ) {
             lines.push(GridLine {
-                start: [start.x, start.y],
-                end: [end.x, end.y],
+                start,
+                end,
                 major,
-                axis,
+                axis: if index == 0 { Some(1) } else { None },
             });
         }
     }
     lines
+}
+
+/// Projects a world-space segment, clipping it against the near plane first.
+///
+/// Grid lines are long, so one of their endpoints is routinely behind the
+/// camera. Dropping those lines would make the floor vanish exactly where the
+/// user is looking.
+pub fn project_segment(
+    camera: &Camera,
+    width: f32,
+    height: f32,
+    from: Vec3,
+    to: Vec3,
+) -> Option<([f32; 2], [f32; 2])> {
+    const NEAR: f32 = 0.08;
+    let eye = camera.eye();
+    let (_, _, forward) = camera.basis();
+    let depth_from = from.sub(eye).dot(forward);
+    let depth_to = to.sub(eye).dot(forward);
+    if depth_from <= NEAR && depth_to <= NEAR {
+        return None;
+    }
+    let (mut start, mut end) = (from, to);
+    if depth_from <= NEAR {
+        let t = (NEAR - depth_from) / (depth_to - depth_from);
+        start = lerp(from, to, t);
+    } else if depth_to <= NEAR {
+        let t = (NEAR - depth_to) / (depth_from - depth_to);
+        end = lerp(to, from, t);
+    }
+    let projected_start = project(camera, width, height, start)?;
+    let projected_end = project(camera, width, height, end)?;
+    Some((
+        [projected_start.x, projected_start.y],
+        [projected_end.x, projected_end.y],
+    ))
+}
+
+/// Linear interpolation between two points.
+fn lerp(from: Vec3, to: Vec3, t: f32) -> Vec3 {
+    from.add(to.sub(from).scale(t))
 }
 
 /// Picks the entity whose projected box contains the screen point, preferring
@@ -530,12 +575,25 @@ mod tests {
     }
 
     #[test]
-    fn rotation_keeps_length() {
+    fn yaw_rotation_maps_x_onto_negative_z() {
+        // A 90 degree right-handed rotation about +Y sends +X to -Z and keeps
+        // every length intact.
+        let quaternion = [
+            0.0,
+            (std::f32::consts::FRAC_PI_4).sin(),
+            0.0,
+            (std::f32::consts::FRAC_PI_4).cos(),
+        ];
+        let axis = Vec3::new(1.0, 0.0, 0.0).rotate(quaternion);
+        assert!(axis.x.abs() < 1e-4, "x should collapse: {axis:?}");
+        assert!(axis.z < -0.99, "+X should point towards -Z: {axis:?}");
+
         let vector = Vec3::new(1.0, 2.0, 3.0);
-        let quaternion = [0.0, (std::f32::consts::FRAC_PI_4).sin(), 0.0, (std::f32::consts::FRAC_PI_4).cos()];
         let rotated = vector.rotate(quaternion);
         assert!((rotated.length() - vector.length()).abs() < 1e-4);
-        assert!(rotated.x < vector.x, "90 degree Y rotation moves +X towards -Z");
+        assert!((rotated.x - vector.z).abs() < 1e-4);
+        assert!((rotated.z + vector.x).abs() < 1e-4);
+        assert_eq!(rotated.y, vector.y);
     }
 
     #[test]

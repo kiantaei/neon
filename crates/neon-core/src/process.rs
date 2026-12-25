@@ -140,22 +140,10 @@ pub fn run(
     let mut command = build_command(program, args, cwd);
     let mut child = command.spawn()?;
 
-    let stdout_reader = child.stdout.take().map(|stream| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let mut stream = stream;
-            let _ = stream.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|stream| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let mut stream = stream;
-            let _ = stream.read_to_end(&mut buffer);
-            buffer
-        })
-    });
+    // Readers report through channels so that a killed child which left a
+    // grandchild holding the pipe open can never stall the caller.
+    let stdout_rx = read_async(child.stdout.take());
+    let stderr_rx = read_async(child.stderr.take());
 
     let mut timed_out = false;
     let mut code = None;
@@ -182,14 +170,19 @@ pub fn run(
         thread::sleep(Duration::from_millis(4));
     }
 
-    let stdout = stdout_reader
-        .and_then(|handle| handle.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|handle| handle.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    let grace = if timed_out {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(120)
+    };
+    let collect = |receiver: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
+        receiver
+            .and_then(|receiver| receiver.recv_timeout(grace).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    };
+    let stdout = collect(stdout_rx);
+    let stderr = collect(stderr_rx);
 
     Ok(Output {
         code,
@@ -199,6 +192,20 @@ pub fn run(
         duration: started.elapsed(),
         command_line: command_line(program, args),
     })
+}
+
+/// Drains a pipe on a background thread and reports the bytes when it closes.
+fn read_async(
+    stream: Option<impl Read + Send + 'static>,
+) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+    let mut stream = stream?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stream.read_to_end(&mut buffer);
+        let _ = sender.send(buffer);
+    });
+    Some(receiver)
 }
 
 /// A long-running child process whose output is streamed line by line.

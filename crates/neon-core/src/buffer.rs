@@ -44,6 +44,9 @@ pub struct TextBuffer {
     redo: Vec<Snapshot>,
     dirty: bool,
     path: Option<PathBuf>,
+    /// Column remembered across vertical movement, so travelling through short
+    /// lines does not destroy the horizontal position.
+    preferred_col: Option<usize>,
 }
 
 impl Default for TextBuffer {
@@ -63,6 +66,7 @@ impl TextBuffer {
             redo: Vec::new(),
             dirty: false,
             path: None,
+            preferred_col: None,
         }
     }
 
@@ -143,7 +147,7 @@ impl TextBuffer {
 
     /// Moves the cursor, clamping it into the document.
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        self.cursor = self.clamp(cursor);
+        self.place(cursor);
     }
 
     /// The file path, when the buffer came from or was saved to disk.
@@ -196,6 +200,25 @@ impl TextBuffer {
         self.set_scroll(self.scroll);
     }
 
+    /// Moves the cursor, forgetting the sticky column.
+    fn place(&mut self, cursor: Cursor) {
+        self.cursor = self.clamp(cursor);
+        self.preferred_col = None;
+    }
+
+    /// Vertically moves the cursor while preserving the preferred column.
+    fn move_vertical(&mut self, delta: isize) {
+        let desired = self.preferred_col.unwrap_or(self.cursor.col);
+        let row = self.cursor.row as isize + delta;
+        if row < 0 || row as usize >= self.lines.len() {
+            return;
+        }
+        let row = row as usize;
+        let col = desired.min(self.lines[row].chars().count());
+        self.cursor = Cursor::new(row, col);
+        self.preferred_col = Some(desired);
+    }
+
     fn clamp(&self, cursor: Cursor) -> Cursor {
         let row = cursor.row.min(self.lines.len().saturating_sub(1));
         let col = cursor
@@ -205,6 +228,7 @@ impl TextBuffer {
     }
 
     fn checkpoint(&mut self) {
+        self.preferred_col = None;
         self.undo.push(Snapshot {
             lines: self.lines.clone(),
             cursor: self.cursor,
@@ -226,6 +250,7 @@ impl TextBuffer {
                 });
                 self.lines = snapshot.lines;
                 self.cursor = self.clamp(snapshot.cursor);
+                self.preferred_col = None;
                 self.dirty = true;
                 true
             }
@@ -243,6 +268,7 @@ impl TextBuffer {
                 });
                 self.lines = snapshot.lines;
                 self.cursor = self.clamp(snapshot.cursor);
+                self.preferred_col = None;
                 self.dirty = true;
                 true
             }
@@ -385,6 +411,7 @@ impl TextBuffer {
 
     /// Moves the cursor left, wrapping to the end of the previous line.
     pub fn move_left(&mut self) {
+        self.preferred_col = None;
         if self.cursor.col > 0 {
             self.cursor.col -= 1;
         } else if self.cursor.row > 0 {
@@ -396,6 +423,7 @@ impl TextBuffer {
 
     /// Moves the cursor right, wrapping to the start of the next line.
     pub fn move_right(&mut self) {
+        self.preferred_col = None;
         let length = self.lines[self.cursor.row].chars().count();
         if self.cursor.col < length {
             self.cursor.col += 1;
@@ -406,16 +434,12 @@ impl TextBuffer {
 
     /// Moves the cursor up one line, keeping the column when possible.
     pub fn move_up(&mut self) {
-        if self.cursor.row > 0 {
-            self.cursor = self.clamp(Cursor::new(self.cursor.row - 1, self.cursor.col));
-        }
+        self.move_vertical(-1);
     }
 
     /// Moves the cursor down one line, keeping the column when possible.
     pub fn move_down(&mut self) {
-        if self.cursor.row + 1 < self.lines.len() {
-            self.cursor = self.clamp(Cursor::new(self.cursor.row + 1, self.cursor.col));
-        }
+        self.move_vertical(1);
     }
 
     /// Moves the cursor to the first non-space character, or column 0.
@@ -423,23 +447,25 @@ impl TextBuffer {
         let line = &self.lines[self.cursor.row];
         let indent = line.chars().take_while(|ch| *ch == ' ').count();
         self.cursor.col = if self.cursor.col == indent { 0 } else { indent };
+        self.preferred_col = None;
     }
 
     /// Moves the cursor to the end of the line.
     pub fn move_end(&mut self) {
         self.cursor.col = self.lines[self.cursor.row].chars().count();
+        self.preferred_col = None;
     }
 
     /// Moves the cursor up by a page.
     pub fn page_up(&mut self, rows: usize) {
-        self.cursor.row = self.cursor.row.saturating_sub(rows.max(1));
-        self.cursor = self.clamp(self.cursor);
+        let step = rows.max(1) as isize;
+        self.move_vertical(-step);
     }
 
     /// Moves the cursor down by a page.
     pub fn page_down(&mut self, rows: usize) {
-        self.cursor.row = (self.cursor.row + rows.max(1)).min(self.lines.len() - 1);
-        self.cursor = self.clamp(self.cursor);
+        let step = rows.max(1) as isize;
+        self.move_vertical(step);
     }
 
     /// The 1-based line and column for the status bar.

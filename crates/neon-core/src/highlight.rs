@@ -673,7 +673,9 @@ fn highlight_json(text: &str) -> Vec<Token> {
                 tokens.push(Token::new(index, index + 4, TokenKind::Keyword));
                 index += 4;
             }
-            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
+            // The colon is structural: keys and values already carry their own
+            // colour, so leaving it plain keeps `"name": "Cube"` readable.
+            b'{' | b'}' | b'[' | b']' | b',' => {
                 tokens.push(Token::new(index, index + 1, TokenKind::Punct));
                 index += 1;
             }
