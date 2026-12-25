@@ -1,0 +1,15 @@
+[package]
+name = "neon-mcp"
+description = "Model Context Protocol server for the NEON game engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "neon-mcp"
+path = "src/main.rs"
+
+[dependencies]
+neon-core = { workspace = true }

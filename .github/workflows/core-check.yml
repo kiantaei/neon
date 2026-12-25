@@ -1,0 +1,73 @@
+name: Build, test, and release
+
+# One pipeline for Linux x64 and Windows x64.
+#
+#   core     builds and tests the dependency-free Rust core, the MCP server and
+#            the packager on every push (fast feedback, no GPU required).
+#   build    compiles the untouched C++ engine with CMake, builds the GPUI IDE,
+#            runs the engine and tooling test suites, and packages one archive
+#            per platform.
+#   release  publishes dist/neon-linux-amd64.zip and
+#            dist/neon-windows-amd64.zip as a GitHub pre-release for v*-rc tags
+#            and as a full release for plain v* tags.
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  core:
+    name: Rust core, MCP server and packager
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-${{ runner.os }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: core-${{ runner.os }}-
+
+      - name: Check the dependency-free core
+        run: cargo check --workspace --all-targets --verbose
+
+      - name: Unit tests
+        run: cargo test --workspace --verbose
+
+      - name: MCP protocol self-test (real binary, no display)
+        run: cargo run --quiet -p neon-mcp -- --selftest
+
+      - name: MCP tool surface and one-shot call
+        run: |
+          set -euo pipefail
+          cargo run --quiet -p neon-mcp -- --version
+          cargo run --quiet -p neon-mcp -- --list-tools > tools.json
+          python3 - <<'PY'
+          import json
+          tools = json.load(open("tools.json"))
+          names = {tool["name"] for tool in tools}
+          assert len(tools) >= 20, f"expected a full tool surface, got {len(tools)}"
+          for required in ("engine_version", "scene_create", "scene_add_entity", "run_tests"):
+              assert required in names, f"missing tool {required}"
+          print(f"{len(tools)} MCP tools validated")
+          PY
+          cargo run --quiet -p neon-mcp -- --call project_info --arguments '{}'

@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+description = "Build and packaging tasks for the NEON engine release archives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+neon-core = { workspace = true }
