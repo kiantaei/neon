@@ -43,7 +43,8 @@ START = re.compile(
     r"^(error(\[|:)|error\b|warning: unused|CMake Error|fatal error|"
     r"make\[?\d*\]?: \*\*\*|ninja: build stopped|thread '.*' panicked|"
     r"undefined reference|ld\.exe|cl\.exe|LNK\d+|error C\d+|"
-    r"cargo: |[0-9]+ Error\(s\))"
+    r"cargo: |[0-9]+ Error\(s\)|failures:|---- |test result: FAILED|"
+    r"assertion|\s*left:|\s*right:|panicked at)"
 )
 
 out = [
@@ -75,7 +76,7 @@ for path in sorted(glob.glob(os.path.join(temp, "*.log"))):
                 seen.add(key)
                 picked.append(line[:400])
                 # Two lines of context: the location and the first detail line.
-                for follow in lines[index + 1 : index + 4]:
+                for follow in lines[index + 1 : index + 6]:
                     if follow.strip() and not START.match(follow):
                         picked.append("    " + follow[:400])
                 picked.append("")
