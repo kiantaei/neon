@@ -16,7 +16,9 @@ repo="${GITHUB_REPOSITORY:-}"
 sha="${GITHUB_SHA:-}"
 temp="${RUNNER_TEMP:-/tmp}"
 body_file="$(mktemp)"
-marker="<!-- neon-ci-diagnostics -->"
+# One comment per runner, so the Linux and Windows jobs of the same commit do
+# not overwrite each other''s diagnostics.
+marker="<!-- neon-ci-diagnostics ${RUNNER_OS:-unknown} -->"
 python_bin="$(command -v python3 || command -v python || true)"
 
 if [ -z "$repo" ] || [ -z "$sha" ]; then
@@ -57,7 +59,7 @@ CONTEXT = 5
 PER_LOG_CAP = 12000
 
 out = [
-    "<!-- neon-ci-diagnostics -->",
+    f"<!-- neon-ci-diagnostics {runner} -->",
     "### CI build diagnostics",
     "",
     f"- workflow: `{workflow}` / `{job}`",

@@ -169,14 +169,21 @@ impl Project {
     }
 
     /// Converts an absolute path to a project-relative `/` separated string.
+    ///
+    /// Paths are compared both as given and canonicalised, so a caller that
+    /// built the path from a non-canonical root (a Windows 8.3 short path, a
+    /// symlinked temporary directory) still gets a relative result.
     pub fn relative(&self, path: impl AsRef<Path>) -> String {
         let path = path.as_ref();
-        let relative = path.strip_prefix(&self.root).unwrap_or(path);
-        relative
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/")
+        if let Ok(rest) = path.strip_prefix(&self.root) {
+            return Self::slash_path(rest);
+        }
+        if let (Ok(root), Ok(full)) = (fs::canonicalize(&self.root), fs::canonicalize(path)) {
+            if let Ok(rest) = full.strip_prefix(&root) {
+                return Self::slash_path(rest);
+            }
+        }
+        Self::slash_path(path)
     }
 
     /// Path of the default new-scene file.
@@ -282,6 +289,11 @@ impl Project {
         }
     }
 
+    /// Renders `path` with `/` separators on every platform.
+    fn slash_path(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
     /// Locates the `neon` CLI binary.
     ///
     /// Search order: `--cli`, `NEON_CLI`, next to this executable (packaged
@@ -334,6 +346,15 @@ pub const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 mod tests {
     use super::*;
 
+    /// Name of the CLI binary the tests plant in a scratch build directory.
+    fn cli_file_name() -> &'static str {
+        if cfg!(windows) {
+            "neon.exe"
+        } else {
+            "neon"
+        }
+    }
+
     fn scratch_project(label: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "neon-project-{label}-{}-{:?}",
@@ -348,7 +369,7 @@ mod tests {
         fs::write(directory.join("src").join("main.cpp"), "int main(){}\n").unwrap();
         fs::write(directory.join("assets").join("level.scene.json"), "{}").unwrap();
         fs::write(
-            directory.join("build").join("release").join("neon"),
+            directory.join("build").join("release").join(cli_file_name()),
             "not really a binary",
         )
         .unwrap();
@@ -394,7 +415,11 @@ mod tests {
         let root = scratch_project("cli");
         let project = Project::open(&root).unwrap();
         let found = project.find_cli(None);
-        assert!(found.is_some(), "expected to find build/release/neon");
+        assert!(
+            found.is_some(),
+            "expected to find build/release/{}",
+            cli_file_name()
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
