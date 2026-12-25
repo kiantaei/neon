@@ -90,6 +90,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          PY=$(command -v python3 || command -v python)
-          "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
           bash .github/scripts/publish-diagnostics.sh 30000

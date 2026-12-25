@@ -17,7 +17,7 @@ sha="${GITHUB_SHA:-}"
 temp="${RUNNER_TEMP:-/tmp}"
 body_file="$(mktemp)"
 # One comment per runner, so the Linux and Windows jobs of the same commit do
-# not overwrite each other''s diagnostics.
+# not overwrite each others' diagnostics.
 marker="<!-- neon-ci-diagnostics ${RUNNER_OS:-unknown} -->"
 python_bin="$(command -v python3 || command -v python || true)"
 

@@ -26,7 +26,7 @@ cargo run --release -p neon-editor -- --project /path/to/your/game
 | --- | --- |
 | `--project <DIR>` | Project folder (default: `$NEON_PROJECT_DIR`, else discovered from the current directory) |
 | `--cli <PATH>` | Path to the `neon` engine CLI (default: `$NEON_CLI`, else auto-detected in `build/*`) |
-| `--theme dark\|light` | Start with the neon dark palette or the daylight palette |
+| `--theme dark\|neon\|light\|daylight` | Start with the neon dark palette (`dark`, `neon`) or the daylight palette (`light`, `daylight`) |
 | `--smoke-test` | Headless self-check used by CI; prints a JSON report and never opens a window |
 | `--version`, `-h` | Version and usage |
 
