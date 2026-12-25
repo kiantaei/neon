@@ -139,6 +139,9 @@ public tunnel unless you add authentication in front of it.
 | Entities | `scene_add_entity`, `scene_set_entity_transform`, `scene_set_entity_name`, `scene_remove_entity` (open scene only) |
 | Measure | `cpu_profile`, `physics_profile`, `ai_test`, `ai_profile`, `audio_test` |
 | Assets | `assets_list`, `assets_validate`, `assets_import`, `assets_cook` (supports `.glb`) |
+| Modeling | `model_primitive`, `model_list`, `model_export` |
+| Games | `game_scaffold`, `game_preview` |
+| Debugging | `log_diagnose` |
 | Quality | `run_tests` (`neon test --all`) |
 
 ### Required scene-before-entity workflow

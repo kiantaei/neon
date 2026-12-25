@@ -1,0 +1,1315 @@
+//! The NEON hybrid renderer: a deterministic software rasteriser that the IDE
+//! (and the MCP server) drive from the CPU, presented through the GPU canvas.
+//!
+//! The pipeline is deliberately explicit so that it is testable without a GPU,
+//! a display or a driver:
+//!
+//! 1. every instance is baked into world-space triangles,
+//! 2. triangles are clipped against the near plane and projected,
+//! 3. screen tiles are rasterised by parallel worker bands into their own
+//!    depth-sorted colour band (no locks, no shared mutable state),
+//! 4. each visible sample is shaded with a directional light, a hemispheric
+//!    ambient term, a Blinn-Phong specular lobe and ray-cast soft shadows,
+//! 5. bands are concatenated, supersample-resolved, tone mapped (ACES) and
+//!    gamma encoded into RGBA8 ready for the GPU canvas or a PNG capture.
+//!
+//! "GPU and CPU together" in practice: the CPU does geometry, shading and
+//! shadows (this module), the GPU does what it is good at — pixel compositing,
+//! window presentation and the UI — so the engine gets high sample quality
+//! without a render-thread round trip per frame.
+
+use std::io::{self, Write as _};
+use std::path::Path;
+
+use crate::mesh::Mesh;
+use crate::viewport::{Camera, Vec3};
+
+/// Near clip distance in view space.
+pub const NEAR_PLANE: f32 = 0.05;
+
+/// Highest supersampling factor the renderer resolves (`2` = 4 samples/pixel).
+pub const MAX_SAMPLING: u32 = 3;
+
+/// An opaque surface description.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    /// Base colour in linear space.
+    pub color: [f32; 3],
+    /// Micro-roughness in `0..=1`; low values give sharp highlights.
+    pub roughness: f32,
+    /// Metallic hint in `0..=1`; boosts specular and tinting.
+    pub metallic: f32,
+    /// Self illumination in `0..=1`.
+    pub emissive: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            color: [0.72, 0.76, 0.82],
+            roughness: 0.42,
+            metallic: 0.0,
+            emissive: 0.0,
+        }
+    }
+}
+
+impl Material {
+    /// A diffuse material with the given linear-sRGB colour.
+    pub fn new(color: [f32; 3]) -> Self {
+        Self {
+            color,
+            ..Self::default()
+        }
+    }
+
+    /// Builder: sets the roughness.
+    pub fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness.clamp(0.02, 1.0);
+        self
+    }
+
+    /// Builder: sets the metallic hint.
+    pub fn with_metallic(mut self, metallic: f32) -> Self {
+        self.metallic = metallic.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Builder: sets the emissive strength.
+    pub fn with_emissive(mut self, emissive: f32) -> Self {
+        self.emissive = emissive.clamp(0.0, 1.0);
+        self
+    }
+}
+
+/// One placed mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Instance {
+    /// Index into [`Scene::meshes`].
+    pub mesh: usize,
+    /// World-space translation.
+    pub position: Vec3,
+    /// Orientation quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Per-axis scale.
+    pub scale: Vec3,
+    /// Surface description.
+    pub material: Material,
+}
+
+impl Instance {
+    /// A unit-scaled, unrotated instance of `mesh`.
+    pub fn new(mesh: usize, position: Vec3) -> Self {
+        Self {
+            mesh,
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            material: Material::default(),
+        }
+    }
+
+    /// Builder: sets the material.
+    pub fn with_material(mut self, material: Material) -> Self {
+        self.material = material;
+        self
+    }
+
+    /// Builder: sets the scale.
+    pub fn with_scale(mut self, scale: Vec3) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Builder: sets the rotation.
+    pub fn with_rotation(mut self, rotation: [f32; 4]) -> Self {
+        self.rotation = rotation;
+        self
+    }
+}
+
+/// The single directional light plus the ambient sky that lights the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    /// Direction **towards** the light (normalised on use).
+    pub direction: Vec3,
+    /// Light colour in linear space.
+    pub color: [f32; 3],
+    /// Direct light intensity.
+    pub intensity: f32,
+    /// Ambient floor colour.
+    pub ambient: [f32; 3],
+    /// Sky colour above the horizon.
+    pub sky_top: [f32; 3],
+    /// Sky colour at the horizon.
+    pub sky_bottom: [f32; 3],
+    /// Fog colour.
+    pub fog: [f32; 3],
+    /// Fog falloff per squared world unit.
+    pub fog_density: f32,
+    /// Number of shadow rays per shaded sample (`1..=8`).
+    pub shadow_samples: u32,
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            direction: Vec3::new(-0.42, 0.86, 0.34).normalized(),
+            color: [1.0, 0.96, 0.90],
+            intensity: 2.55,
+            ambient: [0.13, 0.17, 0.24],
+            sky_top: [0.05, 0.09, 0.19],
+            sky_bottom: [0.19, 0.25, 0.33],
+            fog: [0.17, 0.21, 0.27],
+            fog_density: 0.010,
+            shadow_samples: 4,
+        }
+    }
+}
+
+/// A renderable scene: a mesh pool, the instances placed in it and one light.
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    /// Mesh pool.
+    pub meshes: Vec<Mesh>,
+    /// Placed instances.
+    pub instances: Vec<Instance>,
+    /// The scene light.
+    pub light: Light,
+}
+
+impl Scene {
+    /// An empty scene with the default light.
+    pub fn new() -> Self {
+        Self {
+            meshes: Vec::new(),
+            instances: Vec::new(),
+            light: Light::default(),
+        }
+    }
+
+    /// Adds a mesh to the pool and returns its index.
+    pub fn add_mesh(&mut self, mesh: Mesh) -> usize {
+        self.meshes.push(mesh);
+        self.meshes.len() - 1
+    }
+
+    /// Adds an instance and returns its index.
+    pub fn add_instance(&mut self, instance: Instance) -> usize {
+        self.instances.push(instance);
+        self.instances.len() - 1
+    }
+
+    /// Total triangle count of every instance.
+    pub fn triangle_count(&self) -> usize {
+        self.instances
+            .iter()
+            .filter_map(|instance| self.meshes.get(instance.mesh))
+            .map(|mesh| mesh.triangles())
+            .sum()
+    }
+}
+
+/// Quality and threading knobs for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// Output width in pixels.
+    pub width: usize,
+    /// Output height in pixels.
+    pub height: usize,
+    /// Supersampling factor (`1..=3`).
+    pub sampling: u32,
+    /// Worker bands; `0` picks the machine's parallelism.
+    pub threads: usize,
+    /// Whether shadow rays are cast.
+    pub shadows: bool,
+    /// Exposure multiplier applied before tone mapping.
+    pub exposure: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            width: 480,
+            height: 270,
+            sampling: 2,
+            threads: 0,
+            shadows: true,
+            exposure: 1.15,
+        }
+    }
+}
+
+impl Settings {
+    /// High sample counts, used for captures and thumbnails.
+    pub fn high_quality(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            sampling: 3,
+            threads: 0,
+            shadows: true,
+            exposure: 1.25,
+        }
+    }
+
+    /// Playable frame rates: one sample per pixel, no supersampling.
+    pub fn realtime(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            sampling: 1,
+            threads: 0,
+            shadows: true,
+            exposure: 1.15,
+        }
+    }
+}
+
+/// A resolved RGBA8 image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// Width in pixels.
+    pub width: usize,
+    /// Height in pixels.
+    pub height: usize,
+    /// RGBA bytes, row major, top row first.
+    pub pixels: Vec<u8>,
+    /// Triangles that survived near-plane clipping.
+    pub triangles: usize,
+}
+
+impl Frame {
+    /// One pixel as RGBA.
+    pub fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
+        let index = (y * self.width + x) * 4;
+        [
+            self.pixels[index],
+            self.pixels[index + 1],
+            self.pixels[index + 2],
+            self.pixels[index + 3],
+        ]
+    }
+
+    /// Perceptual luminance of one pixel in `0..=1`.
+    pub fn luminance(&self, x: usize, y: usize) -> f32 {
+        let pixel = self.pixel(x, y);
+        (0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32) / 255.0
+    }
+
+    /// Share of pixels that differ from the sky gradient of their own row.
+    pub fn coverage(&self, light: &Light, exposure: f32) -> f32 {
+        let mut covered = 0usize;
+        for y in 0..self.height {
+            let vertical = y as f32 / (self.height.max(2) - 1) as f32;
+            let sky = sky_color(light, exposure, vertical);
+            for x in 0..self.width {
+                let pixel = self.pixel(x, y);
+                if (pixel[0] as i32 - sky[0] as i32).abs() > 8
+                    || (pixel[1] as i32 - sky[1] as i32).abs() > 8
+                    || (pixel[2] as i32 - sky[2] as i32).abs() > 8
+                {
+                    covered += 1;
+                }
+            }
+        }
+        covered as f32 / (self.width * self.height).max(1) as f32
+    }
+
+    /// Writes the frame as a PNG file (stored deflate blocks, no dependencies).
+    pub fn save_png(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&self.to_png()?)
+    }
+
+    /// Encodes the frame as an in-memory PNG.
+    pub fn to_png(&self) -> io::Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(self.height * (self.width * 4 + 1));
+        for y in 0..self.height {
+            raw.push(0); // filter: none
+            let row = y * self.width * 4;
+            raw.extend_from_slice(&self.pixels[row..row + self.width * 4]);
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+
+        let mut header = Vec::with_capacity(13);
+        header.extend_from_slice(&(self.width as u32).to_be_bytes());
+        header.extend_from_slice(&(self.height as u32).to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, no interlace
+        push_chunk(&mut png, b"IHDR", &header);
+
+        let mut zlib = Vec::with_capacity(raw.len() + 16);
+        zlib.extend_from_slice(&[0x78, 0x01]);
+        for (index, block) in raw.chunks(65_535).enumerate() {
+            let last = index == raw.len().div_ceil(65_535).saturating_sub(1);
+            zlib.push(if last { 1 } else { 0 });
+            let length = block.len() as u16;
+            zlib.extend_from_slice(&length.to_le_bytes());
+            zlib.extend_from_slice(&(!length).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        if raw.is_empty() {
+            zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        Ok(png)
+    }
+}
+
+/// Renders `scene` through `camera`.
+pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
+    let width = settings.width.max(1);
+    let height = settings.height.max(1);
+    let sampling = settings.sampling.clamp(1, MAX_SAMPLING) as usize;
+    let render_width = width * sampling;
+    let render_height = height * sampling;
+
+    let eye = camera.eye();
+    let (right, up, forward) = camera.basis();
+    let prepared = prepare_triangles(scene, camera, render_width, render_height);
+
+    let threads = resolve_threads(settings.threads, render_height);
+    let light = scene.light;
+    let shadows = settings.shadows && light.shadow_samples > 0;
+    let bands = split_rows(render_height, threads);
+
+    let mut band_pixels: Vec<Vec<u8>> = Vec::with_capacity(bands.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands.len());
+        for &(row_start, row_end) in &bands {
+            let triangles = &prepared;
+            let instances = &scene.instances;
+            let meshes = &scene.meshes;
+            handles.push(scope.spawn(move || {
+                render_band(
+                    Band {
+                        width: render_width,
+                        height: render_height,
+                        row_start,
+                        row_end,
+                        eye,
+                        right,
+                        up,
+                        forward,
+                        light,
+                        exposure: settings.exposure,
+                        shadows,
+                    },
+                    triangles,
+                    instances,
+                    meshes,
+                )
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(band) => band_pixels.push(band),
+                Err(_) => band_pixels.push(Vec::new()),
+            }
+        }
+    });
+
+    let mut resolved = Vec::with_capacity(render_width * render_height * 4);
+    for band in &band_pixels {
+        resolved.extend_from_slice(band);
+    }
+    if resolved.len() < render_width * render_height * 4 {
+        resolved.resize(render_width * render_height * 4, 0);
+    }
+
+    let pixels = if sampling == 1 {
+        resolved
+    } else {
+        downsample(&resolved, render_width, render_height, sampling, width, height)
+    };
+
+    Frame {
+        width,
+        height,
+        pixels,
+        triangles: prepared.len(),
+    }
+}
+
+/// Shades one sample. `visibility` is the shadow term in `0..=1`.
+pub fn shade(
+    point: Vec3,
+    normal: Vec3,
+    material: Material,
+    light: &Light,
+    eye: Vec3,
+    visibility: f32,
+) -> [f32; 3] {
+    let n = normal.normalized();
+    let l = light.direction.normalized();
+    let to_eye = eye.sub(point);
+    let view = to_eye.normalized();
+    let half = l.add(view).normalized();
+
+    let diffuse = n.dot(l).max(0.0);
+    let exponent = (2.0 / material.roughness.powi(4) - 2.0).clamp(2.0, 2048.0);
+    let specular = n.dot(half).max(0.0).powf(exponent) * (1.0 - material.roughness);
+    let hemisphere = 0.35 + 0.65 * (0.5 * n.y + 0.5);
+
+    let distance = to_eye.length();
+    let mut color = [0.0f32; 3];
+    for channel in 0..3 {
+        let ambient = light.ambient[channel] * hemisphere;
+        let direct =
+            light.color[channel] * light.intensity * diffuse * visibility.clamp(0.0, 1.0);
+        let highlight = light.color[channel]
+            * light.intensity
+            * specular
+            * visibility.clamp(0.0, 1.0)
+            * (0.35 + 0.65 * material.metallic);
+        color[channel] = material.color[channel] * (ambient + direct)
+            + highlight
+            + material.color[channel] * material.emissive;
+    }
+
+    if light.fog_density > 0.0 {
+        let fog = 1.0 - (-light.fog_density * distance * distance).exp();
+        let fog = fog.clamp(0.0, 1.0);
+        for channel in 0..3 {
+            color[channel] = color[channel] * (1.0 - fog) + light.fog[channel] * fog;
+        }
+    }
+    color
+}
+
+/// ACES-style tone map followed by an sRGB transfer function.
+pub fn tonemap(color: [f32; 3], exposure: f32) -> [u8; 4] {
+    let mut out = [0u8, 0, 0, 255];
+    for channel in 0..3 {
+        let x = (color[channel] * exposure).max(0.0);
+        let a = 2.51;
+        let b = 0.03;
+        let c = 2.43;
+        let d = 0.59;
+        let e = 0.14;
+        let mapped = (x * (a * x + b) / (x * (c * x + d) + e)).clamp(0.0, 1.0);
+        let encoded = if mapped <= 0.003_130_8 {
+            12.92 * mapped
+        } else {
+            1.055 * mapped.powf(1.0 / 2.4) - 0.055
+        };
+        out[channel] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    out
+}
+
+/// The sky colour for a vertical position in `0..=1` (0 = top row).
+pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
+    let t = vertical.clamp(0.0, 1.0);
+    let color = [
+        light.sky_top[0] * (1.0 - t) + light.sky_bottom[0] * t,
+        light.sky_top[1] * (1.0 - t) + light.sky_bottom[1] * t,
+        light.sky_top[2] * (1.0 - t) + light.sky_bottom[2] * t,
+    ];
+    tonemap(color, exposure)
+}
+
+/// A world-space triangle ready for the rasteriser.
+#[derive(Clone, Copy, Debug)]
+struct Triangle {
+    // view-space positions
+    va: Vec3,
+    vb: Vec3,
+    vc: Vec3,
+    // view-space normals
+    na: Vec3,
+    nb: Vec3,
+    nc: Vec3,
+    // screen-space positions in render resolution
+    sa: [f32; 2],
+    sb: [f32; 2],
+    sc: [f32; 2],
+    material: Material,
+    /// Index of the instance that produced this triangle (self-shadow skip).
+    instance: usize,
+}
+
+/// Everything a worker band needs.
+#[derive(Clone, Copy)]
+struct Band {
+    width: usize,
+    height: usize,
+    row_start: usize,
+    row_end: usize,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    light: Light,
+    exposure: f32,
+    shadows: bool,
+}
+
+fn negate(v: Vec3) -> Vec3 {
+    Vec3::new(-v.x, -v.y, -v.z)
+}
+
+fn mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+fn conjugate(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn resolve_threads(requested: usize, rows: usize) -> usize {
+    let threads = if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(8)
+    } else {
+        requested
+    };
+    threads.clamp(1, rows.max(1))
+}
+
+fn split_rows(rows: usize, threads: usize) -> Vec<(usize, usize)> {
+    let threads = threads.max(1).min(rows.max(1));
+    let mut bands = Vec::with_capacity(threads);
+    let chunk = rows.div_ceil(threads);
+    let mut start = 0;
+    while start < rows {
+        let end = (start + chunk).min(rows);
+        bands.push((start, end));
+        start = end;
+    }
+    if bands.is_empty() {
+        bands.push((0, 0));
+    }
+    bands
+}
+
+/// World → view for one point.
+fn to_view(point: Vec3, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Vec3 {
+    let relative = point.sub(eye);
+    Vec3::new(
+        relative.dot(right),
+        relative.dot(up),
+        relative.dot(forward),
+    )
+}
+
+/// View → screen for one point; `None` when it is behind the near plane.
+fn to_screen(
+    view: Vec3,
+    width: usize,
+    height: usize,
+    focal: f32,
+) -> Option<[f32; 2]> {
+    if view.z <= NEAR_PLANE {
+        return None;
+    }
+    let aspect = width as f32 / height.max(1) as f32;
+    let x = view.x / (view.z * focal * aspect);
+    let y = view.y / (view.z * focal);
+    Some([
+        (x * 0.5 + 0.5) * width as f32,
+        (0.5 - y * 0.5) * height as f32,
+    ])
+}
+
+fn prepare_triangles(
+    scene: &Scene,
+    camera: &Camera,
+    width: usize,
+    height: usize,
+) -> Vec<Triangle> {
+    let eye = camera.eye();
+    let (right, up, forward) = camera.basis();
+    let focal = (camera.fov_y * 0.5).tan();
+    let mut triangles = Vec::new();
+
+    for (instance_index, instance) in scene.instances.iter().enumerate() {
+        let Some(mesh) = scene.meshes.get(instance.mesh) else {
+            continue;
+        };
+        for face in mesh.indices.chunks(3) {
+            if face.len() < 3 {
+                continue;
+            }
+            let mut polygon: Vec<(Vec3, Vec3)> = Vec::with_capacity(4);
+            for &index in face {
+                let Some(vertex) = mesh.vertices.get(index as usize) else {
+                    continue;
+                };
+                let scaled = mul(vertex.position, instance.scale);
+                let rotated = scaled.rotate(instance.rotation);
+                let world = rotated.add(instance.position);
+                let normal = vertex.normal.rotate(instance.rotation).normalized();
+                polygon.push((to_view(world, eye, right, up, forward), normal));
+            }
+            if polygon.len() < 3 {
+                continue;
+            }
+            let clipped = clip_near(&polygon);
+            if clipped.len() < 3 {
+                continue;
+            }
+            let anchor = clipped[0];
+            for index in 1..clipped.len() - 1 {
+                let a = anchor;
+                let b = clipped[index];
+                let c = clipped[index + 1];
+                let (Some(sa), Some(sb), Some(sc)) = (
+                    to_screen(a.0, width, height, focal),
+                    to_screen(b.0, width, height, focal),
+                    to_screen(c.0, width, height, focal),
+                ) else {
+                    continue;
+                };
+                triangles.push(Triangle {
+                    va: a.0,
+                    vb: b.0,
+                    vc: c.0,
+                    na: a.1,
+                    nb: b.1,
+                    nc: c.1,
+                    sa,
+                    sb,
+                    sc,
+                    material: instance.material,
+                    instance: instance_index,
+                });
+            }
+        }
+    }
+    triangles
+}
+
+/// Clips a view-space polygon against the near plane.
+fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+    let mut output: Vec<(Vec3, Vec3)> = Vec::with_capacity(polygon.len() + 1);
+    for index in 0..polygon.len() {
+        let current = polygon[index];
+        let next = polygon[(index + 1) % polygon.len()];
+        let current_inside = current.0.z >= NEAR_PLANE;
+        let next_inside = next.0.z >= NEAR_PLANE;
+        if current_inside {
+            output.push(current);
+        }
+        if current_inside != next_inside {
+            let t = (NEAR_PLANE - current.0.z) / (next.0.z - current.0.z);
+            let position = lerp(current.0, next.0, t);
+            let normal = lerp(current.1, next.1, t).normalized();
+            output.push((position, normal));
+        }
+    }
+    output
+}
+
+fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3::new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+    )
+}
+
+fn edge(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn render_band(
+    band: Band,
+    triangles: &[Triangle],
+    instances: &[Instance],
+    meshes: &[Mesh],
+) -> Vec<u8> {
+    let width = band.width;
+    let rows = band.row_end.saturating_sub(band.row_start);
+    let mut pixels = vec![0u8; rows * width * 4];
+    let mut depth = vec![f32::INFINITY; rows * width];
+
+    for y in band.row_start..band.row_end {
+        let vertical = y as f32 / (band.height.max(2) - 1) as f32;
+        let index = y - band.row_start;
+        let sky = sky_color(&band.light, band.exposure, vertical.min(1.0));
+        for x in 0..width {
+            let offset = (index * width + x) * 4;
+            pixels[offset] = sky[0];
+            pixels[offset + 1] = sky[1];
+            pixels[offset + 2] = sky[2];
+            pixels[offset + 3] = sky[3];
+        }
+    }
+
+    for triangle in triangles {
+        let area = edge(triangle.sa, triangle.sb, triangle.sc);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let min_x = triangle
+            .sa[0]
+            .min(triangle.sb[0])
+            .min(triangle.sc[0])
+            .floor()
+            .clamp(0.0, width as f32 - 1.0) as usize;
+        let max_x = triangle
+            .sa[0]
+            .max(triangle.sb[0])
+            .max(triangle.sc[0])
+            .ceil()
+            .clamp(0.0, width as f32 - 1.0) as usize;
+        let min_y = triangle
+            .sa[1]
+            .min(triangle.sb[1])
+            .min(triangle.sc[1])
+            .floor()
+            .max(band.row_start as f32)
+            .min(band.row_end as f32 - 1.0);
+        let max_y = triangle
+            .sa[1]
+            .max(triangle.sb[1])
+            .max(triangle.sc[1])
+            .ceil()
+            .min(band.row_end as f32 - 1.0);
+        if max_y < 0.0 || min_y > max_y {
+            continue;
+        }
+        let min_y = min_y as usize;
+        let max_y = max_y as usize;
+
+        let inv_area = 1.0 / area;
+        for y in min_y..=max_y {
+            let row = y - band.row_start;
+            for x in min_x..=max_x {
+                let sample = [x as f32 + 0.5, y as f32 + 0.5];
+                let w0 = edge(triangle.sb, triangle.sc, sample) * inv_area;
+                let w1 = edge(triangle.sc, triangle.sa, sample) * inv_area;
+                let w2 = edge(triangle.sa, triangle.sb, sample) * inv_area;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                if !(w0.is_finite() && w1.is_finite() && w2.is_finite()) {
+                    continue;
+                }
+                let iz = w0 / triangle.va.z + w1 / triangle.vb.z + w2 / triangle.vc.z;
+                if iz <= 0.0 {
+                    continue;
+                }
+                let z = 1.0 / iz;
+                let slot = row * width + x;
+                if z >= depth[slot] {
+                    continue;
+                }
+                depth[slot] = z;
+
+                let x_view = (w0 * triangle.va.x / triangle.va.z
+                    + w1 * triangle.vb.x / triangle.vb.z
+                    + w2 * triangle.vc.x / triangle.vc.z)
+                    * z;
+                let y_view = (w0 * triangle.va.y / triangle.va.z
+                    + w1 * triangle.vb.y / triangle.vb.z
+                    + w2 * triangle.vc.y / triangle.vc.z)
+                    * z;
+                let normal = Vec3::new(
+                    (w0 * triangle.na.x / triangle.va.z
+                        + w1 * triangle.nb.x / triangle.vb.z
+                        + w2 * triangle.nc.x / triangle.vc.z)
+                        * z,
+                    (w0 * triangle.na.y / triangle.va.z
+                        + w1 * triangle.nb.y / triangle.vb.z
+                        + w2 * triangle.nc.y / triangle.vc.z)
+                        * z,
+                    (w0 * triangle.na.z / triangle.va.z
+                        + w1 * triangle.nb.z / triangle.vb.z
+                        + w2 * triangle.nc.z / triangle.vc.z)
+                        * z,
+                )
+                .normalized();
+
+                let view_point = Vec3::new(x_view, y_view, z);
+                let world = band
+                    .eye
+                    .add(band.right.scale(view_point.x))
+                    .add(band.up.scale(view_point.y))
+                    .add(band.forward.scale(view_point.z));
+
+                let visibility = if band.shadows {
+                    shadow_visibility(world, normal, instances, meshes, &band.light, triangle.instance)
+                } else {
+                    1.0
+                };
+                let linear = shade(
+                    world,
+                    normal,
+                    triangle.material,
+                    &band.light,
+                    band.eye,
+                    visibility,
+                );
+                let encoded = tonemap(linear, band.exposure);
+                let offset = slot * 4;
+                pixels[offset] = encoded[0];
+                pixels[offset + 1] = encoded[1];
+                pixels[offset + 2] = encoded[2];
+                pixels[offset + 3] = encoded[3];
+            }
+        }
+    }
+    pixels
+}
+
+/// Fraction of shadow rays that reach the light from `point`.
+fn shadow_visibility(
+    point: Vec3,
+    normal: Vec3,
+    instances: &[Instance],
+    meshes: &[Mesh],
+    light: &Light,
+    skip: usize,
+) -> f32 {
+    let samples = light.shadow_samples.clamp(1, 8) as usize;
+    let direction = light.direction.normalized();
+    let origin = point.add(normal.scale(0.02));
+    let mut lit = 0usize;
+
+    // A fixed low-discrepancy offset pattern keeps this deterministic.
+    const OFFSETS: [(f32, f32); 8] = [
+        (0.0, 0.0),
+        (0.06, 0.0),
+        (-0.06, 0.0),
+        (0.0, 0.06),
+        (0.0, -0.06),
+        (0.045, 0.045),
+        (-0.045, 0.045),
+        (-0.045, -0.045),
+    ];
+    let side = if direction.y.abs() > 0.95 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        direction.cross(Vec3::new(0.0, 1.0, 0.0)).normalized()
+    };
+    let side_up = side.cross(direction).normalized();
+
+    for offset in OFFSETS.iter().take(samples) {
+        let ray = direction
+            .add(side.scale(offset.0))
+            .add(side_up.scale(offset.1))
+            .normalized();
+        if !occluded(origin, ray, instances, meshes, skip) {
+            lit += 1;
+        }
+    }
+    lit as f32 / samples as f32
+}
+
+/// `true` when the ray hits any instance's object-space unit box.
+fn occluded(
+    origin: Vec3,
+    direction: Vec3,
+    instances: &[Instance],
+    meshes: &[Mesh],
+    skip: usize,
+) -> bool {
+    for (index, instance) in instances.iter().enumerate() {
+        if index == skip {
+            continue;
+        }
+        let Some(mesh) = meshes.get(instance.mesh) else {
+            continue;
+        };
+        let Some((minimum, maximum)) = mesh.bounds() else {
+            continue;
+        };
+        let inverse = conjugate(instance.rotation);
+        let scale = Vec3::new(
+            if instance.scale.x.abs() < 1e-5 {
+                1e-5
+            } else {
+                instance.scale.x
+            },
+            if instance.scale.y.abs() < 1e-5 {
+                1e-5
+            } else {
+                instance.scale.y
+            },
+            if instance.scale.z.abs() < 1e-5 {
+                1e-5
+            } else {
+                instance.scale.z
+            },
+        );
+        let local_origin = mul(negate(instance.position).add(origin).rotate(inverse), invert(scale));
+        let local_direction = mul(direction.rotate(inverse), invert(scale));
+        if slab_intersection(local_origin, local_direction, minimum, maximum) {
+            return true;
+        }
+    }
+    false
+}
+
+fn invert(v: Vec3) -> Vec3 {
+    Vec3::new(1.0 / v.x, 1.0 / v.y, 1.0 / v.z)
+}
+
+/// Slab test against an axis-aligned box.
+fn slab_intersection(origin: Vec3, direction: Vec3, minimum: Vec3, maximum: Vec3) -> bool {
+    let mut near = 0.001_f32;
+    let mut far = f32::INFINITY;
+    let axes = [
+        (origin.x, direction.x, minimum.x, maximum.x),
+        (origin.y, direction.y, minimum.y, maximum.y),
+        (origin.z, direction.z, minimum.z, maximum.z),
+    ];
+    for (origin, direction, minimum, maximum) in axes {
+        if direction.abs() < 1e-8 {
+            if origin < minimum || origin > maximum {
+                return false;
+            }
+            continue;
+        }
+        let inverse = 1.0 / direction;
+        let mut t0 = (minimum - origin) * inverse;
+        let mut t1 = (maximum - origin) * inverse;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        near = near.max(t0);
+        far = far.min(t1);
+        if near > far {
+            return false;
+        }
+    }
+    true
+}
+
+fn downsample(
+    source: &[u8],
+    render_width: usize,
+    render_height: usize,
+    sampling: usize,
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    let samples = (sampling * sampling) as u32;
+    for y in 0..height {
+        for x in 0..width {
+            let mut total = [0u32; 4];
+            for sy in 0..sampling {
+                let row = y * sampling + sy;
+                if row >= render_height {
+                    continue;
+                }
+                for sx in 0..sampling {
+                    let column = x * sampling + sx;
+                    if column >= render_width {
+                        continue;
+                    }
+                    let offset = (row * render_width + column) * 4;
+                    for channel in 0..4 {
+                        total[channel] += source[offset + channel] as u32;
+                    }
+                }
+            }
+            let offset = (y * width + x) * 4;
+            for channel in 0..4 {
+                pixels[offset + channel] = (total[channel] / samples) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = png.len();
+    png.extend_from_slice(kind);
+    png.extend_from_slice(data);
+    let crc = crc32(&png[start..]);
+    png.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for byte in data {
+        a = (a + *byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh;
+
+    fn ground_and_box() -> Scene {
+        let mut scene = Scene::new();
+        let plane = scene.add_mesh(mesh::plane(12.0));
+        let cube = scene.add_mesh(mesh::box_mesh());
+        scene.add_instance(
+            Instance::new(plane, Vec3::new(0.0, 0.0, 0.0))
+                .with_material(Material::new([0.55, 0.58, 0.62]).with_roughness(0.85)),
+        );
+        scene.add_instance(
+            Instance::new(cube, Vec3::new(0.0, 1.0, 0.0))
+                .with_material(Material::new([0.90, 0.42, 0.20]).with_roughness(0.25)),
+        );
+        scene
+    }
+
+    fn camera() -> Camera {
+        let mut camera = Camera::default();
+        camera.yaw = 0.6;
+        camera.pitch = 0.45;
+        camera.distance = 7.0;
+        camera.target = Vec3::new(0.0, 0.6, 0.0);
+        camera
+    }
+
+    #[test]
+    fn renders_a_lit_scene() {
+        let scene = ground_and_box();
+        let frame = render(&scene, &camera(), Settings {
+            width: 96,
+            height: 54,
+            sampling: 1,
+            threads: 1,
+            shadows: true,
+            exposure: 1.15,
+        });
+        assert_eq!(frame.width, 96);
+        assert_eq!(frame.height, 54);
+        assert_eq!(frame.pixels.len(), 96 * 54 * 4);
+        assert!(frame.triangles >= 14, "expected ground and box triangles");
+        let coverage = frame.coverage(&scene.light, 1.15);
+        assert!(coverage > 0.15, "coverage {coverage} too low");
+    }
+
+    #[test]
+    fn near_geometry_wins_the_depth_test() {
+        // Two upright quads, one at z = 3 and one at z = -3, seen from z = +6.
+        let upright = [std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+        let mut scene = Scene::new();
+        let quad = scene.add_mesh(mesh::plane(40.0));
+        scene.add_instance(
+            Instance::new(quad, Vec3::new(0.0, 1.0, -3.0))
+                .with_rotation(upright)
+                .with_material(Material::new([4.0, 0.02, 0.02])),
+        );
+        scene.add_instance(
+            Instance::new(quad, Vec3::new(0.0, 1.0, 3.0))
+                .with_rotation(upright)
+                .with_material(Material::new([0.02, 4.0, 0.02])),
+        );
+        let mut camera = Camera::default();
+        camera.yaw = 0.0;
+        camera.pitch = 0.0;
+        camera.distance = 6.0;
+        camera.target = Vec3::new(0.0, 1.0, 0.0);
+        let frame = render(&scene, &camera, Settings {
+            width: 32,
+            height: 32,
+            sampling: 1,
+            threads: 1,
+            shadows: false,
+            exposure: 1.0,
+        });
+        let centre = frame.pixel(16, 16);
+        assert!(
+            centre[1] > centre[0],
+            "nearer green quad must win the depth test: {centre:?}"
+        );
+    }
+
+    #[test]
+    fn shadows_darken_the_ground_under_the_box() {
+        let scene = ground_and_box();
+        let mut camera = Camera::default();
+        camera.yaw = 0.35;
+        camera.pitch = 0.75;
+        camera.distance = 9.0;
+        camera.target = Vec3::new(0.0, 0.5, 0.0);
+        let settings = Settings {
+            width: 96,
+            height: 96,
+            sampling: 1,
+            threads: 1,
+            shadows: true,
+            exposure: 1.0,
+        };
+        let shaded = render(&scene, &camera, settings);
+        let lit = render(&scene, &camera, Settings {
+            shadows: false,
+            ..settings
+        });
+
+        let total = |frame: &Frame| {
+            let mut sum = 0.0_f32;
+            for y in 0..frame.height {
+                for x in 0..frame.width {
+                    sum += frame.luminance(x, y);
+                }
+            }
+            sum
+        };
+        let shaded_total = total(&shaded);
+        let lit_total = total(&lit);
+        assert!(
+            shaded_total < lit_total,
+            "shadow rays must remove light: {shaded_total} vs {lit_total}"
+        );
+
+        let mut darkest = 1.0_f32;
+        let mut brightest = 0.0_f32;
+        for y in 0..shaded.height {
+            for x in 0..shaded.width {
+                let luminance = shaded.luminance(x, y);
+                darkest = darkest.min(luminance);
+                brightest = brightest.max(luminance);
+            }
+        }
+        assert!(brightest > darkest + 0.05, "expected contrast in the frame");
+    }
+
+    #[test]
+    fn worker_bands_are_deterministic() {
+        let scene = ground_and_box();
+        let settings = Settings {
+            width: 64,
+            height: 40,
+            sampling: 2,
+            threads: 1,
+            shadows: true,
+            exposure: 1.15,
+        };
+        let single = render(&scene, &camera(), settings);
+        let parallel = render(&scene, &camera(), Settings {
+            threads: 4,
+            ..settings
+        });
+        assert_eq!(single.pixels, parallel.pixels);
+    }
+
+    #[test]
+    fn supersampling_resolves_to_the_requested_size() {
+        let scene = ground_and_box();
+        let frame = render(&scene, &camera(), Settings {
+            width: 40,
+            height: 24,
+            sampling: 3,
+            threads: 2,
+            shadows: false,
+            exposure: 1.0,
+        });
+        assert_eq!(frame.pixels.len(), 40 * 24 * 4);
+    }
+
+    #[test]
+    fn tone_mapping_is_monotonic() {
+        let mut previous = 0u8;
+        for step in 0..40 {
+            let value = step as f32 * 0.2;
+            let mapped = tonemap([value, value, value], 1.0)[0];
+            assert!(mapped >= previous, "tonemap must not go backwards");
+            previous = mapped;
+        }
+        assert_eq!(tonemap([0.0, 0.0, 0.0], 1.0)[0], 0);
+        assert_eq!(tonemap([100.0, 100.0, 100.0], 1.0)[0], 255);
+    }
+
+    #[test]
+    fn shaded_surfaces_respond_to_light_direction() {
+        let light = Light::default();
+        let eye = Vec3::new(0.0, 2.0, 4.0);
+        let material = Material::new([0.8, 0.8, 0.8]);
+        let facing = shade(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            material,
+            &light,
+            eye,
+            1.0,
+        );
+        let away = shade(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            material,
+            &light,
+            eye,
+            1.0,
+        );
+        assert!(facing[1] > away[1], "lit side must be brighter");
+        let shadowed = shade(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            material,
+            &light,
+            eye,
+            0.0,
+        );
+        assert!(shadowed[1] < facing[1], "shadow term must darken");
+    }
+
+    #[test]
+    fn png_capture_is_well_formed() {
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            pixels: vec![255; 2 * 2 * 4],
+            triangles: 0,
+        };
+        let png = frame.to_png().unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+        let tail = &png[png.len() - 8..];
+        assert_eq!(&tail[..4], b"IEND");
+        // The IEND chunk is empty, so its CRC is the well-known constant.
+        assert_eq!(
+            u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]),
+            0xae42_6082
+        );
+
+        let path = std::env::temp_dir().join(format!("neon-render-{}.png", std::process::id()));
+        frame.save_png(&path).unwrap();
+        let written = std::fs::metadata(&path).unwrap().len();
+        assert!(written > 8);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn near_plane_clipping_keeps_the_visible_part() {
+        let behind = (
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let ahead = (
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let third = (
+            Vec3::new(1.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let clipped = clip_near(&[behind, ahead, third]);
+        assert!(clipped.len() >= 3);
+        assert!(clipped.iter().all(|(position, _)| position.z >= NEAR_PLANE - 1e-6));
+    }
+}

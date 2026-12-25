@@ -17,7 +17,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::debug;
 use crate::json::Json;
+use crate::mesh::PrimitiveKind;
+use crate::model::ModelDocument;
+use crate::render::Settings;
 use crate::process::{self, Output};
 use crate::project::Project;
 use crate::scene::{Scene, Transform};
@@ -343,6 +347,12 @@ impl McpServer {
             "model_create" => self.model_command("create", arguments),
             "run_tests" => self.engine_command(&["test", "--all"]),
             "build_engine" => self.build_engine(arguments),
+            "model_primitive" => self.model_primitive(arguments),
+            "model_list" => self.model_list(arguments),
+            "model_export" => self.model_export(arguments),
+            "game_scaffold" => self.game_scaffold(arguments),
+            "game_preview" => self.game_preview(arguments),
+            "log_diagnose" => self.log_diagnose(arguments),
             other => Err(format!(
                 "unknown tool '{other}'. Call tools/list to see the supported surface."
             )),
@@ -351,6 +361,183 @@ impl McpServer {
             Ok(payload) => ToolOutcome::success(payload),
             Err(message) => ToolOutcome::failure(message),
         }
+    }
+
+    // -- studio tools -----------------------------------------------------
+
+    fn load_model(&self, arguments: &Json) -> Result<(PathBuf, ModelDocument), String> {
+        let path = require_string(arguments, "path")?;
+        let target = self.confine(&path)?;
+        if !target.is_file() {
+            return Err(format!("{path} does not exist; create it with game_scaffold first"));
+        }
+        let document = ModelDocument::load(&target)?;
+        Ok((target, document))
+    }
+
+    fn model_primitive(&mut self, arguments: &Json) -> Result<Json, String> {
+        let kind_name = require_string(arguments, "primitive")?;
+        let kind = PrimitiveKind::parse(&kind_name)
+            .ok_or_else(|| format!("unknown primitive '{kind_name}'"))?;
+        let (target, mut document) = self.load_model(arguments)?;
+        let mut node = model_node(kind, arguments)?;
+        node.name = match arguments.get("name").and_then(Json::as_str) {
+            Some(name) => document.unique_name(name),
+            None => document.unique_name(kind.as_str()),
+        };
+        let index = document.add(node);
+        document
+            .save(&target)
+            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        let saved = document
+            .nodes
+            .get(index)
+            .map(|node| node.to_json())
+            .unwrap_or(Json::Null);
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("path", Json::from(target.display().to_string())),
+            ("index", Json::number(index as f64)),
+            ("nodes", Json::number(document.nodes.len() as f64)),
+            ("triangles", Json::number(document.triangles() as f64)),
+            ("node", saved),
+        ]))
+    }
+
+    fn model_list(&mut self, arguments: &Json) -> Result<Json, String> {
+        let (target, document) = self.load_model(arguments)?;
+        let nodes = document
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                Json::obj([
+                    ("index", Json::number(index as f64)),
+                    ("name", Json::from(node.name.as_str())),
+                    ("primitive", Json::from(node.kind.as_str())),
+                    ("position", Json::Array(
+                        node.position
+                            .iter()
+                            .map(|value| Json::number(*value as f64))
+                            .collect(),
+                    )),
+                    ("scale", Json::Array(
+                        node.scale
+                            .iter()
+                            .map(|value| Json::number(*value as f64))
+                            .collect(),
+                    )),
+                    ("visible", Json::Bool(node.visible)),
+                ])
+            })
+            .collect();
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("path", Json::from(target.display().to_string())),
+            ("name", Json::from(document.name.as_str())),
+            ("nodes", Json::Array(nodes)),
+            ("triangles", Json::number(document.triangles() as f64)),
+            ("vertices", Json::number(document.vertices() as f64)),
+        ]))
+    }
+
+    fn model_export(&mut self, arguments: &Json) -> Result<Json, String> {
+        let (target, document) = self.load_model(arguments)?;
+        let obj = target.with_extension("obj");
+        let (obj_path, mtl_path, triangles) = document
+            .export_obj(&obj)
+            .map_err(|error| format!("cannot export {}: {error}", obj.display()))?;
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("obj", Json::from(obj_path.display().to_string())),
+            ("mtl", Json::from(mtl_path.display().to_string())),
+            ("triangles", Json::number(triangles as f64)),
+        ]))
+    }
+
+    fn game_scaffold(&mut self, arguments: &Json) -> Result<Json, String> {
+        let name = require_string(arguments, "name")?;
+        let relative = match arguments.get("path").and_then(Json::as_str) {
+            Some(path) => path.to_string(),
+            None => format!("games/{}", name.replace(' ', "_").to_lowercase()),
+        };
+        let directory = self.confine(&relative)?;
+        let scaffold = crate::game::scaffold(&directory, &name)?;
+        let files = scaffold
+            .files
+            .iter()
+            .map(|path| Json::from(path.display().to_string()))
+            .collect();
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("path", Json::from(directory.display().to_string())),
+            ("files", Json::Array(files)),
+            ("config", scaffold.config.to_json()),
+        ]))
+    }
+
+    fn game_preview(&mut self, arguments: &Json) -> Result<Json, String> {
+        let width = arguments
+            .get("width")
+            .and_then(Json::as_usize)
+            .unwrap_or(960)
+            .clamp(64, 4096);
+        let height = arguments
+            .get("height")
+            .and_then(Json::as_usize)
+            .unwrap_or(540)
+            .clamp(36, 4096);
+        let settings = Settings::high_quality(width, height);
+        let frame = match arguments.get("path").and_then(Json::as_str) {
+            Some(path) => {
+                let target = self.confine(path)?;
+                let document = ModelDocument::load(&target)?;
+                document.render_preview(settings)
+            }
+            None => {
+                let runtime =
+                    crate::game::Runtime::starter(crate::game::GameConfig::named("preview"));
+                runtime.render(&runtime.chase_camera(), settings)
+            }
+        };
+        let out = match arguments.get("out").and_then(Json::as_str) {
+            Some(path) => self.confine(path)?,
+            None => self.project.root().join("dist").join("preview.png"),
+        };
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        frame
+            .save_png(&out)
+            .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("out", Json::from(out.display().to_string())),
+            ("width", Json::number(frame.width as f64)),
+            ("height", Json::number(frame.height as f64)),
+            ("triangles", Json::number(frame.triangles as f64)),
+        ]))
+    }
+
+    fn log_diagnose(&mut self, arguments: &Json) -> Result<Json, String> {
+        let text = require_string(arguments, "text")?;
+        let mut log = debug::DebugLog::new(4000);
+        log.push_block(debug::Stream::Stdout, &text);
+        let report = debug::diagnose(&text, None, false);
+        Ok(Json::obj([
+            ("ok", Json::Bool(true)),
+            ("lines", Json::number(log.len() as f64)),
+            ("errors", Json::number(log.error_count() as f64)),
+            ("warnings", Json::number(log.warning_count() as f64)),
+            ("summary", Json::from(log.summary())),
+            (
+                "first_failure",
+                report
+                    .map(|report| Json::from(report.summary))
+                    .unwrap_or(Json::Null),
+            ),
+        ]))
     }
 
     // -- tool definitions -------------------------------------------------
@@ -527,6 +714,57 @@ impl McpServer {
                 "Configure and build the C++ engine with CMake. `preset` defaults to release.",
                 Json::obj([("preset", Json::obj([("type", Json::from("string"))]))]),
                 &[],
+            ),
+            definition(
+                "model_primitive",
+                "Add a primitive to a `.model.json` document (the IDE modeler's format) and save it. `primitive` is box, sphere, cylinder, cone, torus or plane.",
+                Json::obj([
+                    ("path", Json::obj([("type", Json::from("string"))])),
+                    ("primitive", Json::obj([("type", Json::from("string"))])),
+                    ("name", Json::obj([("type", Json::from("string"))])),
+                    ("position", vec3_schema()),
+                    ("scale", vec3_schema()),
+                    ("color", vec3_schema()),
+                ]),
+                &["path", "primitive"],
+            ),
+            definition(
+                "model_list",
+                "List the nodes of a `.model.json` document with transforms, materials and triangle counts.",
+                Json::obj([("path", Json::obj([("type", Json::from("string"))]))]),
+                &["path"],
+            ),
+            definition(
+                "model_export",
+                "Export a `.model.json` document as Wavefront OBJ + MTL, which the engine imports directly.",
+                Json::obj([("path", Json::obj([("type", Json::from("string"))]))]),
+                &["path"],
+            ),
+            definition(
+                "game_scaffold",
+                "Create a playable game project (config, level model, engine scene, README) that the IDE opens and plays.",
+                Json::obj([
+                    ("name", Json::obj([("type", Json::from("string"))])),
+                    ("path", Json::obj([("type", Json::from("string"))])),
+                ]),
+                &["name"],
+            ),
+            definition(
+                "game_preview",
+                "Render a high-quality PNG preview of a model document or of the playable starter level.",
+                Json::obj([
+                    ("path", Json::obj([("type", Json::from("string"))])),
+                    ("out", Json::obj([("type", Json::from("string"))])),
+                    ("width", Json::obj([("type", Json::from("number"))])),
+                    ("height", Json::obj([("type", Json::from("number"))])),
+                ]),
+                &[],
+            ),
+            definition(
+                "log_diagnose",
+                "Classify a build or run log: counts errors and warnings and names the first failure.",
+                Json::obj([("text", Json::obj([("type", Json::from("string"))]))]),
+                &["text"],
             ),
         ]
     }
@@ -1070,6 +1308,21 @@ fn vec4_schema() -> Json {
     ])
 }
 
+/// Builds a modeler node from tool arguments.
+fn model_node(kind: PrimitiveKind, arguments: &Json) -> Result<crate::model::Node, String> {
+    let mut node = crate::model::Node::new(kind.as_str(), kind);
+    if let Some(position) = optional_vec::<3>(arguments, "position")? {
+        node.position = position;
+    }
+    if let Some(scale) = optional_vec::<3>(arguments, "scale")? {
+        node.scale = scale;
+    }
+    if let Some(color) = optional_vec::<3>(arguments, "color")? {
+        node.color = color;
+    }
+    Ok(node)
+}
+
 fn require_string(arguments: &Json, key: &str) -> Result<String, String> {
     arguments
         .get(key)
@@ -1245,6 +1498,130 @@ mod tests {
     }
 
     #[test]
+    fn studio_tools_build_and_export_a_model() {
+        let (mut server, _, project) = server("studio-model");
+
+        let scaffold = server.call_tool(
+            "game_scaffold",
+            &Json::obj([
+                ("name", Json::from("Studio Test")),
+                ("path", Json::from("games/studio_test")),
+            ]),
+        );
+        assert!(scaffold.ok, "{}", scaffold.text());
+        assert!(project
+            .root()
+            .join("games/studio_test/assets/level.model.json")
+            .is_file());
+
+        let added = server.call_tool(
+            "model_primitive",
+            &Json::obj([
+                ("path", Json::from("games/studio_test/assets/level.model.json")),
+                ("primitive", Json::from("cone")),
+                (
+                    "position",
+                    Json::Array(vec![
+                        Json::number(1.0),
+                        Json::number(2.0),
+                        Json::number(0.0),
+                    ]),
+                ),
+            ]),
+        );
+        assert!(added.ok, "{}", added.text());
+        assert_eq!(added.payload.get("nodes").and_then(Json::as_usize), Some(4));
+
+        let listed = server.call_tool(
+            "model_list",
+            &Json::obj([(
+                "path",
+                Json::from("games/studio_test/assets/level.model.json"),
+            )]),
+        );
+        assert!(listed.ok, "{}", listed.text());
+        let nodes = listed
+            .payload
+            .get("nodes")
+            .and_then(Json::as_array)
+            .expect("nodes array");
+        assert_eq!(nodes.len(), 4);
+        assert!(listed
+            .payload
+            .get("triangles")
+            .and_then(Json::as_usize)
+            .unwrap_or(0)
+            > 0);
+
+        let exported = server.call_tool(
+            "model_export",
+            &Json::obj([(
+                "path",
+                Json::from("games/studio_test/assets/level.model.json"),
+            )]),
+        );
+        assert!(exported.ok, "{}", exported.text());
+        let obj = exported
+            .payload
+            .get("obj")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert!(std::path::Path::new(&obj).is_file());
+
+        let preview = server.call_tool(
+            "game_preview",
+            &Json::obj([
+                ("width", Json::number(64.0)),
+                ("height", Json::number(40.0)),
+                ("out", Json::from("dist/preview.png")),
+            ]),
+        );
+        assert!(preview.ok, "{}", preview.text());
+        assert!(project.root().join("dist/preview.png").is_file());
+    }
+
+    #[test]
+    fn unknown_primitives_and_missing_files_are_refused() {
+        let (mut server, _, _) = server("studio-refuse");
+        let bad = server.call_tool(
+            "model_primitive",
+            &Json::obj([
+                ("path", Json::from("assets/nope.model.json")),
+                ("primitive", Json::from("blob")),
+            ]),
+        );
+        assert!(!bad.ok);
+        let missing = server.call_tool(
+            "model_list",
+            &Json::obj([("path", Json::from("assets/nope.model.json"))]),
+        );
+        assert!(!missing.ok);
+    }
+
+    #[test]
+    fn log_diagnose_explains_a_failure() {
+        let (mut server, _, _) = server("studio-log");
+        let outcome = server.call_tool(
+            "log_diagnose",
+            &Json::obj([(
+                "text",
+                Json::from("building\nwarning: slow\nerror: link failed\n"),
+            )]),
+        );
+        assert!(outcome.ok);
+        assert_eq!(outcome.payload.get("errors").and_then(Json::as_usize), Some(1));
+        assert_eq!(
+            outcome.payload.get("warnings").and_then(Json::as_usize),
+            Some(1)
+        );
+        assert_eq!(
+            outcome.payload.get("first_failure").and_then(Json::as_str),
+            Some("error: link failed")
+        );
+    }
+
+    #[test]
     fn answers_initialize() {
         let (mut server, _, _) = server("init");
         let response = server
@@ -1307,6 +1684,9 @@ mod tests {
             "scene_add_entity",
             "run_tests",
             "build_engine",
+            "model_primitive",
+            "game_scaffold",
+            "game_preview",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }

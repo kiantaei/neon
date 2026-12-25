@@ -38,7 +38,7 @@ On Linux the IDE needs the usual GPUI system libraries
 ```
 ┌ title bar ── project · engine version · Build/Test/Play/Validate/MCP/Theme ┐
 ├ project tree ─┬ tab strip ───────────────────────────┬ inspector ──────────┤
-│ files, scenes │ code editor | 3D viewport | MCP panel │ scene, transform,   │
+│ files, scenes │ code | viewport | MCP | studio       │ scene, transform,   │
 │ outliner      │                                      │ engine facts        │
 ├───────────────┴ build console ───────────────────────┴─────────────────────┤
 └ status bar ── job · scene · Ln/Col · language · MCP tool count ────────────┘
@@ -70,6 +70,30 @@ selected entity. Editing is direct:
 The inspector exposes ±steppers for position and scale, entity creation and
 deletion. Every change is written back atomically through the scene model, so the
 MCP server and the IDE always agree on what is on disk.
+
+### Studio pane (`Ctrl+4`)
+
+The studio is the answer to "I should not need another program to make this game".
+It puts the modeler, the playable runtime and the debug log in one pane and hands
+all of it to `neon-core`, so the same code runs headless in CI and in the MCP
+server.
+
+- **Modeler.** `+ Box`, `+ Sphere`, `+ Cylinder`, `+ Cone`, `+ Torus`, `+ Plane`
+  append nodes to the open document (the first `assets/*.model.json`, else
+  `assets/model.model.json` created from a starter room). The node list selects a
+  node; `X±`/`Y±`/`Z±` nudge it, `Scale±` grows or shrinks it, and duplicate /
+  remove work on the selection. `Ctrl+5` saves, `Export OBJ` writes
+  `<name>.obj` + `<name>.mtl` next to the document for the engine's asset cooker.
+- **Play.** `Play`/`Restart`/`Stop` drive the game runtime at a clamped 0.1 s
+  timestep: `WASD`/arrows steer, `Space` jumps, the chase camera follows, and the
+  HUD shows blocks, pickups and score.
+- **Capture.** `Capture` renders the current view at 1280×720 through the
+  supersampled CPU renderer and writes `dist/studio-preview.png`.
+- **New game.** `New Game` scaffolds `games/<slug>/` with a config, a level model,
+  an engine scene and a README, ready to play and export.
+- **Debug.** The log tail lists classifiable lines with error/warning colours and
+  its summary names the first failure, using the same `neon-core::debug`
+  classifier that diagnoses engine crashes.
 
 ### Build console and jobs
 
@@ -104,7 +128,8 @@ frame, so agent edits appear in the 3D view as they happen.
 | `Ctrl+N` | New scene |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open a file / reload the scene |
 | `Ctrl+J`, `Ctrl+K` | Toggle console, toggle sidebar |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Code / viewport / MCP pane |
+| `Ctrl+1` … `Ctrl+4` | Code / viewport / MCP / studio pane |
+| `Ctrl+5` | Save the model document |
 | `Ctrl+.` | Stop the running job |
 | `F1`, `F5`, `Esc` | Docs, play/pause, leave play mode |
 

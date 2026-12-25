@@ -1,0 +1,762 @@
+//! Making and playing a game inside the IDE.
+//!
+//! Two pieces live here:
+//!
+//! * [`scaffold`] writes a ready-to-open game project (config, model, scene and
+//!   a README) so a new game is one click away,
+//! * [`Runtime`] is a small, deterministic character runtime — gravity, jumping,
+//!   axis-resolved AABB collisions, pickups, scoring and a timer — that renders
+//!   through [`crate::render`]. It is what the IDE's Play button ticks, and it
+//!   is fully unit-tested, so "make a game in the IDE" does not depend on a
+//!   window, a GPU driver or a second application.
+
+use std::path::{Path, PathBuf};
+
+use crate::json::Json;
+use crate::mesh;
+use crate::render::{self, Frame, Instance, Material, Settings};
+use crate::scene::{Scene, Transform};
+use crate::viewport::{Camera, Vec3};
+
+/// Player half extents (x, y, z) in world units.
+pub const PLAYER_HALF: Vec3 = Vec3 {
+    x: 0.4,
+    y: 0.9,
+    z: 0.4,
+};
+
+/// Gameplay tuning, stored in `game.neon.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameConfig {
+    /// Game name.
+    pub name: String,
+    /// Downward acceleration in units/s².
+    pub gravity: f32,
+    /// Horizontal run speed in units/s.
+    pub speed: f32,
+    /// Upward velocity applied when jumping.
+    pub jump: f32,
+    /// Horizontal damping applied when there is no input.
+    pub friction: f32,
+    /// Horizontal pick-up radius.
+    pub pickup_radius: f32,
+    /// Session length in seconds.
+    pub time_limit: f32,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            name: "NEON Game".to_string(),
+            gravity: 22.0,
+            speed: 6.0,
+            jump: 8.2,
+            friction: 12.0,
+            pickup_radius: 0.75,
+            time_limit: 90.0,
+        }
+    }
+}
+
+impl GameConfig {
+    /// A configuration with a name.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Serialises the configuration.
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("name", Json::from(self.name.as_str())),
+            ("gravity", Json::number(self.gravity as f64)),
+            ("speed", Json::number(self.speed as f64)),
+            ("jump", Json::number(self.jump as f64)),
+            ("friction", Json::number(self.friction as f64)),
+            ("pickup_radius", Json::number(self.pickup_radius as f64)),
+            ("time_limit", Json::number(self.time_limit as f64)),
+        ])
+    }
+
+    /// Parses a configuration, falling back to defaults per field.
+    pub fn from_json(value: &Json) -> Self {
+        let mut config = Self::default();
+        if let Some(name) = value.get("name").and_then(Json::as_str) {
+            config.name = name.to_string();
+        }
+        if let Some(gravity) = value.get("gravity").and_then(Json::as_f32) {
+            config.gravity = gravity.max(0.0);
+        }
+        if let Some(speed) = value.get("speed").and_then(Json::as_f32) {
+            config.speed = speed.max(0.5);
+        }
+        if let Some(jump) = value.get("jump").and_then(Json::as_f32) {
+            config.jump = jump.max(1.0);
+        }
+        if let Some(friction) = value.get("friction").and_then(Json::as_f32) {
+            config.friction = friction.max(0.0);
+        }
+        if let Some(radius) = value.get("pickup_radius").and_then(Json::as_f32) {
+            config.pickup_radius = radius.clamp(0.1, 5.0);
+        }
+        if let Some(limit) = value.get("time_limit").and_then(Json::as_f32) {
+            config.time_limit = limit.clamp(5.0, 3600.0);
+        }
+        config
+    }
+
+    /// Reads a configuration from `game.neon.json`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let json = Json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self::from_json(&json))
+    }
+}
+
+/// Keyboard state for one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Input {
+    /// `-1` = backward, `1` = forward.
+    pub forward: f32,
+    /// `-1` = left, `1` = right.
+    pub strafe: f32,
+    /// Jump requested this tick.
+    pub jump: bool,
+}
+
+impl Input {
+    /// Clamps the axes into `-1..=1`.
+    pub fn clamped(self) -> Self {
+        Self {
+            forward: self.forward.clamp(-1.0, 1.0),
+            strafe: self.strafe.clamp(-1.0, 1.0),
+            jump: self.jump,
+        }
+    }
+
+    /// `true` when no axis is pressed.
+    pub fn is_idle(self) -> bool {
+        self.forward.abs() < 1e-3 && self.strafe.abs() < 1e-3
+    }
+}
+
+/// An axis-aligned box obstacle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    /// Centre.
+    pub center: Vec3,
+    /// Half extents.
+    pub half: Vec3,
+}
+
+impl Block {
+    /// A block from a centre and half extents.
+    pub fn new(center: Vec3, half: Vec3) -> Self {
+        Self { center, half }
+    }
+
+    /// Overlap test against another box.
+    pub fn overlaps(&self, center: Vec3, half: Vec3) -> bool {
+        (self.center.x - center.x).abs() < self.half.x + half.x
+            && (self.center.y - center.y).abs() < self.half.y + half.y
+            && (self.center.z - center.z).abs() < self.half.z + half.z
+    }
+}
+
+/// A collectible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pickup {
+    /// World position.
+    pub position: Vec3,
+    /// Whether it has been collected.
+    pub taken: bool,
+}
+
+/// Session state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Still playing.
+    Running,
+    /// Every pick-up collected.
+    Won,
+    /// The time limit expired.
+    TimedOut,
+}
+
+impl Status {
+    /// Lower-case label for the HUD.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Won => "won",
+            Status::TimedOut => "timed out",
+        }
+    }
+
+    /// `true` when the session is over.
+    pub fn is_over(self) -> bool {
+        !matches!(self, Status::Running)
+    }
+}
+
+/// A playable session.
+#[derive(Clone, Debug)]
+pub struct Runtime {
+    /// Tuning.
+    pub config: GameConfig,
+    /// Player body centre.
+    pub position: Vec3,
+    /// Player velocity.
+    pub velocity: Vec3,
+    /// Whether the player stands on something.
+    pub on_ground: bool,
+    /// Static obstacles.
+    pub blocks: Vec<Block>,
+    /// Collectibles.
+    pub pickups: Vec<Pickup>,
+    /// Collected count.
+    pub score: usize,
+    /// Simulated seconds.
+    pub elapsed: f32,
+    /// Session state.
+    pub status: Status,
+    /// Input applied by the IDE for the next tick.
+    pub input: Input,
+    /// Ticks simulated so far.
+    pub ticks: u32,
+}
+
+impl Runtime {
+    /// A starter level: a lap of platforms, six pick-ups and three pillars.
+    pub fn starter(config: GameConfig) -> Self {
+        let blocks = vec![
+            Block::new(Vec3::new(4.0, 0.5, -4.0), Vec3::new(2.0, 0.5, 2.0)),
+            Block::new(Vec3::new(-4.0, 1.0, -3.0), Vec3::new(1.5, 1.0, 1.5)),
+            Block::new(Vec3::new(0.0, 1.5, -6.0), Vec3::new(1.2, 1.5, 1.2)),
+            Block::new(Vec3::new(5.0, 1.0, 3.0), Vec3::new(1.0, 1.0, 1.0)),
+        ];
+        let mut pickups = Vec::new();
+        for index in 0..6 {
+            let angle = std::f32::consts::TAU * index as f32 / 6.0;
+            pickups.push(Pickup {
+                position: Vec3::new(angle.cos() * 5.0, 1.1, angle.sin() * 5.0),
+                taken: false,
+            });
+        }
+        pickups.push(Pickup {
+            position: Vec3::new(0.0, 3.4, -6.0),
+            taken: false,
+        });
+        Self {
+            config,
+            position: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
+            velocity: Vec3::new(0.0, 0.0, 0.0),
+            on_ground: true,
+            blocks,
+            pickups,
+            score: 0,
+            elapsed: 0.0,
+            status: Status::Running,
+            input: Input::default(),
+            ticks: 0,
+        }
+    }
+
+    /// Total number of collectibles.
+    pub fn pickup_total(&self) -> usize {
+        self.pickups.len()
+    }
+
+    /// Advances the simulation by `dt` seconds (clamped and sub-stepped).
+    pub fn update(&mut self, dt: f32) {
+        if self.status.is_over() {
+            return;
+        }
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        if dt <= 0.0 {
+            return;
+        }
+        let input = self.input.clamped();
+        self.input.jump = false;
+
+        let steps = ((dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 24);
+        let step = dt / steps as f32;
+        for _ in 0..steps {
+            self.step(input, step);
+        }
+        self.elapsed += dt;
+        self.ticks += 1;
+        if self.status == Status::Running && self.elapsed >= self.config.time_limit {
+            self.status = Status::TimedOut;
+        }
+    }
+
+    fn step(&mut self, input: Input, dt: f32) {
+        // Horizontal control: direct velocity, damped by friction when idle.
+        if input.is_idle() {
+            let damping = (1.0 - self.config.friction * dt).clamp(0.0, 1.0);
+            self.velocity.x *= damping;
+            self.velocity.z *= damping;
+        } else {
+            self.velocity.x = input.strafe * self.config.speed;
+            self.velocity.z = -input.forward * self.config.speed;
+        }
+
+        if input.jump && self.on_ground {
+            self.velocity.y = self.config.jump;
+            self.on_ground = false;
+        }
+        self.velocity.y -= self.config.gravity * dt;
+
+        // Move and resolve one axis at a time so sliding along a wall works.
+        self.move_axis(0, self.velocity.x * dt);
+        self.move_axis(2, self.velocity.z * dt);
+        self.move_axis(1, self.velocity.y * dt);
+
+        // Ground plane.
+        if self.position.y - PLAYER_HALF.y <= 0.0 {
+            self.position.y = PLAYER_HALF.y;
+            if self.velocity.y < 0.0 {
+                self.velocity.y = 0.0;
+            }
+            self.on_ground = true;
+        } else {
+            self.on_ground = false;
+        }
+
+        self.collect();
+    }
+
+    fn move_axis(&mut self, axis: usize, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
+        let mut next = self.position;
+        match axis {
+            0 => next.x += delta,
+            1 => next.y += delta,
+            _ => next.z += delta,
+        }
+        for block in &self.blocks {
+            if block.overlaps(next, PLAYER_HALF) {
+                // Step onto low blocks instead of bumping into them.
+                let top = block.center.y + block.half.y;
+                if axis == 1 && self.velocity.y <= 0.0 && self.position.y - PLAYER_HALF.y >= top - 0.15
+                {
+                    next.y = top + PLAYER_HALF.y;
+                    self.velocity.y = 0.0;
+                    self.on_ground = true;
+                    continue;
+                }
+                // Otherwise stop against the face we came from.
+                match axis {
+                    0 => {
+                        next.x = self.position.x;
+                        self.velocity.x = 0.0;
+                    }
+                    1 => {
+                        next.y = self.position.y;
+                        self.velocity.y = 0.0;
+                        if delta > 0.0 {
+                            self.on_ground = false;
+                        }
+                    }
+                    _ => {
+                        next.z = self.position.z;
+                        self.velocity.z = 0.0;
+                    }
+                }
+            }
+        }
+        self.position = next;
+    }
+
+    fn collect(&mut self) {
+        let mut collected = 0;
+        for pickup in &mut self.pickups {
+            if pickup.taken {
+                continue;
+            }
+            let dx = pickup.position.x - self.position.x;
+            let dz = pickup.position.z - self.position.z;
+            let dy = pickup.position.y - self.position.y;
+            if dx * dx + dz * dz <= self.config.pickup_radius * self.config.pickup_radius
+                && dy.abs() <= 1.6
+            {
+                pickup.taken = true;
+                collected += 1;
+            }
+        }
+        if collected > 0 {
+            for _ in 0..collected {
+                self.score += 10;
+            }
+            if self.pickups.iter().all(|pickup| pickup.taken) {
+                self.status = Status::Won;
+            }
+        }
+    }
+
+    /// Restarts the level.
+    pub fn restart(&mut self) {
+        *self = Self::starter(self.config.clone());
+    }
+
+    /// One-line HUD text for the IDE status bar.
+    pub fn hud(&self) -> String {
+        format!(
+            "{} · score {} · {}/{} pick-ups · {:.1}s / {:.0}s",
+            self.status.as_str(),
+            self.score,
+            self.pickups.iter().filter(|pickup| pickup.taken).count(),
+            self.pickup_total(),
+            self.elapsed,
+            self.config.time_limit
+        )
+    }
+
+    /// Builds the renderer scene for the current state.
+    pub fn scene(&self) -> render::Scene {
+        let mut scene = render::Scene::new();
+        let ground = scene.add_mesh(mesh::plane(60.0));
+        let cube = scene.add_mesh(mesh::box_mesh());
+        let ball = scene.add_mesh(mesh::sphere(0.28, 16, 10));
+
+        scene.add_instance(
+            Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
+                Material::new([0.20, 0.23, 0.27])
+                    .with_roughness(0.92)
+                    .with_metallic(0.0),
+            ),
+        );
+        for block in &self.blocks {
+            scene.add_instance(
+                Instance::new(cube, block.center)
+                    .with_scale(Vec3::new(
+                        block.half.x * 2.0,
+                        block.half.y * 2.0,
+                        block.half.z * 2.0,
+                    ))
+                    .with_material(
+                        Material::new([0.32, 0.36, 0.44])
+                            .with_roughness(0.55)
+                            .with_metallic(0.35),
+                    ),
+            );
+        }
+        for pickup in &self.pickups {
+            if pickup.taken {
+                continue;
+            }
+            scene.add_instance(
+                Instance::new(ball, pickup.position)
+                    .with_material(
+                        Material::new([0.15, 0.95, 0.85])
+                            .with_roughness(0.15)
+                            .with_metallic(0.6)
+                            .with_emissive(0.85),
+                    ),
+            );
+        }
+        scene.add_instance(
+            Instance::new(cube, self.position)
+                .with_scale(Vec3::new(
+                    PLAYER_HALF.x * 2.0,
+                    PLAYER_HALF.y * 2.0,
+                    PLAYER_HALF.z * 2.0,
+                ))
+                .with_material(
+                    Material::new([0.95, 0.55, 0.18])
+                        .with_roughness(0.3)
+                        .with_emissive(0.25),
+                ),
+        );
+        scene
+    }
+
+    /// Renders the current state.
+    pub fn render(&self, camera: &Camera, settings: Settings) -> Frame {
+        render::render(&self.scene(), camera, settings)
+    }
+
+    /// A camera that follows the player from behind.
+    pub fn chase_camera(&self) -> Camera {
+        let mut camera = Camera::default();
+        camera.target = Vec3::new(self.position.x, self.position.y + 0.6, self.position.z);
+        camera.yaw = 0.0;
+        camera.pitch = 0.42;
+        camera.distance = 9.0;
+        camera
+    }
+
+    /// State summary for tooling and the MCP surface.
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("status", Json::from(self.status.as_str())),
+            ("score", Json::number(self.score as f64)),
+            ("ticks", Json::number(self.ticks as f64)),
+            ("elapsed", Json::number(self.elapsed as f64)),
+            (
+                "position",
+                Json::Array(
+                    [self.position.x, self.position.y, self.position.z]
+                        .iter()
+                        .map(|value| Json::number(*value as f64))
+                        .collect(),
+                ),
+            ),
+            ("on_ground", Json::Bool(self.on_ground)),
+            (
+                "pickups",
+                Json::obj([
+                    (
+                        "total",
+                        Json::number(self.pickup_total() as f64),
+                    ),
+                    (
+                        "taken",
+                        Json::number(
+                            self.pickups.iter().filter(|pickup| pickup.taken).count() as f64,
+                        ),
+                    ),
+                ]),
+            ),
+            ("hud", Json::from(self.hud().as_str())),
+        ])
+    }
+}
+
+/// Files created by [`scaffold`].
+pub struct Scaffold {
+    /// Absolute paths of every file written.
+    pub files: Vec<PathBuf>,
+    /// The player mesh, ready to be referenced by other tools.
+    pub config: GameConfig,
+}
+
+/// Writes a complete, openable game project into `directory`.
+pub fn scaffold(directory: impl AsRef<Path>, name: &str) -> Result<Scaffold, String> {
+    let directory = directory.as_ref();
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the game needs a name".to_string());
+    }
+    std::fs::create_dir_all(directory.join("assets")).map_err(|error| {
+        format!("cannot create {}: {error}", directory.display())
+    })?;
+    let mut files = Vec::new();
+
+    // 1. game.neon.json — tuning plus a pointer to the level.
+    let config = GameConfig::named(name);
+    let config_path = directory.join("game.neon.json");
+    let mut document = config.to_json();
+    document.set("format", Json::from("neon.game"));
+    document.set("version", Json::number(1.0));
+    document.set("level", Json::from("assets/level.model.json"));
+    std::fs::write(&config_path, document.to_pretty_string())
+        .map_err(|error| format!("cannot write {}: {error}", config_path.display()))?;
+    files.push(config_path);
+
+    // 2. assets/level.model.json — the level the modeler edits.
+    let model = crate::model::ModelDocument::starter(format!("{name} level"));
+    let model_path = directory.join("assets").join("level.model.json");
+    model
+        .save(&model_path)
+        .map_err(|error| format!("cannot write {}: {error}", model_path.display()))?;
+    files.push(model_path);
+
+    // 3. assets/level.scene.json — the same level as an engine scene.
+    let mut scene = Scene::new(name);
+    for node in &model.nodes {
+        scene.add_entity(
+            node.name.clone(),
+            Transform::from_position(node.position),
+        );
+    }
+    let scene_path = directory.join("assets").join("level.scene.json");
+    scene
+        .save_atomic(&scene_path)
+        .map_err(|error| format!("cannot write {}: {error}", scene_path.display()))?;
+    files.push(scene_path);
+
+    // 4. README.md — how to play it.
+    let readme = directory.join("README.md");
+    let text = format!(
+        "# {name}\n\nCreated by the NEON IDE.\n\n\
+         * `game.neon.json` — gameplay tuning (gravity, speed, jump, timer).\n\
+         * `assets/level.model.json` — the level, editable in the IDE modeler.\n\
+         * `assets/level.scene.json` — the same layout as an engine scene.\n\n\
+         Press **Play** in the IDE to run the level: `WASD` moves, `Space` jumps,\n\
+         collect every pick-up before the timer runs out.\n\n\
+         Build the engine with `cmake --preset release` to run the C++ side of the\n\
+         project; the IDE and the MCP server do not need it.\n"
+    );
+    std::fs::write(&readme, text)
+        .map_err(|error| format!("cannot write {}: {error}", readme.display()))?;
+    files.push(readme);
+
+    Ok(Scaffold { files, config })
+}
+
+/// Loads a game project's configuration from `directory`.
+pub fn load_config(directory: impl AsRef<Path>) -> Result<GameConfig, String> {
+    let path = directory.as_ref().join("game.neon.json");
+    GameConfig::load(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gravity_pulls_the_player_to_the_ground() {
+        let mut runtime = Runtime::starter(GameConfig::default());
+        runtime.position = Vec3::new(0.0, 6.0, 0.0);
+        for _ in 0..240 {
+            runtime.update(1.0 / 60.0);
+        }
+        assert!((runtime.position.y - PLAYER_HALF.y).abs() < 1e-3);
+        assert!(runtime.on_ground);
+    }
+
+    #[test]
+    fn jumping_leaves_the_ground_and_comes_back() {
+        let mut runtime = Runtime::starter(GameConfig::default());
+        runtime.update(1.0 / 60.0);
+        runtime.input.jump = true;
+        runtime.update(1.0 / 60.0);
+        assert!(!runtime.on_ground, "jump must lift the player");
+        let mut peak = runtime.position.y;
+        for _ in 0..30 {
+            runtime.update(1.0 / 60.0);
+            peak = peak.max(runtime.position.y);
+        }
+        assert!(peak > PLAYER_HALF.y + 0.5, "jump height {peak}");
+        for _ in 0..300 {
+            runtime.update(1.0 / 60.0);
+        }
+        assert!(runtime.on_ground);
+    }
+
+    #[test]
+    fn walls_stop_horizontal_movement() {
+        let mut config = GameConfig::default();
+        config.speed = 8.0;
+        let mut runtime = Runtime::starter(config);
+        // A pillar right in front of the player.
+        runtime.blocks = vec![Block::new(Vec3::new(0.0, 1.0, 3.0), Vec3::new(1.5, 1.0, 1.5))];
+        runtime.position = Vec3::new(0.0, PLAYER_HALF.y, 5.0);
+        runtime.input.forward = 1.0;
+        for _ in 0..180 {
+            runtime.update(1.0 / 60.0);
+            runtime.input.forward = 1.0;
+        }
+        assert!(
+            runtime.position.z > 3.0,
+            "player pushed through the pillar: z = {}",
+            runtime.position.z
+        );
+    }
+
+    #[test]
+    fn collecting_every_pickup_wins_the_level() {
+        let mut runtime = Runtime::starter(GameConfig::default());
+        for index in 0..runtime.pickups.len() {
+            let position = runtime.pickups[index].position;
+            runtime.position = Vec3::new(position.x, position.y, position.z);
+            runtime.update(1.0 / 60.0);
+        }
+        assert!(runtime.pickups.iter().all(|pickup| pickup.taken));
+        assert_eq!(runtime.status, Status::Won);
+        assert_eq!(runtime.score, runtime.pickup_total() * 10);
+        assert!(runtime.hud().contains("won"));
+    }
+
+    #[test]
+    fn the_timer_ends_the_session() {
+        let mut config = GameConfig::default();
+        config.time_limit = 5.0;
+        let mut runtime = Runtime::starter(config);
+        for _ in 0..400 {
+            runtime.update(1.0 / 60.0);
+        }
+        assert_eq!(runtime.status, Status::TimedOut);
+        let ticks = runtime.ticks;
+        runtime.update(1.0 / 60.0);
+        assert_eq!(runtime.ticks, ticks, "a finished session must not tick");
+    }
+
+    #[test]
+    fn absurd_delta_times_are_clamped() {
+        let mut runtime = Runtime::starter(GameConfig::default());
+        runtime.update(f32::NAN);
+        assert_eq!(runtime.elapsed, 0.0);
+        runtime.update(10.0);
+        assert!(runtime.elapsed <= 0.100_001);
+        assert!(runtime.position.y.is_finite());
+    }
+
+    #[test]
+    fn rendering_the_game_produces_a_frame() {
+        let runtime = Runtime::starter(GameConfig::default());
+        let frame = runtime.render(
+            &runtime.chase_camera(),
+            Settings {
+                width: 64,
+                height: 40,
+                sampling: 1,
+                threads: 2,
+                shadows: true,
+                exposure: 1.1,
+            },
+        );
+        assert_eq!(frame.pixels.len(), 64 * 40 * 4);
+        assert!(frame.triangles > 0);
+        let coverage = frame.coverage(&runtime.scene().light, 1.1);
+        assert!(coverage > 0.2, "coverage {coverage} too low");
+    }
+
+    #[test]
+    fn state_summary_is_json() {
+        let runtime = Runtime::starter(GameConfig::named("demo"));
+        let json = runtime.to_json();
+        assert_eq!(json.get("status").and_then(Json::as_str), Some("running"));
+        assert_eq!(
+            json.get("pickups")
+                .and_then(|value| value.get("total"))
+                .and_then(Json::as_usize),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn scaffolding_writes_an_openable_project() {
+        let directory = std::env::temp_dir().join(format!("neon-game-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let written = scaffold(&directory, "Rooftop Run").unwrap();
+        assert_eq!(written.files.len(), 4);
+        for file in &written.files {
+            assert!(file.exists(), "{} was not written", file.display());
+        }
+        let config = load_config(&directory).unwrap();
+        assert_eq!(config.name, "Rooftop Run");
+        let model = crate::model::ModelDocument::load(directory.join("assets/level.model.json")).unwrap();
+        assert_eq!(model.nodes.len(), 3);
+        let scene = Scene::load(directory.join("assets/level.scene.json")).unwrap();
+        assert_eq!(scene.entities.len(), 3);
+        assert!(scaffold(directory.clone(), "  ").is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn config_round_trips() {
+        let config = GameConfig::named("tuned");
+        let json = Json::parse(&config.to_json().to_pretty_string()).unwrap();
+        let restored = GameConfig::from_json(&json);
+        assert_eq!(restored, config);
+    }
+}
