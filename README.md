@@ -36,9 +36,16 @@ AAA engine or a graphics/physics/audio product.
   console, a command palette, dark and light palettes, and hot reload of scene
   changes made by any other tool. The engine stays C/C++; the IDE drives it
   through the real `neon` CLI. See [docs/EDITOR.md](docs/EDITOR.md).
+- A built-in **studio** in the IDE, so no other application is needed to make a
+  game: a 3D modeler (primitives, per-node transform/colour/material editing,
+  `.model.json` documents, OBJ + MTL export for the engine), a playable runtime
+  with WASD steering, jumping and pickups, screenshot capture to
+  `dist/studio-preview.png`, and an in-IDE debug log that classifies build/run
+  output, counts errors and warnings, and names the first failure.
 - A Rust MCP server, `neon-mcp`, so AI agents such as Claude Code, Claude
-  Desktop, OpenAI Codex, and WorkBuddy can create and edit NEON scenes. See
-  [docs/AGENTS.md](docs/AGENTS.md).
+  Desktop, OpenAI Codex, and WorkBuddy can create and edit NEON scenes, build and
+  export models, scaffold game projects, render PNG previews, and diagnose
+  logs. See [docs/AGENTS.md](docs/AGENTS.md).
 - Release archives for Linux amd64 and Windows amd64 published by CI as GitHub
   pre-releases (see [docs/RELEASES.md](docs/RELEASES.md)).
 - `neon` CLI, CMake presets, Catch2 tests, and a CPU `EngineValidation` sample.
@@ -162,8 +169,13 @@ and subsystem telemetry. It is a technical validation program, not a game.
 ## Known limitations
 
 - No GPU rendering backend is configured; Vulkan execution cannot be validated
-  in the current CPU-only environment. The desktop editor's 3D view is a CPU
-  software renderer (flat-shaded boxes), not a GPU renderer.
+  in the current CPU-only environment. The IDE viewport, the modeler preview and
+  the PNG capture path all run on the multithreaded CPU renderer in
+  `neon-core::render` (supersampling, screen-space shadows, exposure and tone
+  mapping, per-material roughness/metallic/emissive). That renderer is written
+  against the GPU's data model (triangle batches, depth-tested bands, instanced
+  draws) so a hardware backend can replace its inner loop, but the GPU path
+  itself, and the CPU/GPU overlap that would offload it, remain roadmap items.
 - The physics foundation currently supports translated spheres, planes, distance
   constraints, and plane CCD. Angular dynamics, arbitrary shapes, sphere-sphere
   CCD, joints, soft bodies, vehicles, fluids, and particles remain roadmap items.

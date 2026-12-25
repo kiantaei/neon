@@ -106,19 +106,22 @@ impl Studio {
         };
         self.hold = self.hold.saturating_sub(1);
         self.jump = false;
-        let Some(game) = self.game.as_mut() else {
-            return;
+        let finished = {
+            let Some(game) = self.game.as_mut() else {
+                return;
+            };
+            game.input = input;
+            // Clamp the step so a stalled UI never teleports the player.
+            game.update(dt.min(0.1));
+            if game.status == Status::Running {
+                None
+            } else {
+                Some(format!("run finished: {} ({})", game.status.as_str(), game.hud()))
+            }
         };
-        game.input = input;
-        // Clamp the step so a stalled UI never teleports the player.
-        game.update(dt.min(0.1));
-        if game.status != Status::Running {
+        if let Some(message) = finished {
             self.playing = false;
-            let status = game.status;
-            self.note(
-                Stream::Ide,
-                format!("run finished: {} ({})", status.as_str(), game.hud()),
-            );
+            self.note(Stream::Ide, message);
         }
     }
 
