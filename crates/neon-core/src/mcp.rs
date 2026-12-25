@@ -21,7 +21,7 @@ use crate::debug;
 use crate::json::Json;
 use crate::mesh::PrimitiveKind;
 use crate::model::ModelDocument;
-use crate::render::{self, Settings};
+use crate::render::Settings;
 use crate::process::{self, Output};
 use crate::project::Project;
 use crate::scene::{Scene, Transform};
@@ -523,7 +523,7 @@ impl McpServer {
     fn log_diagnose(&mut self, arguments: &Json) -> Result<Json, String> {
         let text = require_string(arguments, "text")?;
         let mut log = debug::DebugLog::new(4000);
-        log.push_block(process::Stream::Stdout, &text);
+        log.push_block(debug::Stream::Stdout, &text);
         let report = debug::diagnose(&text, None, false);
         Ok(Json::obj([
             ("ok", Json::Bool(true)),
