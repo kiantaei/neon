@@ -737,9 +737,9 @@ mod tests {
     fn scaffolding_writes_an_openable_project() {
         let directory = std::env::temp_dir().join(format!("neon-game-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        let scaffold = scaffold(&directory, "Rooftop Run").unwrap();
-        assert_eq!(scaffold.files.len(), 4);
-        for file in &scaffold.files {
+        let written = scaffold(&directory, "Rooftop Run").unwrap();
+        assert_eq!(written.files.len(), 4);
+        for file in &written.files {
             assert!(file.exists(), "{} was not written", file.display());
         }
         let config = load_config(&directory).unwrap();
