@@ -2,10 +2,10 @@
 # Publishes captured build diagnostics so a CI failure is readable without
 # downloading the job log archive.
 #
-# Every build step tee's its output into "$RUNNER_TEMP/<tool>-*.log". On failure
-# this script extracts the compiler/CMake diagnostics (ANSI stripped, deduped)
-# and posts them as a commit comment. The comment is meant to be deleted once the
-# run is green.
+# Every build step tee's its output into "$RUNNER_TEMP/<step>.log". On failure
+# this script extracts the compiler/CMake/cargo/test diagnostics (ANSI stripped,
+# deduplicated) and posts them as a commit comment. Logs are ordered newest
+# first, because the first failing step is the one that wrote last.
 #
 # Usage: publish-diagnostics.sh [MAX_BYTES]
 
@@ -29,7 +29,7 @@ if [ -z "$python_bin" ]; then
   exit 0
 fi
 
-"$python_bin" - "$temp" "$budget" "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$sha" "$RUNNER_OS" > "$body_file" <<'PY'
+"$python_bin" - "$temp" "$budget" "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$sha" "${RUNNER_OS:-unknown}" > "$body_file" <<'PY'
 import glob
 import os
 import re
@@ -39,75 +39,117 @@ temp, budget, workflow, job, sha, runner = sys.argv[1:7]
 budget = int(budget)
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Never interesting: cargo's verbose one-line rustc invocations and their
+# "--error-format=json" flags would otherwise match an "error" pattern.
+NOISE = re.compile(r"--error-format=|--crate-name|^\s*Running `|^\s*Compiling |^\s*Fresh ")
+
 START = re.compile(
-    r"^(error(\[|:)|error\b|warning: unused|CMake Error|fatal error|"
-    r"make\[?\d*\]?: \*\*\*|ninja: build stopped|thread '.*' panicked|"
-    r"undefined reference|ld\.exe|cl\.exe|LNK\d+|error C\d+|"
-    r"cargo: |[0-9]+ Error\(s\)|failures:|---- |test result: FAILED|"
-    r"assertion|\s*left:|\s*right:|panicked at|"
-    r"^\s*[A-Za-z]:\\.*: (error|fatal error) |"
-    r"^\s*[0-9]+>.*error |error C[0-9]{4}|error LNK[0-9]{4}|"
-    r"^\s*(Error|FAILED|Failure) )"
+    r"^(error(\[|: )|warning: unused|CMake Error|CMake Warning|fatal error|"
+    r"FAILED|Failure:|make(\[\d+\])?: \*\*\*|ninja: build stopped|"
+    r"thread '.*' panicked|test result: FAILED|failures:|---- |"
+    r"\s*left:|\s*right:|assertion|undefined reference|collect2: error|"
+    r"error C\d{4}|error LNK\d{4}|LNK\d{4}|"
+    r"\s*[A-Za-z]:\\.*: (error|fatal error) |\s*\d+>.*error )"
 )
+
+CONTEXT = 5
+PER_LOG_CAP = 12000
 
 out = [
     "<!-- neon-ci-diagnostics -->",
-    f"### CI build diagnostics",
+    "### CI build diagnostics",
     "",
     f"- workflow: `{workflow}` / `{job}`",
     f"- commit: `{sha[:9]}` on `{runner}`",
     "",
 ]
 seen: set[str] = set()
+published = 0
 
-for path in sorted(glob.glob(os.path.join(temp, "*.log"))):
+def logs_by_recency():
+    paths = glob.glob(os.path.join(temp, "*.log"))
+    return sorted(paths, key=lambda path: os.path.getmtime(path), reverse=True)
+
+for path in logs_by_recency():
     name = os.path.basename(path)
     try:
         raw = open(path, "r", encoding="utf-8", errors="replace").read()
     except OSError as error:
         out += [f"could not read {name}: {error}", ""]
         continue
-    lines = [ANSI.sub("", line).rstrip() for line in raw.splitlines()]
 
+    lines = [ANSI.sub("", line).rstrip() for line in raw.splitlines()]
     picked: list[str] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if START.match(line):
-            key = line.strip()[:200]
-            if key not in seen:
-                seen.add(key)
-                picked.append(line[:400])
-                # Two lines of context: the location and the first detail line.
-                for follow in lines[index + 1 : index + 6]:
-                    if follow.strip() and not START.match(follow):
-                        picked.append("    " + follow[:400])
-                picked.append("")
-        index += 1
+    previous = -10
+    for index, line in enumerate(lines):
+        if NOISE.search(line):
+            continue
+        if START.search(line):
+            if index > previous + 1:
+                picked.append("...")
+            for offset in range(max(0, index - CONTEXT), min(len(lines), index + CONTEXT + 1)):
+                candidate = lines[offset]
+                if NOISE.search(candidate):
+                    continue
+                picked.append(candidate)
+            previous = index
 
     if not picked:
-        tail = [line for line in lines if line.strip()][-30:]
-        if not tail:
-            continue
-        picked = tail
-    out.append(f"<details open><summary><code>{name}</code> ({len(picked)} lines)</summary>")
-    out.append("")
-    out.append("```text")
-    out.append("\n".join(picked))
-    out.append("```")
-    out.append("</details>")
-    out.append("")
+        continue
 
-text = "\n".join(out)
-if len(text) > budget:
-    text = text[:budget] + "\n...\n(truncated)\n"
-print(text)
+    block: list[str] = []
+    size = 0
+    for line in picked:
+        if line in seen:
+            continue
+        seen.add(line)
+        size += len(line) + 1
+        if size > PER_LOG_CAP:
+            block.append("... (truncated)")
+            break
+        block.append(line)
+    if not block:
+        continue
+
+    out += [
+        f"<details open><summary><code>{name}</code> ({len(block)} lines)</summary>",
+        "",
+        "```text",
+        *block,
+        "```",
+        "</details>",
+        "",
+    ]
+    published += len(block)
+    if published > budget:
+        out.append("... (byte budget reached; remaining logs omitted)")
+        break
+
+if published == 0:
+    newest = logs_by_recency()
+    if newest:
+        name = os.path.basename(newest[0])
+        tail = [ANSI.sub("", line).rstrip() for line in
+                open(newest[0], "r", encoding="utf-8", errors="replace").read().splitlines()]
+        out += [f"no compiler diagnostics matched; tail of <code>{name}</code>:",
+                "", "```text", *tail[-40:], "```", ""]
+    else:
+        out.append("no log files were captured")
+
+print("\n".join(out))
 PY
 
-if ! gh api -X POST "repos/$repo/commits/$sha/comments" -F body=@"$body_file" >/dev/null 2>&1; then
-  echo "could not post the diagnostics comment; dumping them instead"
-  cat "$body_file"
+if [ ! -s "$body_file" ]; then
+  echo "no diagnostics to publish"
+  exit 0
 fi
 
-rm -f "$body_file"
-echo "diagnostics published"
+existing="$(gh api "repos/$repo/commits/$sha/comments" --paginate -q ".[] | select(.body | contains(\"$marker\")) | .id" 2>/dev/null | tail -1)"
+if [ -n "$existing" ]; then
+  gh api -X PATCH "repos/$repo/comments/$existing" -f body="$(cat "$body_file")" > /dev/null \
+    && echo "updated diagnostics comment $existing"
+else
+  gh api -X POST "repos/$repo/commits/$sha/comments" -f body="$(cat "$body_file")" > /dev/null \
+    && echo "posted diagnostics comment on $sha"
+fi

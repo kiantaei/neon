@@ -128,9 +128,13 @@ jobs:
             mcp=./target/release/neon-mcp
           fi
           {
+            echo "== $mcp --version"
             "$mcp" --version
+            echo "== $mcp --selftest"
             "$mcp" --selftest
+            echo "== $mcp --list-tools"
             "$mcp" --list-tools > tools.json
+            echo "== tool count"
             "$PY" -c "import json;tools=json.load(open('tools.json'));print(len(tools),'MCP tools');assert len(tools)>=20"
           } 2>&1 | tee "$RUNNER_TEMP/mcp-selftest.log"
 
@@ -146,7 +150,9 @@ jobs:
             editor="./target/release/neon-editor"
           fi
           {
+            echo "== $cli --version"
             "$cli" --version
+            echo "== $editor --smoke-test"
             "$editor" --project . --cli "$cli" --smoke-test
           } 2>&1 | tee "$RUNNER_TEMP/ide-smoke.log"
 
