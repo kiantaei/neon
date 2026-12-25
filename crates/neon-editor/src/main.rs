@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use gpui::{
-    px, size, App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions,
+    px, size, App, AppContext as _, Bounds, TaskExt, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions,
 };
 use neon_core::Project;
 

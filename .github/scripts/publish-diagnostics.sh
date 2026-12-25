@@ -44,7 +44,10 @@ START = re.compile(
     r"make\[?\d*\]?: \*\*\*|ninja: build stopped|thread '.*' panicked|"
     r"undefined reference|ld\.exe|cl\.exe|LNK\d+|error C\d+|"
     r"cargo: |[0-9]+ Error\(s\)|failures:|---- |test result: FAILED|"
-    r"assertion|\s*left:|\s*right:|panicked at)"
+    r"assertion|\s*left:|\s*right:|panicked at|"
+    r"^\s*[A-Za-z]:\\.*: (error|fatal error) |"
+    r"^\s*[0-9]+>.*error |error C[0-9]{4}|error LNK[0-9]{4}|"
+    r"^\s*(Error|FAILED|Failure) )"
 )
 
 out = [
@@ -83,7 +86,10 @@ for path in sorted(glob.glob(os.path.join(temp, "*.log"))):
         index += 1
 
     if not picked:
-        continue
+        tail = [line for line in lines if line.strip()][-30:]
+        if not tail:
+            continue
+        picked = tail
     out.append(f"<details open><summary><code>{name}</code> ({len(picked)} lines)</summary>")
     out.append("")
     out.append("```text")

@@ -326,8 +326,7 @@ impl NeonIde {
 
     fn start_heartbeat(&mut self, cx: &mut Context<Self>) {
         let executor = cx.background_executor().clone();
-        let this = cx.weak_entity();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(150)).await;
                 let alive = this
