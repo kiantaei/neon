@@ -166,3 +166,44 @@ TEST_CASE("crowd steering moves agents, separates them, and stops at walls", "[a
     REQUIRE(tunneling_result.agents[0].state == neon::ai::AgentMoveState::Blocked);
     REQUIRE(tunneling_result.agents[0].position.x < 1.5f);
 }
+
+TEST_CASE("crowd circles may touch any grid boundary without crossing it", "[ai]") {
+    neon::ai::NavigationGrid grid;
+    grid.resize(3, 3);
+    const auto add_at = [&](const neon::math::Vec3& position) {
+        neon::ai::CrowdSimulator crowd(grid);
+        neon::ai::CrowdAgentInput input;
+        input.position = position;
+        input.target = position;
+        input.radius = 0.5f;
+        crowd.add_agent(input);
+    };
+
+    for (const auto& point : {neon::math::Vec3(0.5f, 0.0f, 1.5f),
+                              neon::math::Vec3(2.5f, 0.0f, 1.5f),
+                              neon::math::Vec3(1.5f, 0.0f, 0.5f),
+                              neon::math::Vec3(1.5f, 0.0f, 2.5f),
+                              neon::math::Vec3(0.5f, 0.0f, 0.5f),
+                              neon::math::Vec3(2.5f, 0.0f, 0.5f),
+                              neon::math::Vec3(0.5f, 0.0f, 2.5f),
+                              neon::math::Vec3(2.5f, 0.0f, 2.5f)}) {
+        CAPTURE(point.x, point.z);
+        CHECK_NOTHROW(add_at(point));
+    }
+
+    CHECK_NOTHROW(add_at(neon::math::Vec3(2.49f, 0.0f, 1.5f)));
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(2.51f, 0.0f, 1.5f)), std::invalid_argument);
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(0.49f, 0.0f, 1.5f)), std::invalid_argument);
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(1.5f, 0.0f, 0.49f)), std::invalid_argument);
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(1.5f, 0.0f, 2.51f)), std::invalid_argument);
+
+    // The outer bounds check must not replace collision checks against real cells.
+    grid.set_cell(2, 2, neon::ai::NavigationCell::Blocked);
+    CHECK_NOTHROW(add_at(neon::math::Vec3(2.5f, 0.0f, 1.5f)));
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(2.5f, 0.0f, 1.51f)), std::invalid_argument);
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(2.5f, 0.0f, 2.5f)), std::invalid_argument);
+
+    grid.resize(3, 3, 2.0f, neon::math::Vec3(-5.0f, 0.0f, 10.0f));
+    CHECK_NOTHROW(add_at(neon::math::Vec3(0.5f, 0.0f, 15.5f)));
+    CHECK_THROWS_AS(add_at(neon::math::Vec3(0.51f, 0.0f, 15.5f)), std::invalid_argument);
+}

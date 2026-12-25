@@ -78,17 +78,18 @@ bool position_is_walkable(const math::Vec3& position, f32 radius, const Navigati
         static_cast<f64>(position.z) + radius > static_cast<f64>(grid.origin.z) + grid_height)
         return false;
 
-    const f32 min_world_x = position.x - radius;
-    const f32 min_world_z = position.z - radius;
-    const f32 max_world_x = position.x + radius;
-    const f32 max_world_z = position.z + radius;
-    const auto to_cell = [&](f32 world, f32 origin) {
-        return static_cast<std::ptrdiff_t>(std::floor(static_cast<f64>(world - origin) / grid.cell_size));
+    // A tangent to the maximum boundary maps to the first cell past the
+    // grid. The geometric check above already rejects circles extending
+    // outside it, so only scan valid cells.
+    const auto to_cell = [&](f64 world, f32 origin, usize extent) {
+        const f64 cell = std::floor((world - origin) / grid.cell_size);
+        return static_cast<std::ptrdiff_t>(
+            std::clamp(cell, 0.0, static_cast<f64>(extent - 1)));
     };
-    const std::ptrdiff_t min_x = to_cell(min_world_x, grid.origin.x);
-    const std::ptrdiff_t max_x = to_cell(max_world_x, grid.origin.x);
-    const std::ptrdiff_t min_y = to_cell(min_world_z, grid.origin.z);
-    const std::ptrdiff_t max_y = to_cell(max_world_z, grid.origin.z);
+    const std::ptrdiff_t min_x = to_cell(static_cast<f64>(position.x) - radius, grid.origin.x, grid.width);
+    const std::ptrdiff_t max_x = to_cell(static_cast<f64>(position.x) + radius, grid.origin.x, grid.width);
+    const std::ptrdiff_t min_y = to_cell(static_cast<f64>(position.z) - radius, grid.origin.z, grid.height);
+    const std::ptrdiff_t max_y = to_cell(static_cast<f64>(position.z) + radius, grid.origin.z, grid.height);
     for (std::ptrdiff_t y = min_y; y <= max_y; ++y) {
         for (std::ptrdiff_t x = min_x; x <= max_x; ++x) {
             if (x < 0 || y < 0 || x >= static_cast<std::ptrdiff_t>(grid.width) ||
