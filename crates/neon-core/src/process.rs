@@ -223,12 +223,12 @@ impl Job {
         let finished = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
 
-        let mut readers = Vec::new();
+        let mut readers: Vec<(Stream, Box<dyn Read + Send>)> = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            readers.push((Stream::Stdout, stdout));
+            readers.push((Stream::Stdout, Box::new(stdout)));
         }
         if let Some(stderr) = child.stderr.take() {
-            readers.push((Stream::Stderr, stderr));
+            readers.push((Stream::Stderr, Box::new(stderr)));
         }
         for (stream, pipe) in readers {
             let lines = Arc::clone(&lines);
