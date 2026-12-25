@@ -45,3 +45,20 @@ upload, and the archive's zip directory is verified afterwards.
 
 The release job uploads the archives with `--clobber`, so a rerun of the same tag
 refreshes assets without duplicating them.
+
+## Reading a failed build
+
+Every step in `.github/workflows/build-and-release.yml` pipes its output through
+`tee` into `$RUNNER_TEMP/<step>.log`. When a job fails, the `Publish build
+diagnostics` step runs `.github/scripts/publish-diagnostics.sh`, which strips
+ANSI colours, keeps the compiler, CMake, Cargo and test diagnostics, and posts
+them as a commit comment (one comment per runner, newest log first). The comment
+is the place to look: job log archives are not always retrievable.
+
+`neon-editor --smoke-test` and `neon-mcp --selftest` print a JSON report with one
+entry per check, and a failing check carries the tool's own error text, so the
+comment usually names the cause directly.
+
+The archive is checked by `.github/scripts/verify-archive.py` before it is
+uploaded: readable zip, no corrupt entry, `neon-editor`, `neon-mcp`, `neon`,
+`README`, `LICENSE` and `docs/` all present.
