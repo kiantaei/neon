@@ -1,12 +1,18 @@
 name: Build, test, and release
 
-# One pipeline for Windows x64 and Linux x64. Each platform:
-#   1. builds the NEON engine (CLI + EngineValidation) with the release preset,
-#   2. runs the C++ tests, and the editor and MCP tests against the real CLI,
-#   3. packages standalone executables: neon-editor, neon-mcp, neon, EngineValidation,
-#   4. smoke-tests the packaged executables,
-#   5. uploads one archive per platform (executables + docs, no source code).
-# Tags starting with "v" also publish those archives to a GitHub release.
+# One pipeline for Linux amd64 and Windows amd64.
+#
+#   build    compiles the untouched C++ engine with CMake, builds the GPUI IDE
+#            (neon-editor) and the MCP server (neon-mcp) from Rust, runs the
+#            engine tests, the Rust test suites and both binaries' self-checks,
+#            then packages exactly one archive per platform:
+#              dist/neon-linux-amd64.zip
+#              dist/neon-windows-amd64.zip
+#   release  publishes those two archives on a GitHub release for the pushed
+#            v* tag, always marked as a pre-release.
+#
+# The engine stays C/C++: nothing in this pipeline rewrites engine/, gpu/ or
+# game/. The editor and the MCP server are 100% Rust on top of GPUI.
 
 on:
   push:
@@ -20,158 +26,224 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
 jobs:
   build:
-    name: Build and test ${{ matrix.target }}
+    name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: linux-x64
-          - os: windows-latest
-            target: windows-x64
-    env:
-      QT_QPA_PLATFORM: offscreen
+          - os: ubuntu-24.04
+            target: linux-amd64
+            bundle_zip: dist/neon-linux-amd64.zip
+          - os: windows-2022
+            target: windows-amd64
+            bundle_zip: dist/neon-windows-amd64.zip
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Qt runtime libraries (Linux)
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: build-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: build-${{ matrix.target }}-
+
+      - name: Install GPUI build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libxcb-cursor0 libdbus-1-3 libfontconfig1
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev
 
-      - name: Configure release preset
-        run: cmake --preset release -DNEON_WERROR=ON
-
-      - name: Build release (engine, CLI, validation sample)
-        run: cmake --build --preset release --config Release --parallel 2
-
-      - name: Run C++ tests and CPU validation
-        run: ctest --test-dir build/release -C Release --output-on-failure
-
-      - name: Install editor, MCP, and packaging dependencies
+      - name: Configure the C++ engine
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check -r tools/neon-editor/requirements.txt
-          python -m pip install --disable-pip-version-check -r tools/neon-mcp/requirements.txt
-          python -m pip install --disable-pip-version-check "pyinstaller>=6.10"
+          set -o pipefail
+          cmake --preset release -DNEON_BUILD_TESTS=ON -DNEON_BUILD_SAMPLES=ON \
+            2>&1 | tee "$RUNNER_TEMP/cmake-configure.log"
 
-      - name: Test editor (offscreen, real CLI)
+      - name: Build the engine (CLI, tests, validation sample)
         shell: bash
         run: |
+          set -o pipefail
+          cmake --build --preset release --config Release --parallel 3 \
+            2>&1 | tee "$RUNNER_TEMP/cmake-build.log"
+
+      - name: Run the engine tests
+        shell: bash
+        run: |
+          set -o pipefail
+          ctest --test-dir build/release -C Release --output-on-failure \
+            2>&1 | tee "$RUNNER_TEMP/cmake-test.log"
+
+      - name: Fetch the Rust dependency graph
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fetch 2>&1 | tee "$RUNNER_TEMP/cargo-fetch.log"
+
+      - name: Build the Rust workspace (IDE, MCP server, packager)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --workspace --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-build.log"
+
+      - name: Rust unit tests (editor model layer, MCP server, core)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --workspace --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+
+      - name: MCP server self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(command -v python3 || command -v python)"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export NEON_TEST_CLI="$GITHUB_WORKSPACE/build/release/Release/neon.exe"
+            mcp=./target/release/neon-mcp.exe
           else
-            export NEON_TEST_CLI="$GITHUB_WORKSPACE/build/release/neon"
+            mcp=./target/release/neon-mcp
           fi
-          python -m unittest discover -s tools/neon-editor -p 'test_*.py' -v
+          {
+            echo "== $mcp --version"
+            "$mcp" --version
+            echo "== $mcp --selftest"
+            "$mcp" --selftest
+            echo "== $mcp --list-tools"
+            "$mcp" --list-tools > tools.json
+            echo "== tool count"
+            "$PY" -c "import json;tools=json.load(open('tools.json'));print(len(tools),'MCP tools');assert len(tools)>=20"
+          } 2>&1 | tee "$RUNNER_TEMP/mcp-selftest.log"
 
-      - name: Test MCP server (real CLI)
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export NEON_TEST_CLI="$GITHUB_WORKSPACE/build/release/Release/neon.exe"
-          else
-            export NEON_TEST_CLI="$GITHUB_WORKSPACE/build/release/neon"
-          fi
-          cd tools/neon-mcp && python -m unittest test_server -v
-
-      - name: Build standalone editor and MCP executables
+      - name: IDE smoke test against the real engine CLI
         shell: bash
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            CLI="build/release/Release/neon.exe"; VAL="build/release/Release/EngineValidation.exe"
+            cli="build/release/Release/neon.exe"
+            editor="./target/release/neon-editor.exe"
           else
-            CLI="build/release/neon"; VAL="build/release/EngineValidation"
+            cli="build/release/neon"
+            editor="./target/release/neon-editor"
           fi
-          python tools/package_editor.py --neon-cli "$CLI" --extra "$VAL" --target "${{ matrix.target }}" --out dist
+          {
+            echo "== $cli --version"
+            "$cli" --version
+            echo "== $editor --smoke-test"
+            "$editor" --project . --cli "$cli" --smoke-test
+          } 2>&1 | tee "$RUNNER_TEMP/ide-smoke.log"
 
-      - name: Smoke-test the packaged executables
+      - name: Package the release archive
         shell: bash
         run: |
           set -euo pipefail
-          bundle="dist/neon-editor-${{ matrix.target }}"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            ed="$bundle/neon-editor.exe"; mcp="$bundle/neon-mcp.exe"; cli="$bundle/neon.exe"
+            xtask=./target/release/xtask.exe
           else
-            ed="$bundle/neon-editor"; mcp="$bundle/neon-mcp"; cli="$bundle/neon"
+            xtask=./target/release/xtask
           fi
-          "$cli" --version
-          "$mcp" --help > /dev/null
-          timeout 60 "$ed" --project "$PWD" --smoke-test
-          echo "packaged executables passed smoke test"
+          "$xtask" package --target "${{ matrix.target }}" \
+            --engine-dir build/release --tools-dir target/release --out dist \
+            2>&1 | tee "$RUNNER_TEMP/package.log"
 
-      - name: Upload release archive
+      - name: Verify the archive contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(command -v python3 || command -v python)"
+          {
+            "$PY" .github/scripts/verify-archive.py "${{ matrix.bundle_zip }}"
+            ls -lh "${{ matrix.bundle_zip }}"
+          } 2>&1 | tee "$RUNNER_TEMP/verify.log"
+
+      - name: Publish build diagnostics
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          bash .github/scripts/publish-diagnostics.sh 45000
+
+      - name: Upload the platform archive
         uses: actions/upload-artifact@v4
         with:
-          name: neon-release-${{ matrix.target }}
-          path: |
-            dist/neon-editor-*.zip
-            dist/neon-editor-*.tar.gz
+          name: neon-${{ matrix.target }}
+          path: ${{ matrix.bundle_zip }}
           if-no-files-found: error
           retention-days: 30
 
   release:
-    name: Publish GitHub release ${{ github.ref_name }}
+    name: Publish pre-release ${{ github.ref_name }}
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download release archives
+      - name: Download the platform archives
         uses: actions/download-artifact@v4
         with:
-          pattern: neon-release-*
+          pattern: neon-*
           path: release-assets
           merge-multiple: true
 
-      - name: Prepare release notes and verify assets
+      - name: Write release notes
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if [[ "$tag" == *-* ]]; then
-            channel="pre-release"
-          else
-            channel="stable release"
-          fi
-          cat > release-notes.md <<EOF
-          # NEON Engine ${tag}
+          cat > release-notes.md <<'EOF'
+          # NEON — pre-release
 
-          Built from commit ${GITHUB_SHA}. This is a ${channel}.
+          The C++ engine plus the Rust IDE and MCP server, built from a single
+          commit by the release pipeline.
 
-          Each archive contains ready-to-run executables and documentation, and no
-          source code:
+          | Archive | Contents |
+          | --- | --- |
+          | `neon-linux-amd64.zip` | `neon-editor`, `neon-mcp`, `neon`, `EngineValidation`, `neon_tests`, docs |
+          | `neon-windows-amd64.zip` | `neon-editor.exe`, `neon-mcp.exe`, `neon.exe`, `EngineValidation.exe`, `neon_tests.exe`, docs |
 
-          - \`neon-editor\` (\`neon-editor.exe\` on Windows): the desktop editor with the 3D viewport
-          - \`neon-mcp\` (\`neon-mcp.exe\`): MCP server for Claude, Codex, WorkBuddy, and other agents
-          - \`neon\` (\`neon.exe\`): the engine command-line tool
-          - \`EngineValidation\`: CPU validation sample
-          - \`docs/\`, \`README.txt\`, \`README.md\`, \`LICENSE\`
+          Quick start:
 
-          Windows: \`neon-editor-windows-x64.zip\`. Linux: \`neon-editor-linux-x64.tar.gz\`.
-          The engine is CPU-only; the editor's 3D view is a CPU software renderer.
+          ```bash
+          unzip neon-linux-amd64.zip && cd neon-linux-amd64
+          ./neon-editor --project /path/to/your/game
+          ```
+
+          - The engine (`engine/`, `gpu/`, `game/`) stays C/C++ and is unchanged by this release.
+          - The IDE is a GPUI (Rust) application: code editor, 3D scene viewport, live
+            build console and MCP tool panel.
+          - `neon-mcp` speaks MCP over stdio, so Claude Code, Codex, Cursor and other
+            agents can create scenes, build, test and validate assets directly.
+
+          Every build here is published as a pre-release.
           EOF
-          shopt -s nullglob
-          archives=(release-assets/*.tar.gz release-assets/*.zip)
-          if (( ${#archives[@]} == 0 )); then
-            echo "error: no release archives were downloaded" >&2
-            exit 1
-          fi
-          printf 'Publishing %s with %d archives\n' "$tag" "${#archives[@]}"
+          ls -lh release-assets
 
-      - name: Create or update GitHub release
+      - name: Create or update the pre-release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -179,18 +251,15 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           repo="${GITHUB_REPOSITORY}"
-          if [[ "$tag" == *-* ]]; then
-            channel_flag="--prerelease"
-          else
-            channel_flag="--latest"
-          fi
-
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$repo" --notes-file release-notes.md "$channel_flag"
+            gh release edit "$tag" --repo "$repo" --notes-file release-notes.md --prerelease
           else
-            gh release create "$tag" --repo "$repo" --title "$tag" \
-              --notes-file release-notes.md --verify-tag "$channel_flag"
+            gh release create "$tag" --repo "$repo" --title "NEON $tag" \
+              --notes-file release-notes.md --prerelease --verify-tag
           fi
-          shopt -s nullglob
-          archives=(release-assets/*.tar.gz release-assets/*.zip)
-          gh release upload "$tag" "${archives[@]}" --repo "$repo" --clobber
+          gh release upload "$tag" \
+            release-assets/neon-linux-amd64.zip \
+            release-assets/neon-windows-amd64.zip \
+            --repo "$repo" --clobber
+          gh release view "$tag" --repo "$repo" --json assets \
+            --jq '.assets[] | "\(.name)  \(.size) bytes  \(.url)"'

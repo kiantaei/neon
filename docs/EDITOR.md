@@ -1,58 +1,119 @@
-# Editor and terminal dashboard
+# The NEON IDE (`neon-editor`)
 
-## Native terminal dashboard
+`neon-editor` is the NEON IDE: a Rust application built on [GPUI], the
+GPU-accelerated UI framework that powers Zed. It is the GUI for developing C and
+C++ games with the NEON engine. The engine itself stays C/C++ — the IDE never
+re-implements engine behaviour, it drives the real `neon` executable.
 
-Run `neon dashboard` for the interactive C++ dashboard. It provides scene
-creation/loading/saving, entity creation, validation, asset/audio/AI/CPU
-commands, command history, and `quit`. Use quoted paths when they contain
-spaces. `neon dashboard --json` prints a non-interactive snapshot for scripts
-and CI.
-
-## Optional desktop shell
-
-The desktop shell in `tools/neon-editor` uses PySide6 Essentials and launches
-the real `neon` executable with `QProcess`; it does not emulate engine results.
-Install its optional dependency in a virtual environment:
-
-```bash
-python3 -m venv .venv-editor
-. .venv-editor/bin/activate
-python -m pip install -r tools/neon-editor/requirements.txt
-cmake --preset release
-cmake --build --preset release --target neon
-python tools/neon-editor/main.py --cli build/release/neon --project .
+```
+crates/neon-editor   the IDE          (Rust + GPUI)
+crates/neon-core     shared model     (Rust, no third-party dependencies)
+crates/neon-mcp      MCP stdio server (Rust)
+crates/xtask         release packager (Rust)
+engine/ gpu/ game/   the engine       (C/C++, unchanged)
 ```
 
-Use `--smoke-test` to open and close the window automatically. For a headless
-CI test, use:
+## Running it
 
 ```bash
-QT_QPA_PLATFORM=offscreen \
-NEON_TEST_CLI="$PWD/build/release/neon" \
-python -m unittest discover -s tools/neon-editor -p 'test_*.py' -v
+# from a checkout: build the engine once so the CLI exists
+cmake --preset release && cmake --build --preset release --parallel
+
+cargo run --release -p neon-editor -- --project /path/to/your/game
 ```
 
-The integration test executes the real CLI, creates a scene, validates it, and
-checks the editor's scene/entity inspector. A display server or an offscreen
-Qt platform is required; minimal Linux systems may also need `libgl1`, `libegl1`,
-and `libxkbcommon0`. The C++ engine tests do not require PySide6.
+| Flag | Meaning |
+| --- | --- |
+| `--project <DIR>` | Project folder (default: `$NEON_PROJECT_DIR`, else discovered from the current directory) |
+| `--cli <PATH>` | Path to the `neon` engine CLI (default: `$NEON_CLI`, else auto-detected in `build/*`) |
+| `--theme dark\|neon\|light\|daylight` | Start with the neon dark palette (`dark`, `neon`) or the daylight palette (`light`, `daylight`) |
+| `--smoke-test` | Headless self-check used by CI; prints a JSON report and never opens a window |
+| `--version`, `-h` | Version and usage |
 
-## Scope and packaging
+On Linux the IDE needs the usual GPUI system libraries
+(`libxkbcommon`, `libwayland`, `libx11-xcb`, `libxcb`, Mesa/EGL, fontconfig).
 
-The desktop editor is a CPU workspace with a software 3D viewport. The 3D view
-draws each entity as a transformed, flat-shaded box, with orbit, pan, zoom,
-select, drag-to-move (ground plane, or Shift for height), add by double-click,
-and focus. A 2D top view is available as a second tab. The editor has undo/redo,
-Save with validation, and live reload when an external tool such as an AI agent
-changes the open scene. It does not provide GPU rendering, GPU telemetry, audio
-playback, animation, or a scripting runtime.
-Save Scene Copy writes the current NEON JSON document and validates it through
-the CLI. Audio Test writes a real WAV file but does not open an audio device.
+## Layout
 
-Standalone bundles are produced by `tools/package_editor.py` (PyInstaller, one
-executable per program). They contain `neon-editor` (`.exe` on Windows, `./neon-editor`
-on Linux), `neon-mcp`, and `neon`, plus `README.txt` and the docs. The editor
-GitHub Actions workflow builds and smoke-tests each platform. The GUI tests run
-headless with the offscreen Qt platform. Build locally with:
+```
+┌ title bar ── project · engine version · Build/Test/Play/Validate/MCP/Theme ┐
+├ project tree ─┬ tab strip ───────────────────────────┬ inspector ──────────┤
+│ files, scenes │ code editor | 3D viewport | MCP panel │ scene, transform,   │
+│ outliner      │                                      │ engine facts        │
+├───────────────┴ build console ───────────────────────┴─────────────────────┤
+└ status bar ── job · scene · Ln/Col · language · MCP tool count ────────────┘
+```
 
-    python tools/package_editor.py --neon-cli build/release/neon --target linux-x64
+### Code editor
+
+Syntax-highlighted editing for C, C++, Rust, CMake, JSON, TOML, Markdown and
+shell, with tabs, dirty markers, undo/redo, line numbers, caret placement by
+click and a sticky column when moving vertically. Lines are shaped once per frame
+through GPUI's text system and painted straight into a canvas, so scrolling a
+large translation unit stays cheap.
+
+### 3D viewport
+
+The scene is projected on the CPU by `neon-core` and painted through GPUI: a
+gradient sky, a ground grid with coloured world axes that is clipped against the
+near plane, depth-sorted Lambert-shaded faces, and an accent outline around the
+selected entity. Editing is direct:
+
+| Input | Action |
+| --- | --- |
+| Left drag | Orbit |
+| Shift + left drag | Pan |
+| Wheel | Dolly |
+| Click | Select the entity under the cursor |
+| `F5` | Toggle play mode (`WASD`/`Q`/`E` fly, `F` frames the scene) |
+
+The inspector exposes ±steppers for position and scale, entity creation and
+deletion. Every change is written back atomically through the scene model, so the
+MCP server and the IDE always agree on what is on disk.
+
+### Build console and jobs
+
+`Build` runs the engine's own CMake preset (configure + build), `Test` runs
+`neon test --all`, `Validate` runs `neon scene validate`, `Render` runs
+`neon render`, and `Doctor` runs `neon doctor --json`. Commands stream into the
+console line by line while the UI stays responsive; `Ctrl+.` stops the job.
+
+### MCP panel
+
+The IDE hosts the same tool surface agents get over stdio, lists every tool, and
+can write a ready-to-use `.mcp.json` for Claude Code, Codex and Cursor. Read-only
+tools run in-process; tools that need arguments are listed with their
+description so you know what to ask an agent for.
+
+### Live reload
+
+The scene file is watched through its modification time. When an agent (or any
+other tool) rewrites the scene, the viewport and inspector refresh within a
+frame, so agent edits appear in the 3D view as they happen.
+
+## Key bindings
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save file / save all files |
+| `Ctrl+P` | Command palette (fuzzy search over every command) |
+| `Ctrl+B` / `Ctrl+Shift+B` | Build the engine / build the Rust tools |
+| `Ctrl+T` | Run the engine test suite |
+| `Ctrl+Shift+V` | Validate the current scene |
+| `Ctrl+Shift+R` | Render the scene to PNG |
+| `Ctrl+N` | New scene |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open a file / reload the scene |
+| `Ctrl+J`, `Ctrl+K` | Toggle console, toggle sidebar |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Code / viewport / MCP pane |
+| `Ctrl+.` | Stop the running job |
+| `F1`, `F5`, `Esc` | Docs, play/pause, leave play mode |
+
+## Self-check
+
+`neon-editor --smoke-test` runs without a display server and verifies the model
+layer end to end: project discovery, path confinement, the text buffer
+(edit/undo, save and reload), syntax highlighting, scene projection, the MCP tool
+surface, the command palette, the zip writer and the engine CLI version probe. The
+release pipeline runs it on Linux and Windows before packaging.
+
+[GPUI]: https://gpui.rs

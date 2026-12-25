@@ -1,0 +1,10 @@
+[package]
+name = "neon-core"
+description = "Dependency-free core model shared by the NEON IDE and the NEON MCP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -30,14 +30,17 @@ AAA engine or a graphics/physics/audio product.
 - Reusable behavior trees with a typed blackboard, grid A* navigation (Manhattan
   and octile costs), and crowd steering with separation and swept walkability
   checks. Advanced AI, navmesh generation, and learned agents are not included.
-- Interactive C++ terminal dashboard plus an optional PySide6 desktop editor
-  with a CPU software 3D viewport (orbit, select, move, add entities), a 2D top
-  view, undo/redo, and live reload. Standalone `neon-editor` and `neon-mcp`
-  executables are built for Windows x64 and Linux x64 (see
-  [docs/EDITOR.md](docs/EDITOR.md)).
-- An MCP server (`tools/neon-mcp`) so AI agents such as Claude Code, Claude
+- A Rust IDE, `neon-editor`, built on [GPUI](https://gpui.rs) (the GPU UI
+  framework behind Zed): syntax-highlighted code editor for C and C++, a live 3D
+  scene viewport (orbit, pan, select, edit transforms), a streaming build/test
+  console, a command palette, dark and light palettes, and hot reload of scene
+  changes made by any other tool. The engine stays C/C++; the IDE drives it
+  through the real `neon` CLI. See [docs/EDITOR.md](docs/EDITOR.md).
+- A Rust MCP server, `neon-mcp`, so AI agents such as Claude Code, Claude
   Desktop, OpenAI Codex, and WorkBuddy can create and edit NEON scenes. See
   [docs/AGENTS.md](docs/AGENTS.md).
+- Release archives for Linux amd64 and Windows amd64 published by CI as GitHub
+  pre-releases (see [docs/RELEASES.md](docs/RELEASES.md)).
 - `neon` CLI, CMake presets, Catch2 tests, and a CPU `EngineValidation` sample.
 
 ## License and usage terms
@@ -54,7 +57,7 @@ NEON Engine uses a **dual free-personal / paid-commercial license** (see
   revenue-generating products, or client projects on behalf of a business)
   **must purchase a commercial license** from the copyright holders. Do not use
   NEON commercially without a paid commercial license agreement.
-- **Third-party components** (Catch2, stb, Python/Qt packages, imported Khronos
+- **Third-party components** (Catch2, stb, GPUI and the Rust crates it pulls in, imported Khronos
   sample assets, etc.) stay under their own original licenses.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
@@ -65,12 +68,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
 - CMake 3.20 or newer
 - A C++20 compiler with thread support
 - Linux x64 or Windows x64
+- Rust 1.85+ (`cargo`) to build the IDE, the MCP server and the packager
+- On Linux, the GPUI system libraries: `libxkbcommon`, `libwayland`, `libx11-xcb`,
+  `libxcb`, Mesa (EGL/GL), fontconfig and `libssl`
 - `clang-format` only when running the formatting script
 
 Catch2 3.5.2 is vendored under `third_party/catch2` with its license. The engine
-library itself has no third-party runtime dependency. The optional desktop editor
-additionally requires Python 3.10+ and the packages in
-`tools/neon-editor/requirements.txt`; see [docs/EDITOR.md](docs/EDITOR.md).
+library itself has no third-party runtime dependency; the Rust IDE gets GPUI from
+upstream (`gpui` and `gpui_platform`, tag `v0.3.0`). Build the tools with
+`cargo build --release` and see [docs/EDITOR.md](docs/EDITOR.md) for the IDE.
 
 ## Build and test
 
@@ -87,19 +93,31 @@ scripts/build.sh dev
 scripts/test.sh dev
 ```
 
-GitHub Actions runs the release build and CTest suite on Ubuntu and Windows for
-pushes and pull requests. Tag `vX.Y.Z` to publish a stable GitHub release, or
-`vX.Y.Z-*` (for example `v0.2.0-rc.1`) to publish a pre-release. The tag must
-point to a commit containing `.github/workflows/build-and-release.yml`; the
-workflow builds the engine, editor, and MCP server for Windows x64 and Linux x64
-and packages standalone executables with documentation and licenses (no source
-code). The editor and MCP tests run in the same pipeline. No tag or release is created by the normal branch build. See
-[docs/RELEASES.md](docs/RELEASES.md) for the complete release procedure.
+GitHub Actions builds and tests everything on Ubuntu and Windows for pushes and
+pull requests. Tag `vX.Y.Z` (any `v*` tag) to publish the two release archives:
+
+- `neon-linux-amd64.zip`
+- `neon-windows-amd64.zip`
+
+Both are attached to a GitHub release that is always marked as a **pre-release**.
+The tag must point to a commit containing
+`.github/workflows/build-and-release.yml`. The pipeline builds the C++ engine,
+builds the GPUI IDE, MCP server and packager with Cargo, runs CTest, the Rust unit
+tests, `neon-mcp --selftest` and `neon-editor --smoke-test`, and only then packages
+executables plus documentation and licenses (no source code). A normal branch
+build never creates a tag or a release. See [docs/RELEASES.md](docs/RELEASES.md)
+for the complete procedure.
 
 Debug, Release, and RelWithDebInfo presets are available as `debug`, `release`,
 and `relwithdebinfo`. Set `NEON_WERROR=ON` during development to treat compiler
 warnings as errors. Tests and samples can be controlled with
 `NEON_BUILD_TESTS` and `NEON_BUILD_SAMPLES`.
+
+The two Windows-only OpenGL game executables (`neon_grand_city`,
+`neon_night_run`) and the legacy `neon_gpu` renderer they link are legacy
+samples kept for reference. They are off by default so that the portable build
+(engine, tests, validation sample, Rust IDE/MCP server) succeeds with a plain
+`cmake --preset release`; enable them explicitly with `-DNEON_BUILD_GAMES=ON`.
 
 ## CLI
 
