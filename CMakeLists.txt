@@ -36,6 +36,9 @@ endif()
 
 option(NEON_BUILD_TESTS "Build the test runner" ON)
 option(NEON_BUILD_SAMPLES "Build the validation sample" ON)
+option(NEON_BUILD_GAMES
+    "Build the Windows-only OpenGL game executables (legacy samples, not shipped in releases)"
+    OFF)
 
 # ---- Engine library ---------------------------------------------------------
 file(GLOB_RECURSE NEON_ENGINE_SOURCES CONFIGURE_DEPENDS
@@ -118,7 +121,9 @@ if(NEON_BUILD_TESTS)
 endif()
 
 # ---- GPU Renderer 2.0 (Windows + OpenGL 3.3 HDR PBR) ---------------------------
-if(WIN32)
+# Only the legacy Windows-only game executables link this library, so it follows
+# the same NEON_BUILD_GAMES switch and stays out of the portable build.
+if(WIN32 AND NEON_BUILD_GAMES)
     add_library(neon_gpu STATIC
         gpu/gl33.cpp
         gpu/renderer.cpp)
@@ -141,7 +146,7 @@ if(NEON_BUILD_TESTS)
     target_include_directories(neon_tests PRIVATE "${CMAKE_SOURCE_DIR}")
 endif()
 
-if(WIN32)
+if(WIN32 AND NEON_BUILD_GAMES)
     add_executable(neon_grand_city
         game/grand_city/main.cpp
         game/grand_city/grand_city_view.cpp
@@ -158,7 +163,7 @@ if(WIN32)
 endif()
 
 # ---- Playable game: NEON: NIGHT RUN (Windows + OpenGL 3.3) ---------------------
-if(WIN32)
+if(WIN32 AND NEON_BUILD_GAMES)
     add_executable(neon_night_run
         game/main.cpp
         game/gl_core.cpp
@@ -179,3 +184,4 @@ message(STATUS "  Build type : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++        : ${CMAKE_CXX_STANDARD}")
 message(STATUS "  Tests      : ${NEON_BUILD_TESTS}")
 message(STATUS "  Samples    : ${NEON_BUILD_SAMPLES}")
+message(STATUS "  Games      : ${NEON_BUILD_GAMES}")

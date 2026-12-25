@@ -29,21 +29,12 @@ pub struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct ZipWriter {
     entries: Vec<Entry>,
-    root: Option<PathBuf>,
 }
 
 impl ZipWriter {
     /// A new, empty archive.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// A new archive whose entries are collected from a directory on disk.
-    pub fn with_root(root: impl AsRef<Path>) -> Self {
-        Self {
-            entries: Vec::new(),
-            root: Some(root.as_ref().to_path_buf()),
-        }
     }
 
     /// Number of entries added so far.

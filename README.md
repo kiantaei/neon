@@ -113,6 +113,12 @@ and `relwithdebinfo`. Set `NEON_WERROR=ON` during development to treat compiler
 warnings as errors. Tests and samples can be controlled with
 `NEON_BUILD_TESTS` and `NEON_BUILD_SAMPLES`.
 
+The two Windows-only OpenGL game executables (`neon_grand_city`,
+`neon_night_run`) and the legacy `neon_gpu` renderer they link are legacy
+samples kept for reference. They are off by default so that the portable build
+(engine, tests, validation sample, Rust IDE/MCP server) succeeds with a plain
+`cmake --preset release`; enable them explicitly with `-DNEON_BUILD_GAMES=ON`.
+
 ## CLI
 
 ```bash

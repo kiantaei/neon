@@ -121,16 +121,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          PY="$(command -v python3 || command -v python)"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            ./target/release/neon-mcp.exe --version
-            ./target/release/neon-mcp.exe --selftest
-            ./target/release/neon-mcp.exe --list-tools > tools.json
+            mcp=./target/release/neon-mcp.exe
           else
-            ./target/release/neon-mcp --version
-            ./target/release/neon-mcp --selftest
-            ./target/release/neon-mcp --list-tools > tools.json
+            mcp=./target/release/neon-mcp
           fi
-          python3 -c "import json;tools=json.load(open('tools.json'));print(len(tools),'MCP tools');assert len(tools)>=20"
+          {
+            "$mcp" --version
+            "$mcp" --selftest
+            "$mcp" --list-tools > tools.json
+            "$PY" -c "import json;tools=json.load(open('tools.json'));print(len(tools),'MCP tools');assert len(tools)>=20"
+          } 2>&1 | tee "$RUNNER_TEMP/mcp-selftest.log"
 
       - name: IDE smoke test against the real engine CLI
         shell: bash
@@ -143,40 +145,33 @@ jobs:
             cli="build/release/neon"
             editor="./target/release/neon-editor"
           fi
-          "$cli" --version
-          "$editor" --project . --cli "$cli" --smoke-test
+          {
+            "$cli" --version
+            "$editor" --project . --cli "$cli" --smoke-test
+          } 2>&1 | tee "$RUNNER_TEMP/ide-smoke.log"
 
       - name: Package the release archive
         shell: bash
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            ./target/release/xtask.exe package --target "${{ matrix.target }}" \
-              --engine-dir build/release --tools-dir target/release --out dist
+            xtask=./target/release/xtask.exe
           else
-            ./target/release/xtask package --target "${{ matrix.target }}" \
-              --engine-dir build/release --tools-dir target/release --out dist
+            xtask=./target/release/xtask
           fi
+          "$xtask" package --target "${{ matrix.target }}" \
+            --engine-dir build/release --tools-dir target/release --out dist \
+            2>&1 | tee "$RUNNER_TEMP/package.log"
 
       - name: Verify the archive contents
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import zipfile
-
-          archive = "${{ matrix.bundle_zip }}"
-          with zipfile.ZipFile(archive) as bundle:
-              names = bundle.namelist()
-              assert bundle.testzip() is None, "corrupt archive"
-          required = ["neon-editor", "neon-mcp", "neon"]
-          joined = "\n".join(names)
-          for stem in required:
-              assert any(stem in name for name in names), f"{stem} missing from {archive}"
-          assert "README" in joined, "README missing from archive"
-          print(f"{archive}: {len(names)} entries")
-          PY
-          ls -lh "${{ matrix.bundle_zip }}"
+          PY="$(command -v python3 || command -v python)"
+          {
+            "$PY" .github/scripts/verify-archive.py "${{ matrix.bundle_zip }}"
+            ls -lh "${{ matrix.bundle_zip }}"
+          } 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
       - name: Publish build diagnostics
         if: failure()
