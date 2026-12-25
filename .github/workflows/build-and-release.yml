@@ -75,19 +75,45 @@ jobs:
             libfontconfig1-dev libfreetype-dev libssl-dev
 
       - name: Configure the C++ engine
-        run: cmake --preset release -DNEON_BUILD_TESTS=ON -DNEON_BUILD_SAMPLES=ON
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --preset release -DNEON_BUILD_TESTS=ON -DNEON_BUILD_SAMPLES=ON \
+            2>&1 | tee "$RUNNER_TEMP/cmake-configure.log"
 
       - name: Build the engine (CLI, tests, validation sample)
-        run: cmake --build --preset release --config Release --parallel 3
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build --preset release --config Release --parallel 3 \
+            2>&1 | tee "$RUNNER_TEMP/cmake-build.log"
 
       - name: Run the engine tests
-        run: ctest --test-dir build/release -C Release --output-on-failure
+        shell: bash
+        run: |
+          set -o pipefail
+          ctest --test-dir build/release -C Release --output-on-failure \
+            2>&1 | tee "$RUNNER_TEMP/cmake-test.log"
+
+      - name: Fetch the Rust dependency graph
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fetch 2>&1 | tee "$RUNNER_TEMP/cargo-fetch.log"
 
       - name: Build the Rust workspace (IDE, MCP server, packager)
-        run: cargo build --release --workspace --verbose
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --workspace --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-build.log"
 
       - name: Rust unit tests (editor model layer, MCP server, core)
-        run: cargo test --release --workspace --verbose
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --workspace --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
 
       - name: MCP server self-test
         shell: bash
@@ -149,6 +175,22 @@ jobs:
           print(f"{archive}: {len(names)} entries")
           PY
           ls -lh "${{ matrix.bundle_zip }}"
+
+      - name: Report engine diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/scripts/report-errors.py --limit 10 --prefix cmake-
+
+      - name: Report Rust diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
 
       - name: Upload the platform archive
         uses: actions/upload-artifact@v4

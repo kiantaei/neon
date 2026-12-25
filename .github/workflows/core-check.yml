@@ -42,11 +42,25 @@ jobs:
           key: core-${{ runner.os }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: core-${{ runner.os }}-
 
+      - name: Resolve the dependency graph
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fetch 2>&1 | tee "$RUNNER_TEMP/cargo-fetch.log"
+
       - name: Check the engine-independent crates
-        run: cargo check -p neon-core -p neon-mcp -p xtask --all-targets --verbose
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo check -p neon-core -p neon-mcp -p xtask --all-targets --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-check.log"
 
       - name: Unit tests
-        run: cargo test -p neon-core -p neon-mcp -p xtask --verbose
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p neon-core -p neon-mcp -p xtask --verbose \
+            2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
 
       - name: MCP protocol self-test (real binary, no display)
         run: cargo run --quiet -p neon-mcp -- --selftest
@@ -66,3 +80,11 @@ jobs:
           print(f"{len(tools)} MCP tools validated")
           PY
           cargo run --quiet -p neon-mcp -- --call project_info --arguments '{}'
+
+      - name: Report Rust diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/scripts/report-errors.py --limit 20 --prefix cargo-
