@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neon_core::debug::{self, DebugLog, Level, Stream};
-use neon_core::game::{self, GameConfig, Input, Runtime, Status};
+use neon_core::game::{self, GameConfig, Input, ModelViewport, Runtime, Status};
 use neon_core::mesh::PrimitiveKind;
 use neon_core::model::ModelDocument;
 use neon_core::render::Settings;
@@ -37,6 +37,7 @@ pub struct Studio {
     pub selected: usize,
     /// The playable session, once the user pressed Play.
     pub game: Option<Runtime>,
+    viewport: Option<ModelViewport>,
     /// Whether the game is ticking.
     pub playing: bool,
     /// Classified output of the game and the engine.
@@ -50,6 +51,7 @@ pub struct Studio {
     steer_strafe: f32,
     hold: u32,
     jump: bool,
+    controls: Option<Input>,
     last_tick: Instant,
 }
 
@@ -63,6 +65,7 @@ impl Studio {
             model_path: None,
             selected: 0,
             game: None,
+            viewport: None,
             playing: false,
             log: DebugLog::new(2000),
             status: "studio ready".to_string(),
@@ -71,6 +74,7 @@ impl Studio {
             steer_strafe: 0.0,
             hold: 0,
             jump: false,
+            controls: None,
             last_tick: Instant::now(),
         };
         match find_model(&root) {
@@ -95,7 +99,11 @@ impl Studio {
         if !self.playing {
             return;
         }
-        let input = if self.hold > 0 {
+        let input = if let Some(controls) = &mut self.controls {
+            let input = *controls;
+            controls.jump = false;
+            input
+        } else if self.hold > 0 {
             Input {
                 forward: self.steer_forward,
                 strafe: self.steer_strafe,
@@ -144,6 +152,9 @@ impl Studio {
                 game.restart();
             }
         }
+        if self.viewport.is_none() {
+            self.viewport = self.game.as_ref().map(|game| ModelViewport::new(game, &self.model));
+        }
         self.playing = true;
         self.last_tick = Instant::now();
         self.note(Stream::Ide, "play: WASD moves, Space jumps, F5 pauses".to_string());
@@ -152,6 +163,7 @@ impl Studio {
 
     /// Pauses the game.
     pub fn pause(&mut self) {
+        self.controls = None;
         if self.playing {
             self.playing = false;
             self.note(Stream::Ide, "play: paused".to_string());
@@ -161,14 +173,21 @@ impl Studio {
 
     /// Stops and clears the session.
     pub fn stop(&mut self) {
+        self.controls = None;
         self.playing = false;
         self.game = None;
+        self.viewport = None;
+        self.hold = 0;
+        self.jump = false;
         self.note(Stream::Ide, "play: stopped".to_string());
         self.refresh_status();
     }
 
     /// Restarts the level from the beginning.
     pub fn restart(&mut self) {
+        self.controls = None;
+        self.hold = 0;
+        self.jump = false;
         if let Some(game) = self.game.as_mut() {
             game.restart();
             self.playing = true;
@@ -201,6 +220,7 @@ impl Studio {
                     Err(error) => self.note(Stream::Stderr, error),
                 }
                 self.game = Some(Runtime::starter(scaffold.config));
+                self.viewport = Some(ModelViewport::new(self.game.as_ref().unwrap(), &self.model));
                 self.playing = false;
                 self.refresh_status();
             }
@@ -309,15 +329,23 @@ impl Studio {
         self.refresh_status();
     }
 
+    pub fn set_input(&mut self, mut input: Input) {
+        input.jump |= self.controls.is_some_and(|previous| previous.jump);
+        self.controls = Some(input);
+    }
+
+    pub fn render_frame(&mut self, settings: Settings) -> neon_core::render::Frame {
+        if let (Some(game), Some(viewport)) = (&self.game, &mut self.viewport) {
+            return viewport.render(game, settings);
+        }
+        self.model.render_preview(settings)
+    }
+
     /// Renders a high-quality preview to `dist/studio-preview.png`.
     pub fn capture(&mut self) {
         let settings = Settings::high_quality(1280, 720);
         let started = Instant::now();
-        let frame = if let Some(game) = self.game.as_ref() {
-            game.render(&game.chase_camera(), settings)
-        } else {
-            self.model.render_preview(settings)
-        };
+        let frame = self.render_frame(settings);
         let path = self.root.join("dist").join("studio-preview.png");
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

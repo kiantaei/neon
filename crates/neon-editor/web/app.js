@@ -6,6 +6,8 @@ const view = $('view')
 const ctx = view.getContext('2d')
 let info, active, scene, pane, selected = 0, extra = true, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
+let modelTab
+const keys = new Set()
 const status = message => $('status').textContent = message
 const report = error => status(String(error))
 const run = fn => () => Promise.resolve().then(fn).catch(report)
@@ -59,6 +61,11 @@ async function open(path) {
   }
   active = tabs.get(path)
   editor.value = active.text
+  if (path.endsWith('.model.json')) {
+    await invoke('select_model', {path, text:active.text})
+    modelTab = active
+    playing = false
+  }
   if (path.endsWith('.scene.json')) {
     lastText = undefined
     scene = active
@@ -66,7 +73,7 @@ async function open(path) {
   }
   files()
   tabBar()
-  switchPane('code')
+  switchPane(path.endsWith('.model.json') ? 'studio' : 'code')
   status(path)
 }
 async function save(tab = active) {
@@ -120,9 +127,11 @@ editor.onkeydown = event => {
   editor.oninput()
 }
 function switchPane(id) {
+  const modelViewport = id === 'scene' && (!scene || active === modelTab)
+  if (modelViewport) id = 'studio'
   pane = id
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
-  for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === id)
+  for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === (modelViewport ? 'scene' : id))
   if (id === 'code') {
     editor.readOnly = !active
     highlight()
@@ -140,15 +149,20 @@ function inspector() {
   panel.replaceChildren(heading)
   if (pane === 'studio') {
     if (!model) return
-    model.nodes.forEach((name, i) => panel.append(button(name, () => studio('select', i), i === model.selected)))
-    for (const action of [...info.primitives, 'duplicate','remove','save','export','capture','new','restart','stop']) {
-      panel.append(button(action === 'new' ? 'New game' : action, () => studio(action)))
+    if (model.session) {
+      panel.append(button('Restart', actions.restart), button('Stop and edit', actions.end))
+      return
     }
+    panel.append(button('＋ New model', actions.newModel))
+    for (const kind of info.primitives) panel.append(button('＋ ' + kind, () => studio(kind)))
+    for (const action of ['duplicate','remove','export','capture']) panel.append(button(action, () => studio(action)))
+    panel.append(button('Scale up', () => studio('scale',0,0,1.1)), button('Scale down', () => studio('scale',0,0,0.9)))
     for (let axis = 0; axis < 3; axis++) {
       const row = document.createElement('div')
       for (const value of [-0.25, 0.25]) row.append(button('XYZ'[axis] + (value < 0 ? ' −' : ' +'), () => studio('nudge', 0, axis, value)))
       panel.append(row)
     }
+    model.nodes.forEach((name, i) => panel.append(button(name, () => studio('select', i), i === model.selected)))
     return
   }
   if (!scene) return
@@ -268,6 +282,13 @@ new ResizeObserver(() => draw()).observe(view)
 
 async function studio(action, index = 0, axis = 0, value = 0) {
   model = JSON.parse(await invoke('studio', {action, index, axis, value}))
+  if (modelTab && ['duplicate','remove','nudge','scale',...info.primitives].includes(action)) {
+    modelTab.text = model.text + '\n'
+    if (active === modelTab) editor.value = modelTab.text
+    tabBar()
+  }
+  $('debug').hidden = !model.session
+  if (!model.playing) keys.clear()
   status(model.status)
   playing = model.playing
   $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
@@ -275,8 +296,18 @@ async function studio(action, index = 0, axis = 0, value = 0) {
   const version = ++renderVersion
   async function render() {
     if (pane !== 'studio' || version !== renderVersion) return
-    const pixels = await invoke('studio_frame')
-    $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels),640,360),0,0)
+    const bytes = new Uint8Array(await invoke('studio_frame'))
+    if (version !== renderVersion) return
+    const size = 640 * 360 * 4
+    $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer,0,size),640,360),0,0)
+    if (bytes.length > size) {
+      const debug = new TextDecoder().decode(bytes.subarray(size))
+      $('telemetry').textContent = debug
+      if (!debug.startsWith('running') && playing) {
+        playing = false
+        $('play').textContent = '▶ Play'
+      }
+    }
     if (playing && version === renderVersion) requestAnimationFrame(run(render))
   }
   await render()
@@ -305,9 +336,19 @@ async function task(action) {
   await poll()
 }
 const actions = {
-  save: () => save(),
+  save: () => save(pane === 'studio' ? modelTab : active),
+  restart: () => studio('restart'),
+  end: () => studio('stop'),
+  newModel: async () => {
+    const name = prompt('New model name')
+    if (!name) return
+    const path = await invoke('create_model', {name})
+    info.files.unshift(path)
+    await open(path)
+  },
   play: () => {
     if (pane !== 'studio') switchPane('studio')
+    keys.clear()
     return studio(playing ? 'pause' : 'play')
   },
   frame: () => draw('frame'),
@@ -362,12 +403,30 @@ document.onkeydown = event => {
     run(actions[name])()
   } else if (pane === 'studio' && playing && ['w','a','s','d',' '].includes(key)) {
     event.preventDefault()
-    run(() => studio(key === ' ' ? 'space' : key))()
+    if (!event.repeat) {
+      keys.add(key)
+      sendInput(key === ' ')
+    }
+  } else if (pane === 'studio' && model?.session && key === 'escape') {
+    run(actions.end)()
   } else if (pane === 'scene' && !event.target.matches('input,textarea')) {
     if (key === 'f') draw('frame')
     if (key === 'w' || key === 's') draw('fly',key === 'w' ? 1 : -1,0)
     if (key === 'a' || key === 'd') draw('fly',0,key === 'a' ? -1 : 1)
   }
+}
+function sendInput(jump = false) {
+  invoke('game_input', {
+    forward: Number(keys.has('w')) - Number(keys.has('s')),
+    strafe: Number(keys.has('d')) - Number(keys.has('a')), jump
+  }).catch(report)
+}
+document.onkeyup = event => {
+  if (keys.delete(event.key.toLowerCase())) sendInput()
+}
+window.onblur = () => {
+  keys.clear()
+  if (playing) sendInput()
 }
 window.onbeforeunload = event => {
   if (Array.from(tabs.values()).some(tab => tab.text !== tab.original)) event.preventDefault()
@@ -379,7 +438,7 @@ run(async () => {
   $('engine').textContent = info.cli ? 'Engine connected' : 'Engine CLI unavailable'
   for (const tool of info.tools) $('tool').add(new Option(tool.name,tool.name))
   files()
-  const first = info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
+  const first = info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => path.endsWith('.model.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
   if (first) await open(first)
   else switchPane('code')
   setInterval(run(async () => {

@@ -606,7 +606,7 @@ fn to_screen(
     height: usize,
     focal: f32,
 ) -> Option<[f32; 2]> {
-    if view.z <= NEAR_PLANE {
+    if view.z < NEAR_PLANE {
         return None;
     }
     let aspect = width as f32 / height.max(1) as f32;
@@ -699,7 +699,8 @@ fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
         }
         if current_inside != next_inside {
             let t = (NEAR_PLANE - current.0.z) / (next.0.z - current.0.z);
-            let position = lerp(current.0, next.0, t);
+            let mut position = lerp(current.0, next.0, t);
+            position.z = NEAR_PLANE;
             let normal = lerp(current.1, next.1, t).normalized();
             output.push((position, normal));
         }

@@ -340,6 +340,42 @@ async fn mcp(state: Editor<'_>, name: String, args: String) -> Result<String, St
 }
 
 #[tauri::command]
+fn select_model(state: Editor, path: String, text: String) -> Result<(), String> {
+    let mut ws = state.lock().unwrap();
+    let file = ws.path(&path)?;
+    if !path.ends_with(".model.json") {
+        return Err("Choose a NEON model".into());
+    }
+    let document = neon_core::ModelDocument::from_json(&Json::parse(&text).map_err(|e| e.to_string())?)?;
+    ws.studio.stop();
+    ws.studio.model = document;
+    ws.studio.model_path = Some(file);
+    ws.studio.select(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn create_model(state: Editor, name: String) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err("Use letters, numbers, hyphens or underscores".into());
+    }
+    let assets = ws.project.root().join("assets");
+    fs::create_dir_all(&assets).map_err(|e| e.to_string())?;
+    if !assets.canonicalize().map_err(|e| e.to_string())?.starts_with(ws.project.root()) {
+        return Err("Assets directory outside project".into());
+    }
+    let path = assets.join(format!("{name}.model.json"));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&path)
+        .map_err(|e| e.to_string())?;
+    use std::io::Write;
+    file.write_all(neon_core::ModelDocument::new(name).to_json().to_pretty_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(ws.project.relative(&path))
+}
+
+#[tauri::command]
 fn studio(
     state: Editor,
     action: String,
@@ -349,12 +385,14 @@ fn studio(
 ) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
+    if studio.game.is_some() && !matches!(action.as_str(), "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
+        return Err("Stop playback to edit the model".into());
+    }
     match action.as_str() {
         "play" => studio.play(),
         "pause" => studio.pause(),
         "stop" => studio.stop(),
         "restart" => studio.restart(),
-        "new" => studio.new_game("NEON Game"),
         "select" => studio.select(index),
         "duplicate" => studio.duplicate(),
         "remove" => studio.remove(),
@@ -383,8 +421,18 @@ fn studio(
         ("selected", Json::number(studio.selected as f64)),
         ("status", studio.status.clone().into()),
         ("playing", Json::Bool(studio.is_playing())),
+        ("session", Json::Bool(studio.game.is_some())),
+        ("text", studio.model.to_json().to_pretty_string().into()),
     ])
     .to_compact_string())
+}
+
+#[tauri::command]
+fn game_input(state: Editor, forward: f32, strafe: f32, jump: bool) {
+    let mut ws = state.lock().unwrap();
+    if ws.studio.is_playing() {
+        ws.studio.set_input(neon_core::game::Input { forward, strafe, jump });
+    }
 }
 
 #[tauri::command]
@@ -392,18 +440,15 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
     studio.advance();
-    let settings = Settings {
-        width: 640,
-        height: 360,
-        sampling: 1,
-        ..Settings::default()
-    };
-    let frame = if let Some(game) = &studio.game {
-        game.render(&game.chase_camera(), settings)
-    } else {
-        studio.model.render_preview(settings)
-    };
-    Ok(tauri::ipc::Response::new(frame.pixels))
+    let mut settings = Settings::realtime(640, 360);
+    settings.shadows = studio.game.is_none();
+    let mut pixels = studio.render_frame(settings).pixels;
+    if let Some(game) = &studio.game {
+        let debug = format!("{} · XYZ {:.2} {:.2} {:.2} · tick {}", game.hud(),
+            game.position.x, game.position.y, game.position.z, game.ticks);
+        pixels.extend_from_slice(debug.as_bytes());
+    }
+    Ok(tauri::ipc::Response::new(pixels))
 }
 
 pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
@@ -435,6 +480,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             poll,
             mcp,
             studio,
+            select_model,
+            create_model,
+            game_input,
             studio_frame
         ])
         .run(tauri::generate_context!())

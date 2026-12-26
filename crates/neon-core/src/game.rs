@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::json::Json;
 use crate::mesh;
+use crate::model::ModelDocument;
 use crate::render::{self, Frame, Instance, Material, Settings};
 use crate::scene::{Scene, Transform};
 use crate::viewport::{Camera, Vec3};
@@ -315,6 +316,7 @@ impl Runtime {
         // Move and resolve one axis at a time so sliding along a wall works.
         self.move_axis(0, self.velocity.x * dt);
         self.move_axis(2, self.velocity.z * dt);
+        self.on_ground = false;
         self.move_axis(1, self.velocity.y * dt);
 
         // Ground plane.
@@ -324,8 +326,6 @@ impl Runtime {
                 self.velocity.y = 0.0;
             }
             self.on_ground = true;
-        } else {
-            self.on_ground = false;
         }
 
         self.collect();
@@ -421,6 +421,21 @@ impl Runtime {
 
     /// Builds the renderer scene for the current state.
     pub fn scene(&self) -> render::Scene {
+        let mut scene = self.level_scene(false);
+        let cube = scene.add_mesh(mesh::box_mesh());
+        scene.add_instance(
+            Instance::new(cube, self.position)
+                .with_scale(PLAYER_HALF.scale(2.0))
+                .with_material(
+                    Material::new([0.95, 0.55, 0.18])
+                        .with_roughness(0.3)
+                        .with_emissive(0.25),
+                ),
+        );
+        scene
+    }
+
+    fn level_scene(&self, include_collected: bool) -> render::Scene {
         let mut scene = render::Scene::new();
         let ground = scene.add_mesh(mesh::plane(60.0));
         let cube = scene.add_mesh(mesh::box_mesh());
@@ -449,7 +464,7 @@ impl Runtime {
             );
         }
         for pickup in &self.pickups {
-            if pickup.taken {
+            if pickup.taken && !include_collected {
                 continue;
             }
             scene.add_instance(
@@ -462,19 +477,6 @@ impl Runtime {
                     ),
             );
         }
-        scene.add_instance(
-            Instance::new(cube, self.position)
-                .with_scale(Vec3::new(
-                    PLAYER_HALF.x * 2.0,
-                    PLAYER_HALF.y * 2.0,
-                    PLAYER_HALF.z * 2.0,
-                ))
-                .with_material(
-                    Material::new([0.95, 0.55, 0.18])
-                        .with_roughness(0.3)
-                        .with_emissive(0.25),
-                ),
-        );
         scene
     }
 
@@ -527,6 +529,104 @@ impl Runtime {
             ),
             ("hud", Json::from(self.hud().as_str())),
         ])
+    }
+}
+
+/// A play session keeps its model geometry separate from the editable document.
+/// Only instance positions and collected items change during a frame.
+pub struct ModelViewport {
+    scene: render::Scene,
+    player_start: usize,
+    player_count: usize,
+    pickups: Vec<Instance>,
+}
+
+impl ModelViewport {
+    pub fn new(game: &Runtime, model: &ModelDocument) -> Self {
+        let mut scene = game.level_scene(true);
+        let pickups = scene.instances.split_off(1 + game.blocks.len());
+        let tile = scene.add_mesh(mesh::plane(2.0));
+        for x in -5..=5 {
+            for z in -5..=5 {
+                let color = if (x + z) % 2 == 0 { [0.09, 0.15, 0.22] } else { [0.12, 0.19, 0.27] };
+                scene.add_instance(
+                    Instance::new(tile, Vec3::new(x as f32 * 2.0, 0.002, z as f32 * 2.0))
+                        .with_material(Material::new(color).with_roughness(0.9)),
+                );
+            }
+        }
+        let player_start = scene.instances.len();
+        if let Some((lo, hi)) = model.bounds() {
+            let size = hi.sub(lo);
+            let center = lo.add(hi).scale(0.5);
+            let scale = (PLAYER_HALF.y * 2.0 / size.y.max(0.001))
+                .min(PLAYER_HALF.x * 2.0 / size.x.max(size.z).max(0.001));
+            for node in model.nodes.iter().filter(|n| n.visible) {
+                let mut mesh = node.mesh();
+                for vertex in &mut mesh.vertices {
+                    vertex.position = vertex.position.sub(center).scale(scale);
+                }
+                let id = scene.add_mesh(mesh);
+                scene.add_instance(Instance::new(id, game.position).with_material(node.material()));
+            }
+        }
+        if scene.instances.len() == player_start {
+            let id = scene.add_mesh(mesh::box_mesh());
+            scene.add_instance(Instance::new(id, game.position).with_scale(PLAYER_HALF.scale(2.0)));
+        }
+        let player_count = scene.instances.len() - player_start;
+        Self { scene, player_start, player_count, pickups }
+    }
+
+    pub fn render(&mut self, game: &Runtime, settings: Settings) -> Frame {
+        self.scene.instances.truncate(self.player_start + self.player_count);
+        for instance in &mut self.scene.instances[self.player_start..] {
+            instance.position = game.position;
+        }
+        for (pickup, instance) in game.pickups.iter().zip(&self.pickups) {
+            if !pickup.taken {
+                self.scene.instances.push(*instance);
+            }
+        }
+        let mut camera = game.chase_camera();
+        camera.distance = 6.5;
+        camera.pitch = 0.38;
+        render::render(&self.scene, &camera, settings)
+    }
+}
+
+#[cfg(test)]
+mod model_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn play_uses_model_parts_and_restores_pickups_after_restart() {
+        let mut game = Runtime::starter(GameConfig::default());
+        let model = ModelDocument::starter("Scout");
+        let mut viewport = ModelViewport::new(&game, &model);
+        assert_eq!(viewport.player_count, model.nodes.len());
+        let settings = Settings::realtime(80, 45);
+        let initial = viewport.render(&game, settings);
+        game.pickups[0].taken = true;
+        game.position.x += 1.0;
+        let moved = viewport.render(&game, settings);
+        assert_ne!(initial.pixels, moved.pixels);
+        assert_eq!(viewport.scene.instances[viewport.player_start].position, game.position);
+        game.restart();
+        assert_eq!(viewport.render(&game, settings).pixels, initial.pixels);
+    }
+
+    #[test]
+    fn landing_on_a_platform_allows_another_jump() {
+        let mut game = Runtime::starter(GameConfig::default());
+        let block = game.blocks[0];
+        game.position = block.center;
+        game.position.y += block.half.y + PLAYER_HALF.y + 0.02;
+        game.update(0.1);
+        assert!(game.on_ground);
+        game.input.jump = true;
+        game.update(0.02);
+        assert!(game.velocity.y > 0.0);
     }
 }
 
