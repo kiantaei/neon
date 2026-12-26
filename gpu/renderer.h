@@ -51,6 +51,9 @@ struct GpuMesh {
     unsigned base_tex = 0, normal_tex = 0, emissive_tex = 0;
     render::Material material;
     math::Vec2 uv_scale{1.0f, 1.0f};
+    math::Vec2 uv_offset{};
+    f32 uv_rotation = 0; // Radians about the UV origin, after tiling.
+    f32 texture_saturation = 1;
     f32 normal_strength = 1.0f;
     bool double_sided = false;
     render::MeshBounds bounds;
@@ -120,6 +123,9 @@ struct Environment {
     f32 time_seconds = 0.0f;
     f32 water_level = -0.65f;
     f32 shadow_extent = 85.0f;
+    f32 sun_angular_radius_deg = 0.27f; // Zero disables blocker search.
+    f32 shadow_bias_scale = 1;
+    f32 near_shadow_fraction = 0.25f;
 };
 
 using ParticleDraw = particles::ParticleDraw;

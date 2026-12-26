@@ -37,6 +37,7 @@ layout(location=9) in vec4 iEmissive;
 layout(location=10) in vec4 iParams;
 
 uniform mat4 uViewProj;
+uniform vec4 uUvTransform;
 uniform mat4 uLightVP;
 
 out vec3 vWorldPos;
@@ -57,7 +58,8 @@ void main() {
     vec3 n1 = m3[1] / max(dot(m3[1], m3[1]), 1e-8);
     vec3 n2 = m3[2] / max(dot(m3[2], m3[2]), 1e-8);
     vNormal = n0 * aNormal.x + n1 * aNormal.y + n2 * aNormal.z;
-    vUv = aUv * iParams.xy;
+    vec2 tiled = aUv * iParams.xy;
+    vUv = mat2(uUvTransform.z, uUvTransform.w, -uUvTransform.w, uUvTransform.z) * tiled + uUvTransform.xy;
     vColor = aColor;
     vShadowCoord = uLightVP * wp;
     vFlags = int(iParams.z + 0.5);
@@ -97,6 +99,9 @@ uniform float uWetness;
 uniform float uTime;
 uniform float uShadowTexel;
 uniform float uShadowSoftness;
+uniform vec3 uSunFilter; // tangent of angular radius, far map width, near fraction
+uniform float uBiasScale;
+uniform float uTextureSaturation;
 uniform int uShadowSamples;
 uniform int uPointCount;
 uniform vec4 uPointPos[32];  // xyz, radius
@@ -118,12 +123,12 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N) {
+float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N, float coverage) {
     vec3 proj = sc.xyz / sc.w;
     proj = proj * 0.5 + 0.5;
     if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002 || proj.y > 0.998 || proj.z > 0.999 || proj.z < 0.0)
         return 1.0;
-    float bias = max(0.00045, 0.0014 * (1.0 - max(dot(N, uSunDir), 0.0)));
+    float bias = uBiasScale * max(0.00045, 0.0014 * (1.0 - max(dot(N, uSunDir), 0.0)));
     // Rotated up-to-16-tap Poisson disc PCF (sample count & softness set by graphics quality).
     const vec2 disk[16] = vec2[](
         vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696,  0.457), vec2(-0.203,  0.621),
@@ -136,6 +141,20 @@ float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N) {
     mat2 rot = mat2(cs, -sn, sn, cs);
     float sum = 0.0;
     float radius = uShadowTexel * uShadowSoftness;
+    if (uSunFilter.x > 0.0 && samples >= 4) {
+        float totalGap = 0.0;
+        float blockers = 0.0;
+        for (int j = 0; j < 8; ++j) {
+            float depth = texture(depthMap, proj.xy + disk[j] * radius * 2.0).r;
+            if (depth < proj.z - bias) {
+                totalGap += proj.z - depth;
+                blockers += 1.0;
+            }
+        }
+        // Orthographic shadow depth spans 680 world units in both cascades.
+        float penumbra = totalGap / max(1.0, blockers) * 680.0 * uSunFilter.x / coverage;
+        radius += min(penumbra, 12.0 * uShadowTexel);
+    }
     for (int i = 0; i < 16; ++i) {
         if (i >= samples) break;
         vec2 off = (rot * disk[i]) * radius;
@@ -146,13 +165,13 @@ float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N) {
 }
 
 float shadow_factor(vec3 position, vec3 N) {
-    if (uLocalShadows == 0) return shadow_sample(uShadowMap, vShadowCoord, N);
+    if (uLocalShadows == 0) return shadow_sample(uShadowMap, vShadowCoord, N, uSunFilter.y);
     vec4 nearCoord = uNearLightVP * vec4(position, 1.0);
     float edge = max(abs(nearCoord.x), abs(nearCoord.y));
-    if (edge >= 0.98) return shadow_sample(uShadowMap, vShadowCoord, N);
-    float close = shadow_sample(uNearShadowMap, nearCoord, N);
+    if (edge >= 0.98) return shadow_sample(uShadowMap, vShadowCoord, N, uSunFilter.y);
+    float close = shadow_sample(uNearShadowMap, nearCoord, N, uSunFilter.y * uSunFilter.z);
     if (edge <= 0.80) return close;
-    return mix(close, shadow_sample(uShadowMap, vShadowCoord, N), smoothstep(0.80, 0.98, edge));
+    return mix(close, shadow_sample(uShadowMap, vShadowCoord, N, uSunFilter.y), smoothstep(0.80, 0.98, edge));
 }
 
 vec3 f_schlick(vec3 f0, float cos_theta) {
@@ -281,7 +300,11 @@ void main() {
     vec3 albedo_factor = ((flags & 64) != 0) ? vTint.rgb : uMatAlbedo;
     vec3 vcol = ((flags & 2) != 0) ? vec3(1.0) : vColor;
     vec3 albedo = albedo_factor * vcol;
-    if (uHasBaseTex == 1) albedo *= texture(uBaseColorMap, vUv).rgb;
+    if (uHasBaseTex == 1) {
+        vec3 texel = texture(uBaseColorMap, vUv).rgb;
+        float luminance = dot(texel, vec3(0.2126, 0.7152, 0.0722));
+        albedo *= max(vec3(0), mix(vec3(luminance), texel, uTextureSaturation));
+    }
 
     vec3 N = normalize(vNormal);
     if (gl_FrontFacing == false) N = -N;
@@ -1598,6 +1621,10 @@ void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, co
         }
 
         if (!is_shadow) {
+            UniformMap& uniforms = is_water ? u_water_ : u_world_;
+            g_gl.Uniform4f(uniforms.get("uUvTransform"), m->uv_offset.x, m->uv_offset.y,
+                           std::cos(m->uv_rotation), std::sin(m->uv_rotation));
+            g_gl.Uniform1f(uniforms.get("uTextureSaturation"), std::clamp(m->texture_saturation, 0.0f, 3.0f));
             if (is_world) {
                 UniformMap& u = u_world_;
                 g_gl.Uniform3f(u.get("uMatAlbedo"), m->material.albedo.x, m->material.albedo.y, m->material.albedo.z);
@@ -1710,6 +1737,9 @@ void Renderer::apply_world_uniforms(const CameraView& cam, const Environment& en
         g_gl.Uniform1f(u.get("uWetness"), env.wetness);
         g_gl.Uniform1f(u.get("uTime"), env.time_seconds);
         g_gl.Uniform1f(u.get("uShadowTexel"), 1.0f / static_cast<float>(shadow_size_));
+        g_gl.Uniform3f(u.get("uSunFilter"), std::tan(std::clamp(env.sun_angular_radius_deg, 0.0f, 5.0f) * PI / 180.0f),
+                       2 * std::max(25.0f, env.shadow_extent), std::clamp(env.near_shadow_fraction, 0.1f, 1.0f));
+        g_gl.Uniform1f(u.get("uBiasScale"), std::clamp(env.shadow_bias_scale, 0.0f, 8.0f));
         g_gl.Uniform1f(u.get("uShadowSoftness"), shadow_softness_);
         g_gl.Uniform1i(u.get("uShadowSamples"), shadow_pcf_samples_);
         g_gl.Uniform1i(u.get("uPointCount"), count);
@@ -1847,9 +1877,9 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
                                                    20.0f, 700.0f);
     const math::Mat4 light_vp = light_proj * light_view;
 
-    // The local map has four times the linear texel density of the wide map.
-    const f32 near_extent = extent * 0.25f;
-    const f32 near_texel = texel * 0.25f;
+    const f32 near_fraction = std::clamp(env.near_shadow_fraction, 0.1f, 1.0f);
+    const f32 near_extent = extent * near_fraction;
+    const f32 near_texel = texel * near_fraction;
     const auto near_focus = light_view.transform_point(cam.position + (tgt - cam.position).normalized() * near_extent * 0.5f);
     const f32 cx = std::floor(near_focus.x / near_texel) * near_texel;
     const f32 cy = std::floor(near_focus.y / near_texel) * near_texel;
