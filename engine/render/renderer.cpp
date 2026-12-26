@@ -306,8 +306,8 @@ struct Renderer::Impl {
         return static_cast<f32>(lit) / static_cast<f32>(samples);
     }
 
-    Vec3 trace(const Vec3& o, const Vec3& d, u32 depth, Rng& rng, usize& primary_or_bounce,
-               usize& shadow_rays, usize& tests, Counters& c) const {
+    Vec3 trace(const Vec3& o, const Vec3& d, u32 depth, Rng& rng, usize& bounces,
+               usize& shadow_rays, usize& tests) const {
         Hit hit;
         if (!closest_hit(o, d, hit, tests)) {
             return sky(d);
@@ -369,9 +369,9 @@ struct Renderer::Impl {
         // Mirror-like reflection bounces for glossy or metallic surfaces.
         if (depth < settings.max_bounces && (metal > 0.2f || rough < 0.35f)) {
             const Vec3 rd = reflect_dir(d, n).normalized();
-            ++c.bounce;
+            ++bounces;
             const Vec3 reflected = trace(p + n * kEps * 4.0f, rd, depth + 1, rng,
-                                         primary_or_bounce, shadow_rays, tests, c);
+                                         bounces, shadow_rays, tests);
             const Vec3 fresnel = f0 + (Vec3{1, 1, 1} - f0) * std::pow(1.0f - n_dot_v, 5.0f);
             const f32 gloss = (1.0f - rough) * (1.0f - rough);
             color += vmul(reflected, fresnel) * gloss;
@@ -473,7 +473,7 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     auto worker = [&]() {
         usize primary = 0, shadows = 0, bounces = 0, tests = 0;
         for (;;) {
-            const u32 y = next_row.fetch_add(1);
+            const u32 y = next_row.fetch_add(1, std::memory_order_relaxed);
             if (y >= fb.height) break;
             for (u32 x = 0; x < fb.width; ++x) {
                 Rng rng(y * fb.width + x + 1);
@@ -487,7 +487,7 @@ Framebuffer Renderer::render(const RenderScene& scene) {
                     const f32 v = (1.0f - 2.0f * py) * tan_half;
                     const Vec3 dir = (forward + right * u + up * v).normalized();
                     ++primary;
-                    accum += im.trace(im.camera.position, dir, 0, rng, bounces, shadows, tests, im.counters);
+                    accum += im.trace(im.camera.position, dir, 0, rng, bounces, shadows, tests);
                 }
                 Vec3 c = accum * (1.0f / static_cast<f32>(spp));
                 const Vec3 mapped = im.tonemap(c);

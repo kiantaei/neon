@@ -55,6 +55,7 @@ pub enum Pane {
 /// Everything a click (or key) can trigger.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
+    ToggleRenderQuality,
     Command(&'static str),
     SelectTab(usize),
     CloseTab(usize),
@@ -141,6 +142,7 @@ struct Palette {
 
 /// The IDE.
 pub struct NeonIde {
+    extra_high: bool,
     project: Project,
     cli: Option<PathBuf>,
     engine_version: String,
@@ -295,6 +297,7 @@ impl NeonIde {
             palette: None,
             camera: Camera::default(),
             playing: false,
+            extra_high: true,
             dragging: None,
             studio,
             mcp_tools,
@@ -339,17 +342,23 @@ impl NeonIde {
     fn start_heartbeat(&mut self, cx: &mut Context<Self>) {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let mut interval = Duration::from_millis(150);
             loop {
-                executor.timer(Duration::from_millis(150)).await;
-                let alive = this
-                    .update(cx, |ide, cx| {
-                        ide.tick();
+                executor.timer(interval).await;
+                let result = this.update(cx, |ide, cx| {
+                    if ide.tick() {
                         cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
+                    }
+                    if ide.studio.is_playing() {
+                        Duration::from_millis(33)
+                    } else {
+                        Duration::from_millis(150)
+                    }
+                });
+                let Ok(next) = result else {
                     break;
-                }
+                };
+                interval = next;
             }
         })
         .detach();
@@ -358,11 +367,13 @@ impl NeonIde {
     // -- background work --------------------------------------------------
 
     /// Advances running jobs and reloads scenes changed by an agent.
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        let mut changed = self.studio.is_playing();
         if let Some(mut plan) = self.plan.take() {
             if let Some(job) = plan.current.as_ref() {
                 let lines = job.drain();
                 let finished = !job.is_running();
+                changed |= finished || !lines.is_empty();
                 let code = job.exit_code();
                 for line in lines {
                     self.push_line(line.stream, line.text);
@@ -379,6 +390,7 @@ impl NeonIde {
             }
 
             if plan.current.is_none() && plan.index < plan.commands.len() {
+                changed = true;
                 let (program, args) = plan.commands[plan.index].clone();
                 match Job::spawn(&program, &args, self.project.root()) {
                     Ok(job) => {
@@ -399,6 +411,7 @@ impl NeonIde {
             }
 
             if plan.current.is_none() && plan.index >= plan.commands.len() {
+                changed = true;
                 plan.finished = true;
                 let elapsed = plan.started.elapsed();
                 self.status = format!("{} finished in {} ms", plan.label, elapsed.as_millis());
@@ -410,7 +423,9 @@ impl NeonIde {
         }
 
         self.studio.advance();
+        let previous = self.scene_modified;
         self.reload_scene_if_changed();
+        changed || previous != self.scene_modified
     }
 
     fn reload_scene_if_changed(&mut self) {
@@ -710,6 +725,14 @@ impl NeonIde {
     fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Command(id) => self.run_command(id, window, cx),
+            Action::ToggleRenderQuality => {
+                self.extra_high = !self.extra_high;
+                self.status = if self.extra_high {
+                    "PNG · Extra High · 1920 × 1080 · 16 samples · 4 shadow rays".into()
+                } else {
+                    "PNG · Preview · 1280 × 720 · 4 samples".into()
+                };
+            }
             Action::SelectTab(index) => {
                 self.active_tab = Some(index);
                 self.pane = Pane::Code;
@@ -1121,24 +1144,30 @@ impl NeonIde {
             return;
         };
         let output = path.with_extension("png");
+        let (width, height, samples) = if self.extra_high {
+            ("1920", "1080", "16")
+        } else {
+            ("1280", "720", "4")
+        };
+        let mut args = vec![
+            "render".to_string(),
+            path.display().to_string(),
+            "--out".to_string(),
+            output.display().to_string(),
+            "--width".to_string(),
+            width.to_string(),
+            "--height".to_string(),
+            height.to_string(),
+            "--samples".to_string(),
+            samples.to_string(),
+        ];
+        if self.extra_high {
+            args.extend(["--shadow-rays".to_string(), "4".to_string()]);
+        }
+        args.push("--json".to_string());
         self.start_plan(
             "scene render",
-            vec![(
-                cli,
-                vec![
-                    "render".to_string(),
-                    path.display().to_string(),
-                    "--out".to_string(),
-                    output.display().to_string(),
-                    "--width".to_string(),
-                    "1280".to_string(),
-                    "--height".to_string(),
-                    "720".to_string(),
-                    "--samples".to_string(),
-                    "4".to_string(),
-                    "--json".to_string(),
-                ],
-            )],
+            vec![(cli, args)],
             cx,
         );
         self.push_line(Stream::Stdout, format!("render   → {}", output.display()));
@@ -1481,11 +1510,11 @@ impl NeonIde {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(22.0))
-            .px(px(9.0))
+            .h(px(26.0))
+            .px(px(10.0))
             .rounded(px(6.0))
             .bg(rgb(background))
-            .text_size(px(11.0))
+            .text_size(px(12.0))
             .text_color(rgb(colour))
             .cursor_pointer()
             .hover(move |style| style.opacity(0.82))
@@ -1579,6 +1608,14 @@ impl NeonIde {
             .child(self.chip("chip-build", "Build", Action::Command("project.build"), true, cx))
             .child(self.chip("chip-test", "Test", Action::Command("project.test"), false, cx))
             .child(self.chip("chip-play", "Play", Action::Command("game.play"), false, cx))
+            .child(self.chip(
+                "chip-quality",
+                if self.extra_high { "Extra High" } else { "Preview" },
+                Action::ToggleRenderQuality,
+                false,
+                cx,
+            ))
+            .child(self.chip("chip-render", "Render PNG", Action::Command("scene.render"), true, cx))
             .child(self.chip("chip-validate", "Validate", Action::Command("scene.validate"), false, cx))
             .child(self.chip("chip-mcp", "MCP", Action::Command("view.mcp"), false, cx))
             .child(self.chip("chip-theme", "Theme", Action::Command("view.theme"), false, cx));
@@ -2409,7 +2446,7 @@ impl NeonIde {
         let width = px(self.metrics.inspector_width);
         let mut body = div().flex().flex_col().gap(px(4.0)).p(px(10.0));
 
-        let Some(scene) = self.scene.clone() else {
+        let Some(scene) = self.scene.as_ref() else {
             body = body.child(
                 div()
                     .text_size(px(11.0))

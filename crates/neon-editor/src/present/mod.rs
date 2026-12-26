@@ -537,6 +537,21 @@ pub trait RenderCore {
 /// Deterministic ordering matters: a stable batch order keeps frame traces
 /// comparable across runs, which is what makes the draw-call budget testable.
 pub fn batches(quads: &[Quad]) -> Vec<Batch> {
+    let Some(first) = quads.first() else {
+        return Vec::new();
+    };
+    // A single atlas on one layer needs no map or sorting.
+    if quads[1..]
+        .iter()
+        .all(|quad| quad.layer == first.layer && quad.atlas == first.atlas)
+    {
+        return vec![Batch {
+            layer: first.layer,
+            atlas: first.atlas,
+            quads: quads.len(),
+        }];
+    }
+
     let mut grouped: BTreeMap<(Layer, u16), usize> = BTreeMap::new();
     for quad in quads {
         *grouped.entry((quad.layer, quad.atlas)).or_insert(0) += 1;
