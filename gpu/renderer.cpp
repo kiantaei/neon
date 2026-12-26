@@ -1527,7 +1527,8 @@ void Renderer::prepare_batches(const math::Mat4& view_proj) {
     water_batches_.clear();
     volumetric_batches_.clear();
 
-    std::unordered_map<const GpuMesh*, usize> opaque_map, trans_map, water_map, vol_map, shadow_map;
+    std::unordered_map<const GpuMesh*, usize> opaque_map, water_map, vol_map, shadow_map;
+    std::vector<const DrawItem*> transparent;
     auto push_into = [](std::vector<Batch>& list, std::unordered_map<const GpuMesh*, usize>& map,
                         const DrawItem& item) {
         auto it = map.find(item.mesh);
@@ -1557,9 +1558,30 @@ void Renderer::prepare_batches(const math::Mat4& view_proj) {
         if (f & (DF_Volumetric | DF_Marker)) push_into(volumetric_batches_, vol_map, item);
         else if (f & DF_Water) push_into(water_batches_, water_map, item);
         else if ((f & (DF_Transparent | DF_Additive)) || item.alpha < 0.995f)
-            push_into(trans_batches_, trans_map, item);
+            transparent.push_back(&item);
         else
             push_into(opaque_batches_, opaque_map, item);
+    }
+
+    // View-space depth preserves the order across different meshes and blend modes.
+    std::stable_sort(transparent.begin(), transparent.end(), [&](const DrawItem* a, const DrawItem* b) {
+        const auto depth = [&](const DrawItem* item) {
+            const auto& bounds = item->mesh->bounds;
+            const auto center = bounds.valid ? (bounds.minimum + bounds.maximum) * 0.5f : math::Vec3{};
+            const auto point = item->matrix.transform_point(center);
+            return view_proj(3, 0) * point.x + view_proj(3, 1) * point.y +
+                   view_proj(3, 2) * point.z + view_proj(3, 3);
+        };
+        return depth(a) > depth(b);
+    });
+    for (const DrawItem* item : transparent) {
+        if (trans_batches_.empty() || trans_batches_.back().mesh != item->mesh ||
+            ((trans_batches_.back().draws.front()->flags ^ item->flags) & (DF_Additive | DF_DoubleSided))) {
+            Batch batch;
+            batch.mesh = item->mesh;
+            trans_batches_.push_back(std::move(batch));
+        }
+        trans_batches_.back().draws.push_back(item);
     }
 
     auto pack = [](std::vector<Batch>& list) {
