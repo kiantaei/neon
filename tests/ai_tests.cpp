@@ -2,6 +2,9 @@
 
 #include "ai/behavior_tree.h"
 #include "ai/navigation.h"
+#include "ai/hex_navigation.h"
+#include "ai/navigation_agent.h"
+#include "core/math/transform.h"
 
 #include <cmath>
 
@@ -206,4 +209,99 @@ TEST_CASE("crowd circles may touch any grid boundary without crossing it", "[ai]
     grid.resize(3, 3, 2.0f, neon::math::Vec3(-5.0f, 0.0f, 10.0f));
     CHECK_NOTHROW(add_at(neon::math::Vec3(0.5f, 0.0f, 15.5f)));
     CHECK_THROWS_AS(add_at(neon::math::Vec3(0.51f, 0.0f, 15.5f)), std::invalid_argument);
+}
+
+TEST_CASE("Navigation respects terrain costs and swept clearance", "[ai]") {
+    using namespace neon::ai;
+    NavigationGrid grid;
+    grid.resize(5, 3);
+    grid.set_cost(2, 1, 100);
+    auto path = NavigationGridNavigator(grid).find_path(0, 1, 4, 1);
+    REQUIRE(path.found);
+    for (const auto& cell : path.points) REQUIRE_FALSE((cell.x == 2 && cell.y == 1));
+    grid.set_cell(2, 0, NavigationCell::Blocked);
+    grid.set_cell(2, 2, NavigationCell::Blocked);
+    PathFindingSettings settings;
+    settings.radius = 0.51f;
+    REQUIRE_FALSE(NavigationGridNavigator(grid).find_path(0, 1, 4, 1, settings).found);
+    REQUIRE_FALSE(grid.sweep_clear({0.5f, 0, 0.5f}, {4.5f, 0, 0.5f}, 0.1f));
+    REQUIRE(grid.sweep_clear({0.5f, 0, 1.5f}, {4.5f, 0, 1.5f}, 0.49f));
+}
+
+TEST_CASE("Hex range is sorted by cost and respects blocked tiles", "[ai]") {
+    using namespace neon::ai;
+    HexGridNav grid{4, 4};
+    grid.blocked = [](int x, int y) { return x == 2 && y == 1; };
+    grid.cost = [](int x, int y) { return x == 1 && y == 1 ? 50 : 10; };
+    const auto path = find_path(grid, {0, 1}, {3, 1});
+    REQUIRE_FALSE(path.empty());
+    REQUIRE(path.front() == HexCell{0, 1});
+    REQUIRE(path.back() == HexCell{3, 1});
+    const auto range = reachable_cells(grid, {0, 1}, 20);
+    REQUIRE(range.front().cost == 0);
+    for (const auto& item : range) {
+        REQUIRE(item.cost <= 20);
+        REQUIRE_FALSE(item.cell == HexCell{1, 1});
+        REQUIRE_FALSE(item.cell == HexCell{2, 1});
+    }
+    REQUIRE(find_path(grid, {0, 1}, {2, 1}).empty());
+}
+
+TEST_CASE("ECS agents navigate around walls and recover after a grid change", "[ai]") {
+    using namespace neon;
+    using namespace neon::ai;
+    NavigationGrid grid;
+    grid.resize(5, 4);
+    for (usize y = 0; y < 4; ++y) grid.set_cell(2, y, NavigationCell::Blocked);
+    ecs::World world;
+    jobs::JobSystem jobs(2);
+    Navigation2D nav(grid, {&jobs, 1});
+    auto id = world.create_entity();
+    auto& pose = world.add_component<math::Transform>(id);
+    pose.position = {0.5f, 3, 0.5f};
+    auto& agent = world.add_component<NavigationAgent2D>(id);
+    agent.target = {4.5f, 0.5f};
+    nav.update(world, 0.1f);
+    REQUIRE(agent.unreachable);
+    REQUIRE(nav.events().front().kind == NavigationEventKind2D::Unreachable);
+    grid.set_cell(2, 3, NavigationCell::Walkable);
+    nav.set_snapshot(grid);
+    for (int i = 0; i < 120 && !agent.arrived; ++i) {
+        auto before = pose.position;
+        nav.update(world, 0.1f);
+        REQUIRE(grid.sweep_clear(before, pose.position, agent.radius));
+    }
+    REQUIRE(agent.arrived);
+    REQUIRE(pose.position.y == 3);
+    REQUIRE_FALSE(agent.unreachable);
+    agent.target = {3.5f, 0.5f};
+    agent.apply_motion = false;
+    const auto before = pose.position;
+    nav.update(world, 0.1f);
+    REQUIRE(pose.position == before);
+    REQUIRE(agent.velocity.x < 0);
+}
+
+TEST_CASE("A small request budget lets slow navigation agents make progress", "[ai]") {
+    using namespace neon;
+    using namespace neon::ai;
+    NavigationGrid grid;
+    grid.resize(3, 2);
+    ecs::World world;
+    jobs::JobSystem jobs(2);
+    Navigation2D nav(grid, {&jobs, 1});
+    for (int row = 0; row < 2; ++row) {
+        const auto id = world.create_entity();
+        const float z = 0.5f + row;
+        world.add_component<math::Transform>(id).position = {0.5f, 0, z};
+        auto& agent = world.add_component<NavigationAgent2D>(id);
+        agent.target = {2.5f, z};
+        agent.speed = 0.4f;
+        agent.repath_interval = 0.1f;
+        agent.avoidance = false;
+    }
+    nav.update(world, 0.1f);
+    REQUIRE(nav.events().size() == 1);
+    for (int frame = 0; frame < 60; ++frame) nav.update(world, 0.1f);
+    for (auto id : world.entities()) REQUIRE(world.get_component<NavigationAgent2D>(id).arrived);
 }

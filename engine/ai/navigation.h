@@ -25,6 +25,11 @@ struct NavigationGrid {
     f32 cell_size = 1.0f;
     math::Vec3 origin;
     std::vector<NavigationCell> cells;
+    // Optional entry costs, at least one per tile. Empty means uniform cost.
+    std::vector<u32> costs;
+    void set_cost(usize x, usize y, u32 cost);
+    bool fits(math::Vec3 position, f32 radius) const;
+    bool sweep_clear(math::Vec3 from, math::Vec3 to, f32 radius) const;
 
     bool valid() const;
     bool in_bounds(usize x, usize y) const;
@@ -52,6 +57,8 @@ enum class PathCost { Manhattan = 0, Octile = 1 };
 struct PathFindingSettings {
     PathCost cost = PathCost::Octile;
     usize maximum_expansions = 0; // Zero means no explicit cap.
+    f32 radius = 0;
+    bool prevent_corner_clipping = true;
 };
 
 class NavigationGridNavigator {

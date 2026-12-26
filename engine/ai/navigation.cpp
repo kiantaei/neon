@@ -107,17 +107,42 @@ bool segment_is_walkable(const math::Vec3& start, const math::Vec3& end, f32 rad
                          const NavigationGrid& grid) {
     if (!position_is_walkable(start, radius, grid) || !position_is_walkable(end, radius, grid))
         return false;
-    const f32 distance = (end - start).length();
-    if (!std::isfinite(distance)) return false;
-    const f64 diagonal = std::sqrt(
-        std::pow(static_cast<f64>(grid.width) * grid.cell_size, 2.0) +
-        std::pow(static_cast<f64>(grid.height) * grid.cell_size, 2.0));
-    if (static_cast<f64>(distance) > diagonal + 1.0) return false;
-    const f64 step_size = std::max(1.0e-4, static_cast<f64>(grid.cell_size) * 0.25);
-    const usize steps = std::max<usize>(1, static_cast<usize>(std::ceil(distance / step_size)));
-    for (usize step = 1; step < steps; ++step) {
-        const f32 t = static_cast<f32>(static_cast<f64>(step) / static_cast<f64>(steps));
-        if (!position_is_walkable(start + (end - start) * t, radius, grid)) return false;
+    // A swept circle intersects a cell if the segment enters the cell or
+    // passes within its radius of a corner. Endpoint clearance was checked above.
+    const auto cell = [&](f32 value, f32 origin, usize extent) {
+        const double index = std::floor((static_cast<double>(value) - origin) / grid.cell_size);
+        return static_cast<usize>(std::clamp(index, 0.0, static_cast<double>(extent - 1)));
+    };
+    const usize x0 = cell(std::min(start.x, end.x) - radius, grid.origin.x, grid.width);
+    const usize x1 = cell(std::max(start.x, end.x) + radius, grid.origin.x, grid.width);
+    const usize y0 = cell(std::min(start.z, end.z) - radius, grid.origin.z, grid.height);
+    const usize y1 = cell(std::max(start.z, end.z) + radius, grid.origin.z, grid.height);
+    const math::Vec2 delta{end.x - start.x, end.z - start.z};
+    const f32 length_sq = math::dot(delta, delta);
+    if (length_sq == 0) return true;
+    for (usize y = y0; y <= y1; ++y) {
+        for (usize x = x0; x <= x1; ++x) {
+            if (grid.walkable(x, y)) continue;
+            const math::Vec2 lo{grid.origin.x + static_cast<f32>(x) * grid.cell_size - start.x,
+                                grid.origin.z + static_cast<f32>(y) * grid.cell_size - start.z};
+            const auto hi = lo + math::Vec2(grid.cell_size);
+            f32 enter = 0, leave = 1;
+            for (int axis = 0; axis < 2; ++axis) {
+                if (delta[axis] == 0) {
+                    if (lo[axis] > 0 || hi[axis] < 0) enter = 2;
+                    continue;
+                }
+                const f32 a = lo[axis] / delta[axis], b = hi[axis] / delta[axis];
+                enter = std::max(enter, std::min(a, b));
+                leave = std::min(leave, std::max(a, b));
+            }
+            if (enter <= leave) return false;
+            for (const auto corner : {lo, hi, math::Vec2{lo.x, hi.y}, math::Vec2{hi.x, lo.y}}) {
+                const f32 t = std::clamp(math::dot(corner, delta) / length_sq, 0.0f, 1.0f);
+                const auto gap = corner - delta * t;
+                if (math::dot(gap, gap) < radius * radius) return false;
+            }
+        }
     }
     return true;
 }
@@ -130,7 +155,8 @@ struct QueueItem {
 
 struct QueueCompare {
     bool operator()(const QueueItem& left, const QueueItem& right) const {
-        return left.priority > right.priority;
+        if (left.priority != right.priority) return left.priority > right.priority;
+        return left.index > right.index;
     }
 };
 
@@ -146,7 +172,7 @@ usize NavigationGrid::index(usize x, usize y) const {
 bool NavigationGrid::valid() const {
     return width > 0 && height > 0 && width <= std::numeric_limits<usize>::max() / height &&
            std::isfinite(cell_size) && cell_size > 0.0f && finite_vector(origin) &&
-           cells.size() == width * height;
+           cells.size() == width * height && (costs.empty() || costs.size() == cells.size());
 }
 
 bool NavigationGrid::in_bounds(usize x, usize y) const {
@@ -176,6 +202,22 @@ void NavigationGrid::resize(usize new_width, usize new_height, f32 new_cell_size
     cell_size = new_cell_size;
     origin = new_origin;
     cells.assign(width * height, NavigationCell::Walkable);
+    costs.clear();
+}
+
+void NavigationGrid::set_cost(usize x, usize y, u32 cost) {
+    const auto cell = index(x, y);
+    if (!cost) throw std::invalid_argument("navigation costs must be positive");
+    if (costs.empty()) costs.assign(cells.size(), 1);
+    costs[cell] = cost;
+}
+
+bool NavigationGrid::fits(math::Vec3 position, f32 radius) const {
+    return position_is_walkable(position, radius, *this);
+}
+
+bool NavigationGrid::sweep_clear(math::Vec3 from, math::Vec3 to, f32 radius) const {
+    return segment_is_walkable(from, to, radius, *this);
 }
 
 NavigationGridNavigator::NavigationGridNavigator(const NavigationGrid& grid) : grid_(grid) {
@@ -209,8 +251,12 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
     if (!grid_.valid()) throw std::runtime_error("navigation grid is invalid");
     if (settings.cost != PathCost::Manhattan && settings.cost != PathCost::Octile)
         throw std::invalid_argument("invalid path cost mode");
+    if (!std::isfinite(settings.radius) || settings.radius < 0) return path;
     if (!grid_.walkable(start_x, start_y) || !grid_.walkable(goal_x, goal_y)) return path;
 
+    if (settings.radius > 0 &&
+        (!grid_.fits(grid_to_world(start_x, start_y, grid_), settings.radius) ||
+         !grid_.fits(grid_to_world(goal_x, goal_y, grid_), settings.radius))) return path;
     const usize start_index = grid_.index(start_x, start_y);
     const usize goal_index = grid_.index(goal_x, goal_y);
     constexpr f32 infinity = std::numeric_limits<f32>::infinity();
@@ -276,14 +322,18 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
             const usize nx = static_cast<usize>(next_x);
             const usize ny = static_cast<usize>(next_y);
             if (!grid_.walkable(nx, ny)) continue;
-            if (dx != 0 && dy != 0 &&
+            if (settings.prevent_corner_clipping && dx != 0 && dy != 0 &&
                 (!grid_.walkable(static_cast<usize>(x + dx), static_cast<usize>(y)) ||
                  !grid_.walkable(static_cast<usize>(x), static_cast<usize>(y + dy))))
                 continue;
             const usize neighbor = grid_.index(nx, ny);
             if (closed[neighbor]) continue;
             const f32 step_cost = dx != 0 && dy != 0 ? kSqrtTwo : 1.0f;
-            const f32 candidate = costs[current.index] + step_cost;
+            if (settings.radius > 0 &&
+                !grid_.sweep_clear(grid_to_world(static_cast<usize>(x), static_cast<usize>(y), grid_),
+                                   grid_to_world(nx, ny, grid_), settings.radius)) continue;
+            const u32 weight = grid_.costs.empty() ? 1 : std::max(1u, grid_.costs[neighbor]);
+            const f32 candidate = costs[current.index] + step_cost * static_cast<f32>(weight);
             if (candidate < costs[neighbor]) {
                 costs[neighbor] = candidate;
                 parents[neighbor] = current.index;
