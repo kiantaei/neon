@@ -1,7 +1,7 @@
 //! The 3D math behind the IDE's scene viewport.
 //!
 //! The viewport is a CPU renderer: it projects entity bounds into screen space
-//! and hands sorted polygons to GPUI, which paints them with its GPU canvas.
+//! and hands sorted polygons to the webview, which paints them on a canvas.
 //! That keeps the engine untouched (no GL context, no window handle) while still
 //! giving a real perspective, orbitable view of the level being edited.
 

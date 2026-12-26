@@ -3,7 +3,7 @@
 NEON is organized as a reusable C++ engine library (`neon_engine`), a CLI
 executable (`neon`), a Catch2 test executable (`neon_tests`), and a small CPU
 validation sample (`EngineValidation`). On top of that sits a Rust tooling layer —
-the GPUI IDE (`neon-editor`), an MCP stdio server (`neon-mcp`) and the release
+the Tauri IDE (`neon-editor`), an MCP stdio server (`neon-mcp`) and the release
 packager (`xtask`) — which drives the engine exclusively through its executable
 and its JSON scene format. The engine never depends on the tooling, and the
 tooling never re-implements engine behaviour.
@@ -28,7 +28,7 @@ tooling never re-implements engine behaviour.
 | `tools/neon-cli` | Headless command dispatcher, interactive terminal dashboard, and test-runner integration | `neon dashboard`, `neon --help` |
 | `tools/neon-editor` | Retired PySide6 inspector, kept only as a reference for the Rust rewrite | not shipped |
 | `crates/neon-core` | Dependency-free Rust model: project, scene, text buffer, highlighting, viewport projection, MCP tool surface, zip writer, theme | used by `neon-editor`, `neon-mcp`, `xtask` |
-| `crates/neon-editor` | The GPUI IDE: code editor, 3D viewport, build console, MCP panel, command palette | `neon-editor [--project DIR]` |
+| `crates/neon-editor` | The Tauri IDE: code editor, 3D viewport, build console, MCP panel, command palette | `neon-editor [--project DIR]` |
 | `crates/neon-mcp` | Model Context Protocol server over stdio, scoped to one project folder | `neon-mcp --project DIR` |
 | `crates/xtask` | Release packager: `neon-<target>.zip` with executables and docs only | `xtask package --target linux-amd64` |
 

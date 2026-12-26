@@ -1,8 +1,8 @@
 //! Design tokens for the NEON IDE.
 //!
-//! Colours are `0xRRGGBB` integers so they can be handed straight to GPUI's
+//! Colours are `0xRRGGBB` integers so they can be handed straight to the editor's
 //! `rgb()` without conversion. Keeping the palette in `neon-core` means the MCP
-//! server and the packager can describe the theme without depending on GPUI.
+//! server and the packager can describe the theme without depending on a UI framework.
 
 use crate::highlight::TokenKind;
 

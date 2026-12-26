@@ -3,7 +3,7 @@
 //! Everything here is plain Rust with no third-party crates so that the same
 //! code can be compiled into:
 //!
-//! * `neon-editor` — the GPUI-based IDE,
+//! * `neon-editor` — the Tauri-based IDE,
 //! * `neon-mcp` — the Model Context Protocol server used by AI agents,
 //! * `xtask` — the release packager,
 //!

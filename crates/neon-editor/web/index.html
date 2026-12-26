@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>NEON IDE</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header>
+    <strong>NEON</strong><span id="project"></span>
+    <button data-action="build">Build</button><button data-action="test">Test</button>
+    <button data-action="play" id="play">▶ Play</button>
+    <button id="quality" title="Switch PNG render quality">Extra High</button>
+    <button data-action="render" class="primary">Render PNG</button>
+    <button data-action="palette" title="Command palette (Ctrl+P)">⌘</button>
+    <button data-action="theme" title="Switch theme">◐</button>
+  </header>
+  <main>
+    <aside>
+      <h2>Explorer <button data-action="new" title="New scene">＋</button></h2>
+      <input id="filter" type="search" placeholder="Find files" aria-label="Find files">
+      <nav id="files"></nav>
+    </aside>
+    <section>
+      <nav id="tabs"></nav>
+      <nav id="panes">
+        <button data-pane="code">Code</button><button data-pane="scene">Viewport</button>
+        <button data-pane="studio">Studio</button><button data-pane="mcp">MCP</button>
+        <button data-action="save" id="save">Save</button>
+      </nav>
+      <article id="code">
+        <pre id="numbers"></pre><pre id="syntax"></pre>
+        <textarea id="editor" spellcheck="false" wrap="off" aria-label="Source editor"></textarea>
+      </article>
+      <article id="scene" hidden>
+        <canvas id="view"></canvas>
+        <div class="overlay"><button data-action="frame">Frame all</button> Orbit · Shift + drag to pan · Scroll to zoom</div>
+      </article>
+      <article id="studio" hidden><canvas id="preview" width="640" height="360"></canvas></article>
+      <article id="mcp" hidden>
+        <h2>Tool arguments</h2><select id="tool"></select>
+        <textarea id="args" spellcheck="false" aria-label="Tool arguments">{}</textarea>
+        <button id="execute" class="primary">Run tool</button><pre id="output"></pre>
+      </article>
+      <div id="console" hidden>
+        <h2>Console <button data-action="stop">Stop</button><button data-action="console">Hide</button></h2>
+        <pre id="log"></pre>
+      </div>
+    </section>
+    <aside id="inspector"></aside>
+  </main>
+  <footer><button data-action="console">Console</button><span id="status" role="status"></span><span id="engine"></span></footer>
+  <dialog id="palette"><input id="query" placeholder="Search commands" aria-label="Search commands"><nav id="commands"></nav></dialog>
+</body>
+</html>

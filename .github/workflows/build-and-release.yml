@@ -2,7 +2,7 @@ name: Build, test, and release
 
 # One pipeline for Linux amd64 and Windows amd64.
 #
-#   build    compiles the untouched C++ engine with CMake, builds the GPUI IDE
+#   build    compiles the C++ engine with CMake, builds the Tauri IDE
 #            (neon-editor) and the MCP server (neon-mcp) from Rust, runs the
 #            engine tests, the Rust test suites and both binaries' self-checks,
 #            then packages exactly one archive per platform:
@@ -12,7 +12,7 @@ name: Build, test, and release
 #            v* tag, always marked as a pre-release.
 #
 # The engine stays C/C++: nothing in this pipeline rewrites engine/, gpu/ or
-# game/. The editor and the MCP server are 100% Rust on top of GPUI.
+# game/. The editor and the MCP server use Rust. The IDE uses Tauri.
 
 on:
   push:
@@ -64,7 +64,7 @@ jobs:
           key: build-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: build-${{ matrix.target }}-
 
-      - name: Install GPUI build dependencies (Linux)
+      - name: Install Tauri build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -74,7 +74,7 @@ jobs:
             libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
-            libfontconfig1-dev libfreetype-dev libssl-dev
+            libfontconfig1-dev libfreetype-dev libssl-dev libwebkit2gtk-4.1-dev librsvg2-dev
 
       - name: Configure the C++ engine
         shell: bash
@@ -234,7 +234,7 @@ jobs:
           ```
 
           - The engine (`engine/`, `gpu/`, `game/`) stays C/C++ and is unchanged by this release.
-          - The IDE is a GPUI (Rust) application: code editor, 3D scene viewport, live
+          - The IDE is a Tauri (Rust) application: code editor, 3D scene viewport, live
             build console and MCP tool panel.
           - `neon-mcp` speaks MCP over stdio, so Claude Code, Codex, Cursor and other
             agents can create scenes, build, test and validate assets directly.

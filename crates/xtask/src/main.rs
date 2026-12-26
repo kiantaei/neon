@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! neon-linux-amd64/
-//!   neon-editor      the GPUI IDE
+//!   neon-editor      the Tauri IDE
 //!   neon-mcp         MCP server for AI agents
 //!   neon             the C++ engine CLI
 //!   EngineValidation CPU validation sample
@@ -314,12 +314,12 @@ fn quick_start(target: &str, artifacts: &[Artifact]) -> String {
     text.push_str("====================\n\n");
     text.push_str(&format!(
         "This archive targets {target}. The engine is C++20; the IDE and the MCP\n\
-         server are written in Rust with GPUI.\n\n"
+         server use Rust. The IDE uses Tauri.\n\n"
     ));
     text.push_str("Contents\n--------\n");
     for item in artifacts {
         let label = match item.zip_name.as_str() {
-            "neon-editor" | "neon-editor.exe" => "GPUI IDE (editor, scene viewport, build console)",
+            "neon-editor" | "neon-editor.exe" => "Tauri IDE (editor, scene viewport, build console)",
             "neon-mcp" | "neon-mcp.exe" => "MCP server for Claude Code / Codex / Cursor / Zed",
             "neon" | "neon.exe" => "engine command line tool",
             "EngineValidation" | "EngineValidation.exe" => "CPU validation sample",
@@ -346,7 +346,7 @@ fn quick_start(target: &str, artifacts: &[Artifact]) -> String {
          `./neon-mcp --selftest` verifies the protocol without a client.\n\n\
          Notes\n-----\n\
          * The IDE renders the scene viewport on the CPU and paints it with GPU\n\
-           acceleration through GPUI; the engine itself is unchanged.\n\
+           rendering through a Tauri webview.\n\
          * On Linux the IDE needs a Vulkan driver, X11 or Wayland, and a font\n\
            supporting your locale (JetBrains Mono is bundled in the GUI).\n\
          * Archives are stored uncompressed for reproducible packaging.\n\n\

@@ -14,6 +14,7 @@
 #include "memory/allocator.h"
 #include "physics/physics_world.h"
 #include "render/primitives.h"
+#include "render/graphics_settings.h"
 #include "render/renderer.h"
 #include "render/glb_io.h"
 #include "render/hero_model.h"
@@ -103,7 +104,7 @@ void print_help() {
               << "  audio profile [--json]      Benchmark CPU spatial mixing\n"
               << "  ai test [--json]            Check behavior trees and A* navigation\n"
               << "  ai profile [--json]         Benchmark A* queries and crowd steering\n"
-              << "  render <scene.json> [--out f.png] [--width N] [--height N] [--samples N] [--json]\n"
+              << "  render <scene.json> [--quality extra_high|preview] [--out f.png] [--width N] [--height N] [--samples N] [--json]\n"
               << "                            Ray-trace a render scene or neon.scene (CPU)\n"
               << "  model create|info|import|city-pack  Create/import models or export city GLB pack\n"
               << "  dashboard [--json]        Open the interactive editor-style dashboard\n"
@@ -945,12 +946,13 @@ bool read_json_file(const std::string& path, json::Value& out, std::string& erro
 int render_command(const std::vector<std::string>& args) {
     const std::string usage =
         "usage: neon render <scene.json> [--out file.png] [--width N] [--height N] "
-        "[--samples N] [--shadow-rays N] [--json]";
+        "[--quality extra_high|preview] [--samples N] [--shadow-rays N] [--json]";
     if (args.size() < 2) return option_error(usage);
     std::string input;
     std::string out_path;
     bool json_output = false;
     int width = -1, height = -1, samples = -1, shadow_rays = -1;
+    std::string quality;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto next_int = [&](int& target) -> bool {
@@ -964,6 +966,15 @@ int render_command(const std::vector<std::string>& args) {
         else if (a == "--height" && next_int(height)) {}
         else if (a == "--samples" && next_int(samples)) {}
         else if (a == "--shadow-rays" && next_int(shadow_rays)) {}
+        else if (a == "--quality" && i + 1 < args.size()) {
+            quality = args[++i];
+            bool valid = false;
+            const auto preset = render::parse_graphics_preset(quality, &valid);
+            if (quality == "preview") continue;
+            if (!valid || preset != render::GraphicsQualityPreset::ExtraHigh)
+                return option_error("expected --quality extra_high or preview");
+            quality = "extra_high";
+        }
         else if (!a.empty() && a[0] == '-') return option_error("unknown render option '" + a + "'");
         else if (input.empty()) input = a;
         else return option_error(usage);
@@ -993,6 +1004,19 @@ int render_command(const std::vector<std::string>& args) {
         std::cerr << "neon: " << error << '\n';
         return 1;
     }
+    if (quality == "extra_high") {
+        const auto graphics = render::GraphicsSettings::for_preset(render::GraphicsQualityPreset::ExtraHigh);
+        scene.settings.width = graphics.resolution_x;
+        scene.settings.height = graphics.resolution_y;
+        scene.settings.samples_per_pixel = 16;
+        scene.settings.shadow_rays_per_light = 4;
+        scene.settings.ray_traced_shadows = true;
+        scene.settings.soft_shadows_enabled = true;
+    } else if (quality == "preview") {
+        scene.settings.width = 1280;
+        scene.settings.height = 720;
+        scene.settings.samples_per_pixel = 4;
+    }
     if (width > 0) scene.settings.width = static_cast<u32>(width);
     if (height > 0) scene.settings.height = static_cast<u32>(height);
     if (samples > 0) scene.settings.samples_per_pixel = static_cast<u32>(samples);
@@ -1012,6 +1036,7 @@ int render_command(const std::vector<std::string>& args) {
         root["input"] = json::Value(input);
         root["output"] = json::Value(out_path);
         root["width"] = json::Value(static_cast<double>(scene.settings.width));
+        if (!quality.empty()) root["quality"] = json::Value(quality);
         root["height"] = json::Value(static_cast<double>(scene.settings.height));
         root["meshes"] = json::Value(static_cast<double>(t.meshes));
         root["triangles"] = json::Value(static_cast<double>(t.triangles));

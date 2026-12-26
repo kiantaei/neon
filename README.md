@@ -30,8 +30,7 @@ AAA engine or a graphics/physics/audio product.
 - Reusable behavior trees with a typed blackboard, grid A* navigation (Manhattan
   and octile costs), and crowd steering with separation and swept walkability
   checks. Advanced AI, navmesh generation, and learned agents are not included.
-- A Rust IDE, `neon-editor`, built on [GPUI](https://gpui.rs) (the GPU UI
-  framework behind Zed): syntax-highlighted code editor for C and C++, a live 3D
+- A Rust IDE, `neon-editor`, built on [Tauri 2](https://v2.tauri.app/): syntax-highlighted code editor for C and C++, a live 3D
   scene viewport (orbit, pan, select, edit transforms), a streaming build/test
   console, a command palette, dark and light palettes, and hot reload of scene
   changes made by any other tool. The engine stays C/C++; the IDE drives it
@@ -64,7 +63,7 @@ NEON Engine uses a **dual free-personal / paid-commercial license** (see
   revenue-generating products, or client projects on behalf of a business)
   **must purchase a commercial license** from the copyright holders. Do not use
   NEON commercially without a paid commercial license agreement.
-- **Third-party components** (Catch2, stb, GPUI and the Rust crates it pulls in, imported Khronos
+- **Third-party components** (Catch2, stb, Tauri and the Rust crates it pulls in, imported Khronos
   sample assets, etc.) stay under their own original licenses.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
@@ -76,13 +75,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
 - A C++20 compiler with thread support
 - Linux x64 or Windows x64
 - Rust 1.85+ (`cargo`) to build the IDE, the MCP server and the packager
-- On Linux, the GPUI system libraries: `libxkbcommon`, `libwayland`, `libx11-xcb`,
-  `libxcb`, Mesa (EGL/GL), fontconfig and `libssl`
+- Tauri desktop prerequisites including WebView2 on Windows or WebKitGTK 4.1 on Linux
 - `clang-format` only when running the formatting script
 
 Catch2 3.5.2 is vendored under `third_party/catch2` with its license. The engine
-library itself has no third-party runtime dependency; the Rust IDE gets GPUI from
-upstream (`gpui` and `gpui_platform`, tag `v0.3.0`). Build the tools with
+library itself has no third-party runtime dependency; the Rust IDE uses Tauri 2. Build the tools with
 `cargo build --release` and see [docs/EDITOR.md](docs/EDITOR.md) for the IDE.
 
 ## Build and test
@@ -109,7 +106,7 @@ pull requests. Tag `vX.Y.Z` (any `v*` tag) to publish the two release archives:
 Both are attached to a GitHub release that is always marked as a **pre-release**.
 The tag must point to a commit containing
 `.github/workflows/build-and-release.yml`. The pipeline builds the C++ engine,
-builds the GPUI IDE, MCP server and packager with Cargo, runs CTest, the Rust unit
+builds the Tauri IDE, MCP server and packager with Cargo, runs CTest, the Rust unit
 tests, `neon-mcp --selftest` and `neon-editor --smoke-test`, and only then packages
 executables plus documentation and licenses (no source code). A normal branch
 build never creates a tag or a release. See [docs/RELEASES.md](docs/RELEASES.md)

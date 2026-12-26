@@ -23,6 +23,11 @@ using render::TexStyle;
 using math::Vec2;
 using math::Vec3;
 using math::Mat4;
+using gpu::Color4;
+using gpu::DrawItem;
+
+Vec3 forward_of(f32 yaw) { return {std::sin(yaw), 0.0f, std::cos(yaw)}; }
+Vec3 right_of(f32 yaw) { return {std::cos(yaw), 0.0f, -std::sin(yaw)}; }
 
 constexpr f32 PI = 3.14159265358979323846f;
 
@@ -141,6 +146,9 @@ f32 GameView::rand_range(f32 a, f32 b) { return a + (b - a) * rand01(); }
 bool GameView::initialize(gpu::Renderer& renderer, const std::string& asset_dir, const Sim& sim,
                           std::string* error) {
     r_ = &renderer;
+    gs_ = render::GraphicsSettings::for_preset(render::GraphicsQualityPreset::ExtraHigh);
+    if (!apply_graphics(gs_, error)) return false;
+    applied_tex_res_ = static_cast<u32>(gs_.texture_resolution);
     asset_dir_ = asset_dir;
     city_dir_ = fs::join(asset_dir, "city");
 
@@ -652,8 +660,8 @@ void GameView::build_static_city(const Sim& sim) {
         tile_quad(mb_roof, x0, z0, x1, z1, yt, 1.0f / 12.0f, 1.0f / 12.0f, {1, 1, 1});
         if (b.style == BStyle::ArtDeco) {
             // Art-deco stepped crown + pastel cornice bands.
-            mb_ground.box({cx, yt + 0.22f, z0 + 0.2f}, {w * 0.5f + 0.1f, 0.22f, 0.22f}, {1, 1, 1} * b.tint * 1.2f, 0.4f);
-            mb_ground.box({cx, yt + 0.22f, z1 - 0.2f}, {w * 0.5f + 0.1f, 0.22f, 0.22f}, {1, 1, 1} * b.tint * 1.2f, 0.4f);
+            mb_ground.box({cx, yt + 0.22f, z0 + 0.2f}, {w * 0.5f + 0.1f, 0.22f, 0.22f}, b.tint * 1.2f, 0.4f);
+            mb_ground.box({cx, yt + 0.22f, z1 - 0.2f}, {w * 0.5f + 0.1f, 0.22f, 0.22f}, b.tint * 1.2f, 0.4f);
             mb_ground.box({x0 + 0.2f, yt + 0.22f, cz}, {0.22f, 0.22f, d * 0.5f}, b.tint * 1.2f, 0.4f);
             mb_ground.box({x1 - 0.2f, yt + 0.22f, cz}, {0.22f, 0.22f, d * 0.5f}, b.tint * 1.2f, 0.4f);
             // Central stepped deco tower.
@@ -771,10 +779,31 @@ void GameView::build_static_city(const Sim& sim) {
 
 // ---- Environment & camera --------------------------------------------------------
 
-f32 GameView::clamp01(f32 v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-Vec3 GameView::lerp3(const Vec3& a, const Vec3& b, f32 t) { return a + (b - a) * clamp01(t); }
+bool GameView::apply_graphics(const render::GraphicsSettings& gs, std::string* error) {
+    if (!r_->set_shadow_map_size(gs.shadow_map_size, error)) return false;
+    if (r_->requested_msaa_samples() != gs.msaa_samples) r_->set_msaa_samples(gs.msaa_samples);
+    if (r_->anisotropy() != gs.anisotropic_filtering) r_->set_anisotropy(gs.anisotropic_filtering);
+    r_->set_shadow_pcf_samples(gs.soft_shadows ? gs.shadow_pcf_samples : 1);
+    r_->set_shadow_softness(gs.shadow_softness);
+    r_->set_mipmaps_enabled(gs.mipmaps);
+    r_->set_normal_maps_enabled(gs.normal_maps);
+    r_->set_emissive_maps_enabled(gs.emissive_maps);
+    r_->set_fxaa_enabled(gs.fxaa_enabled);
+    r_->set_bloom_enabled(gs.bloom_enabled);
+    r_->set_bloom_threshold(gs.bloom_threshold);
+    r_->set_bloom_mips(gs.bloom_mips);
+    r_->set_vignette(gs.vignette);
+    r_->set_chromatic_aberration(gs.chromatic_aberration);
+    r_->set_water_enabled(gs.water_reflections);
+    r_->set_volumetric_enabled(gs.volumetric_lighting);
+    r_->set_max_lights(gs.max_dynamic_lights);
+    r_->set_max_particles(gs.max_particles);
+    r_->set_sky_clouds_enabled(gs.sky_clouds);
+    return true;
+}
 
 void GameView::set_graphics_settings(const render::GraphicsSettings& gs, const Sim& sim) {
+    if (!r_ || !apply_graphics(gs, nullptr)) return;
     gs_ = gs;
     const u32 target_res = static_cast<u32>(std::max(64, std::min(2048, gs.texture_resolution)));
     if (target_res != applied_tex_res_) {
@@ -1229,7 +1258,7 @@ void GameView::draw_props(const Sim& sim, f32 night) {
             }
             case PKind::Lamp: {
                 draw_simple(lamp_, inst, 1.0f);
-                const Vec3 bulb_local = rot_y(p.yaw) * Vec3(0, 6.2f * p.scale, 1.3f * p.scale);
+                const Vec3 bulb_local = rot_y(p.yaw).transform_point(Vec3(0, 6.2f * p.scale, 1.3f * p.scale));
                 const Vec3 bulb = pos + bulb_local;
                 if (night > 0.12f && d2 < 170.0f * 170.0f && lamp_lights < max_lamp_lights) {
                     gpu::PointLight pl;
@@ -1241,7 +1270,7 @@ void GameView::draw_props(const Sim& sim, f32 night) {
                     ++lamp_lights;
                 }
                 if (night > 0.30f && gs_.volumetric_lighting && lamp_beams < 18 && d2 < 95.0f * 95.0f) {
-                    emit_beam(bulb - Vec3(0, 0.25f, 0), bulb + rot_y(p.yaw) * Vec3(0, -6.1f * p.scale, 0.4f),
+                    emit_beam(bulb - Vec3(0, 0.25f, 0), bulb + rot_y(p.yaw).transform_point(Vec3(0, -6.1f * p.scale, 0.4f)),
                               3.8f * p.scale, {0.95f, 0.76f, 0.45f}, 0.20f * night);
                     ++lamp_beams;
                 }
@@ -1522,14 +1551,6 @@ void GameView::emit_beam(const Vec3& apex, const Vec3& base, f32 base_radius,
 
 // ---- Particle & flash FX -----------------------------------------------------------
 
-f32 GameView::rand01() {
-    rng_ ^= rng_ << 13;
-    rng_ ^= rng_ >> 17;
-    rng_ ^= rng_ << 5;
-    return static_cast<f32>(rng_ & 0xFFFFFFu) / 16777216.0f;
-}
-
-f32 GameView::rand_range(f32 a, f32 b) { return a + (b - a) * rand01(); }
 
 void GameView::add_flash(const Vec3& pos, const Vec3& color, f32 radius, f32 intensity, f32 life) {
     FlashLight f;

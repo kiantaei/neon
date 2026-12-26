@@ -17,11 +17,7 @@ repository = "https://github.com/kiantaei/neon"
 
 [workspace.dependencies]
 neon-core = { path = "crates/neon-core", version = "0.2.0" }
-# GPUI is consumed straight from the upstream repository: its published manifest
-# uses intra-repo path dependencies, so a git dependency is the supported way to
-# build it outside Zed itself.
-gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+tauri = { version = "2", features = ["custom-protocol"] }
 
 [profile.release]
 opt-level = 3

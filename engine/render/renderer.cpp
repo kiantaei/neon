@@ -286,7 +286,10 @@ struct Renderer::Impl {
             to_light = base_dir;
             max_dist = distance;
         }
+        // Back-facing lights contribute nothing to the direct lighting term.
+        if (math::dot(n, base_dir) <= 0.0f) return 0.0f;
         if (!settings.ray_traced_shadows) return 1.0f;
+        const Vec3 origin = p + n * kEps * 4.0f;
         for (u32 s = 0; s < samples; ++s) {
             Vec3 dir = base_dir;
             f32 limit = max_dist;
@@ -299,7 +302,6 @@ struct Renderer::Impl {
                 limit = to.length();
                 dir = to * (1.0f / std::max(limit, 1e-6f));
             }
-            const Vec3 origin = p + n * kEps * 4.0f;
             ++shadow_rays;
             if (!occluded(origin, dir, limit, tests)) ++lit;
         }
@@ -344,7 +346,6 @@ struct Renderer::Impl {
             const f32 vis = light_visibility(light, p, n, l_dir, dist, rng, shadow_rays, tests);
             if (vis <= 0.0f) continue;
             const f32 n_dot_l = math::dot(n, l_dir);
-            if (n_dot_l <= 0.0f) continue;
             f32 attenuation = 1.0f;
             if (light.type != LightType::Directional) {
                 attenuation = 1.0f / std::max(dist * dist, 0.04f);

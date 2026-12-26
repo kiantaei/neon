@@ -1,0 +1,400 @@
+const $ = id => document.getElementById(id)
+const invoke = window.__TAURI__.core.invoke
+const editor = $('editor')
+const tabs = new Map()
+const view = $('view')
+const ctx = view.getContext('2d')
+let info, active, scene, pane, selected = 0, extra = true, playing = false
+let model, renderVersion = 0, highlightTimer, highlightVersion = 0
+const status = message => $('status').textContent = message
+const report = error => status(String(error))
+const run = fn => () => Promise.resolve().then(fn).catch(report)
+
+function button(label, fn, active = false) {
+  const b = document.createElement('button')
+  b.textContent = label
+  b.onclick = run(fn)
+  b.classList.toggle('active', active)
+  return b
+}
+function files() {
+  const query = $('filter').value.toLowerCase()
+  $('files').replaceChildren(...info.files.filter(path => path.toLowerCase().includes(query)).map(path => {
+    const b = button(path, () => open(path), active?.path === path)
+    b.title = path
+    return b
+  }))
+}
+function tabBar() {
+  $('tabs').replaceChildren(...Array.from(tabs.values(), tab => {
+    const row = document.createElement('div')
+    row.className = 'tab' + (tab === active ? ' active' : '')
+    const title = tab.path.split('/').pop() + (tab.text !== tab.original ? ' •' : '')
+    row.append(button(title, () => open(tab.path)), button('×', async () => {
+      if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
+      tabs.delete(tab.path)
+    if (scene === tab) {
+      scene = undefined
+      lastText = undefined
+      ctx.clearRect(0,0,view.width,view.height)
+      faces = []
+    }
+      if (active === tab) {
+        active = undefined
+        editor.value = ''
+        const next = tabs.keys().next().value
+        if (next) await open(next)
+        else switchPane('code')
+      }
+      tabBar()
+    }))
+    return row
+  }))
+  $('save').disabled = !active
+}
+async function open(path) {
+  if (!tabs.has(path)) {
+    const original = await invoke('open_file', {path})
+    tabs.set(path, {path, original, text: original})
+  }
+  active = tabs.get(path)
+  editor.value = active.text
+  if (path.endsWith('.scene.json')) {
+    lastText = undefined
+    scene = active
+    selected = 0
+  }
+  files()
+  tabBar()
+  switchPane('code')
+  status(path)
+}
+async function save(tab = active) {
+  if (!tab || tab.original === tab.text) return
+  const {path, original, text} = tab
+  await invoke('save_file', {path, original, text})
+  tab.original = text
+  tabBar()
+  status('Saved ' + path)
+}
+function scroll() {
+  $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
+  $('syntax').scrollLeft = editor.scrollLeft
+}
+function highlight() {
+  clearTimeout(highlightTimer)
+  const version = ++highlightVersion
+  const text = editor.value
+  $('syntax').textContent = text + '\n'
+  $('numbers').textContent = text.split('\n').map((_, i) => i + 1).join('\n')
+  scroll()
+  if (!active || text.length > 300000) return
+  highlightTimer = setTimeout(run(async () => {
+    const rows = await invoke('highlight', {path: active.path, text, light: info.light})
+    if (version !== highlightVersion) return
+    const fragment = document.createDocumentFragment()
+    for (const row of rows) {
+      for (const [word, color] of row) {
+        const span = document.createElement('span')
+        span.style.color = '#' + color.toString(16).padStart(6, '0')
+        span.textContent = word
+        fragment.append(span)
+      }
+      fragment.append('\n')
+    }
+    $('syntax').replaceChildren(fragment)
+    scroll()
+  }), 100)
+}
+editor.onscroll = scroll
+editor.oninput = () => {
+  if (!active) return
+  active.text = editor.value
+  tabBar()
+  highlight()
+}
+editor.onkeydown = event => {
+  if (event.key !== 'Tab') return
+  event.preventDefault()
+  editor.setRangeText('    ', editor.selectionStart, editor.selectionEnd, 'end')
+  editor.oninput()
+}
+function switchPane(id) {
+  pane = id
+  for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
+  for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === id)
+  if (id === 'code') {
+    editor.readOnly = !active
+    highlight()
+    editor.focus()
+  }
+  if (id === 'scene') draw('frame')
+  if (id === 'studio' && !playing) run(() => studio('refresh'))()
+  if (id !== 'studio' && playing) run(() => studio('pause'))()
+  inspector()
+}
+function inspector() {
+  const panel = $('inspector')
+  const heading = document.createElement('h2')
+  heading.textContent = pane === 'studio' ? 'Model' : 'Scene'
+  panel.replaceChildren(heading)
+  if (pane === 'studio') {
+    if (!model) return
+    model.nodes.forEach((name, i) => panel.append(button(name, () => studio('select', i), i === model.selected)))
+    for (const action of [...info.primitives, 'duplicate','remove','save','export','capture','new','restart','stop']) {
+      panel.append(button(action === 'new' ? 'New game' : action, () => studio(action)))
+    }
+    for (let axis = 0; axis < 3; axis++) {
+      const row = document.createElement('div')
+      for (const value of [-0.25, 0.25]) row.append(button('XYZ'[axis] + (value < 0 ? ' −' : ' +'), () => studio('nudge', 0, axis, value)))
+      panel.append(row)
+    }
+    return
+  }
+  if (!scene) return
+  let entities
+  try { entities = JSON.parse(scene.text).entities } catch { return }
+  if (!Array.isArray(entities)) return
+  panel.append(button('＋ Add entity', () => edit('add')))
+  entities.forEach((entity, i) => panel.append(button(entity.name, () => {
+    selected = i
+    inspector()
+    if (pane === 'scene') draw()
+  }, i === selected)))
+  if (!entities[selected]) return
+  for (const action of ['position','scale']) {
+    const title = document.createElement('h2')
+    title.textContent = action
+    panel.append(title)
+    for (let axis = 0; axis < 3; axis++) {
+      const label = document.createElement('label')
+      label.textContent = 'XYZ'[axis]
+      const input = document.createElement('input')
+      input.type = 'number'
+      input.step = '0.1'
+      input.value = entities[selected].transform?.[action]?.[axis] ?? (action === 'scale' ? 1 : 0)
+      input.onchange = run(() => edit(action, axis, Number(input.value)))
+      label.append(input)
+      panel.append(label)
+    }
+  }
+  panel.append(button('Remove entity', () => edit('remove')))
+}
+async function edit(action, axis = 0, value = 0) {
+  scene.text = await invoke('edit_scene', {text: scene.text, action, index: selected, axis, value})
+  if (action === 'add') selected = JSON.parse(scene.text).entities.length - 1
+  if (action === 'remove') selected = 0
+  if (active === scene) {
+    editor.value = scene.text
+    highlight()
+  }
+  tabBar()
+  inspector()
+  if (pane === 'scene') draw()
+}
+let faces = [], pending, drawing = false, lastText
+function draw(motion = '', x = 0, y = 0) {
+  if (pane !== 'scene' || !scene) return
+  if (pending?.motion === motion) {
+    x += pending.x
+    y += pending.y
+  }
+  pending = {motion, x, y}
+  if (!drawing) requestAnimationFrame(paint)
+  drawing = true
+}
+async function paint() {
+  const input = pending
+  pending = undefined
+  try {
+    const width = view.clientWidth, height = view.clientHeight
+    const text = scene.text === lastText ? null : scene.text
+    const frame = JSON.parse(await invoke('viewport_frame', {width, height, text, ...input}))
+    if (text) lastText = text
+    const ratio = window.devicePixelRatio
+    view.width = width * ratio
+    view.height = height * ratio
+    ctx.scale(ratio, ratio)
+    for (const [x,y,a,b,major] of frame.grid) {
+      ctx.strokeStyle = major ? '#61799670' : '#61799635'
+      ctx.beginPath()
+      ctx.moveTo(x,y)
+      ctx.lineTo(a,b)
+      ctx.stroke()
+    }
+    faces = frame.faces.map(([index,tint,shade,...points]) => {
+      const path = new Path2D()
+      path.moveTo(points[0],points[1])
+      for (let i=2;i<8;i+=2) path.lineTo(points[i],points[i+1])
+      path.closePath()
+      ctx.fillStyle = 'hsl(' + (190 + tint * 48) + ' 54% ' + (22 + shade * 42) + '%)'
+      ctx.fill(path)
+      ctx.strokeStyle = selected === index ? '#63f9ff' : '#0b152d99'
+      ctx.stroke(path)
+      return {path,index}
+    })
+  } catch (error) {
+    report(error)
+    ctx.clearRect(0,0,view.width,view.height)
+  } finally {
+    if (pending) requestAnimationFrame(paint)
+    else drawing = false
+  }
+}
+let dragged
+view.onpointerdown = event => {
+  view.setPointerCapture(event.pointerId)
+  dragged = false
+}
+view.onpointermove = event => {
+  if (!view.hasPointerCapture(event.pointerId)) return
+  dragged = true
+  draw(event.shiftKey ? 'pan' : 'orbit', event.movementX, event.movementY)
+}
+view.onpointerup = event => {
+  if (dragged) return
+  const hit = faces.findLast(face => ctx.isPointInPath(face.path, event.offsetX * devicePixelRatio, event.offsetY * devicePixelRatio))
+  if (hit) {
+    selected = hit.index
+    inspector()
+    draw()
+  }
+}
+view.onwheel = event => {
+  event.preventDefault()
+  draw('zoom', event.deltaY / 100)
+}
+new ResizeObserver(() => draw()).observe(view)
+
+async function studio(action, index = 0, axis = 0, value = 0) {
+  model = JSON.parse(await invoke('studio', {action, index, axis, value}))
+  status(model.status)
+  playing = model.playing
+  $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
+  inspector()
+  const version = ++renderVersion
+  async function render() {
+    if (pane !== 'studio' || version !== renderVersion) return
+    const pixels = await invoke('studio_frame')
+    $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels),640,360),0,0)
+    if (playing && version === renderVersion) requestAnimationFrame(run(render))
+  }
+  await render()
+}
+function log(lines) {
+  const output = $('log')
+  output.textContent = (output.textContent + lines.join('\n') + '\n').slice(-100000)
+  output.scrollTop = output.scrollHeight
+}
+async function task(action) {
+  if (['validate','render'].includes(action)) {
+    if (!scene) throw Error('Open a scene first')
+    await save(scene)
+  }
+  const command = await invoke('task', {action, path:scene?.path || '', extra})
+  $('console').hidden = false
+  log([command])
+  if (action === 'stop') return
+  status('Running ' + action)
+  async function poll() {
+    const [running, lines] = await invoke('poll')
+    if (lines.length) log(lines)
+    if (running) setTimeout(run(poll),150)
+    else status(lines.at(-1) || 'Task complete')
+  }
+  await poll()
+}
+const actions = {
+  save: () => save(),
+  play: () => {
+    if (pane !== 'studio') switchPane('studio')
+    return studio(playing ? 'pause' : 'play')
+  },
+  frame: () => draw('frame'),
+  console: () => $('console').hidden = !$('console').hidden,
+  theme: () => {
+    info.light = !info.light
+    document.documentElement.classList.toggle('light',info.light)
+    highlight()
+  },
+  new: async () => {
+    const path = await invoke('new_scene')
+    info.files.unshift(path)
+    await open(path)
+    switchPane('scene')
+  },
+  palette: () => {
+    $('palette').showModal()
+    $('query').value = ''
+    commands()
+    $('query').focus()
+  }
+}
+for (const name of ['build','test','validate','render','doctor','stop']) actions[name] = () => task(name)
+for (const name of ['code','scene','studio','mcp']) actions[name] = () => switchPane(name)
+function commands() {
+  const query = $('query').value.toLowerCase()
+  $('commands').replaceChildren(...Object.keys(actions).filter(name => name.includes(query)).map(name => button(name, () => {
+    $('palette').close()
+    return actions[name]()
+  })))
+}
+$('query').oninput = commands
+$('query').onkeydown = event => {
+  if (event.key === 'Enter') $('commands').firstElementChild?.click()
+}
+$('filter').oninput = files
+$('quality').onclick = () => {
+  extra = !extra
+  $('quality').textContent = extra ? 'Extra High' : 'Preview'
+  status(extra ? '1920 × 1080 · 16 samples · 4 shadow rays' : '1280 × 720 · 4 samples')
+}
+$('execute').onclick = run(async () => {
+  $('output').textContent = await invoke('mcp', {name:$('tool').value, args:$('args').value})
+})
+for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclick = run(actions[b.dataset.action || b.dataset.pane])
+document.onkeydown = event => {
+  const key = event.key.toLowerCase()
+  const shortcuts = {s:'save',p:'palette',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
+  const name = key === 'f5' ? 'play' : event.ctrlKey && (event.shiftKey ? {r:'render',v:'validate'}[key] : shortcuts[key])
+  if (name) {
+    event.preventDefault()
+    run(actions[name])()
+  } else if (pane === 'studio' && playing && ['w','a','s','d',' '].includes(key)) {
+    event.preventDefault()
+    run(() => studio(key === ' ' ? 'space' : key))()
+  } else if (pane === 'scene' && !event.target.matches('input,textarea')) {
+    if (key === 'f') draw('frame')
+    if (key === 'w' || key === 's') draw('fly',key === 'w' ? 1 : -1,0)
+    if (key === 'a' || key === 'd') draw('fly',0,key === 'a' ? -1 : 1)
+  }
+}
+window.onbeforeunload = event => {
+  if (Array.from(tabs.values()).some(tab => tab.text !== tab.original)) event.preventDefault()
+}
+run(async () => {
+  info = JSON.parse(await invoke('project'))
+  document.documentElement.classList.toggle('light',info.light)
+  $('project').textContent = info.name
+  $('engine').textContent = info.cli ? 'Engine connected' : 'Engine CLI unavailable'
+  for (const tool of info.tools) $('tool').add(new Option(tool.name,tool.name))
+  files()
+  const first = info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
+  if (first) await open(first)
+  else switchPane('code')
+  setInterval(run(async () => {
+    const tab = scene
+    if (!tab || tab.original !== tab.text) return
+    const original = tab.original
+    const text = await invoke('reload_scene', {path:tab.path})
+    if (text === null || text === original || tab !== scene || tab.text !== original || tab.original !== original) return
+    tab.original = tab.text = text
+    if (active === tab) {
+      editor.value = text
+      highlight()
+    }
+    inspector()
+    draw()
+    status('Reloaded ' + tab.path)
+  }), 1500)
+})()

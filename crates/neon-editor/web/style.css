@@ -1,0 +1,55 @@
+* { box-sizing:border-box }
+:root { color-scheme:dark; --bg:#0b1019; --panel:#111925; --line:#253143; --fg:#e4edf7; --muted:#a1b3c9; --accent:#4cdcf3; --hover:#1b2b3d }
+:root.light { color-scheme:light; --bg:#fbfcff; --panel:#eef3f8; --line:#cfdbeb; --fg:#14263c; --muted:#53667b; --accent:#067893; --hover:#d9e8f4 }
+body { margin:0; height:100vh; display:grid; grid-template-rows:54px minmax(0,1fr) 32px; background:var(--bg); color:var(--fg); font:13px system-ui,sans-serif }
+[hidden] { display:none!important }
+header,footer,h2,#tabs,#panes { display:flex; align-items:center; gap:6px; background:var(--panel); padding:0 12px; border-bottom:1px solid var(--line) }
+header strong { color:var(--accent); font-size:17px; letter-spacing:2px }
+#project,#status { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:0 10px }
+button,input,textarea,select { color:inherit; font:inherit; background:transparent; border:1px solid transparent; border-radius:5px; padding:6px 10px }
+button { cursor:pointer; white-space:nowrap }
+button:hover,button.active { background:var(--hover); color:var(--accent) }
+button:disabled { opacity:.5; cursor:default }
+.primary { background:var(--accent); color:var(--bg); font-weight:650 }
+#quality { border-color:var(--line); color:var(--accent) }
+main { display:grid; grid-template-columns:clamp(195px,18vw,290px) minmax(0,1fr) clamp(205px,19vw,300px) }
+aside { min-height:0; background:var(--panel); display:flex; flex-direction:column; border-right:1px solid var(--line); overflow:auto }
+#inspector { border-left:1px solid var(--line); border-right:0; padding:0 12px; gap:6px }
+h2 { font-size:12px; letter-spacing:.5px; margin:0; min-height:40px; font-weight:600; color:var(--muted) }
+h2 button:first-of-type,#save { margin-left:auto }
+input,select,#args { border-color:var(--line); background:var(--bg); min-width:0 }
+#filter { margin:8px 12px }
+nav { overflow:auto }
+#files,#commands { padding:4px 8px }
+#files button,#commands button,#inspector>button { text-align:left; width:100%; overflow:hidden; text-overflow:ellipsis }
+#files button { color:var(--muted); font-size:12px }
+#files button.active { color:var(--accent) }
+section { min-height:0; display:flex; flex-direction:column }
+#tabs,#panes { min-height:40px; flex-shrink:0; background:var(--bg) }
+#tabs { background:var(--panel); padding:0; gap:0 }
+.tab { display:flex; border-right:1px solid var(--line); align-items:center }
+.tab.active { background:var(--bg); box-shadow:inset 0 2px var(--accent) }
+#panes button.active { border-bottom-color:var(--accent) }
+article { flex:1; min-height:0; position:relative; overflow:auto }
+pre,textarea { margin:0; font:14px/22px 'JetBrains Mono',Consolas,monospace; tab-size:4; resize:none }
+#code { overflow:hidden }
+#code>* { position:absolute; inset:0; overflow:hidden; padding:14px 10px; white-space:pre; border:0 }
+#code #numbers { width:52px; text-align:right; color:var(--muted); user-select:none }
+#code #editor,#code #syntax { left:52px }
+#code #editor { overflow:auto; color:transparent; caret-color:var(--fg); outline:none }
+#editor::selection { background:#4097df55 }
+#view,#preview { display:block; width:100%; height:100%; touch-action:none }
+#preview { object-fit:contain }
+.overlay { position:absolute; bottom:10px; left:12px; color:var(--muted); font-size:12px }
+#console { height:26%; border-top:1px solid var(--line); display:flex; flex-direction:column }
+#log,#output { overflow:auto; padding:12px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px }
+#mcp { padding:20px }
+#args { display:block; width:100%; height:120px; margin:12px 0 }
+label { display:flex; gap:8px; align-items:center; color:var(--muted) }
+label input { flex:1 }
+footer { border-top:1px solid var(--line); font-size:12px; color:var(--muted) }
+dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:10px; width:440px; padding:12px }
+dialog::backdrop { background:#0007 }
+dialog input { width:100% }
+#commands { max-height:50vh }
+@media(max-width:1050px) { header { gap:2px } header button { padding:6px } }

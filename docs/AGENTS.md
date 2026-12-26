@@ -6,7 +6,7 @@ the test suite, all through the real `neon` engine CLI. Edits are atomic: the en
 validates a new scene before it replaces the file, so a bad edit never corrupts your
 scene.
 
-The NEON IDE (`neon-editor`, a GPUI application) reloads a scene when an agent changes
+The NEON IDE (`neon-editor`, a Tauri application) reloads a scene when an agent changes
 it on disk, so you can watch an agent's edits appear in the 3D view as they happen.
 The IDE's MCP panel can also write the `.mcp.json` shown below for you.
 

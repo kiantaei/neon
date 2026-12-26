@@ -98,6 +98,7 @@ private:
     math::Vec3 env_sun_{3.0f, 2.0f, 1.2f}, env_sun_dir_{-0.5f, 0.3f, -0.8f};
 
     // Internal helpers.
+    bool apply_graphics(const render::GraphicsSettings& gs, std::string* error);
     void build_static_city(const Sim& sim);
     void build_primitive_meshes();
 

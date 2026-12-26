@@ -1,19 +1,15 @@
 [package]
 name = "neon-editor"
-description = "The NEON IDE: a GPUI editor for C++/C game development on the NEON engine"
+description = "The NEON IDE for C and C++ game development"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "neon-editor"
-path = "src/main.rs"
-
 [dependencies]
-neon-core = { workspace = true }
-# Default features bring the font-kit text system plus the X11 and Wayland
-# backends (Linux) and the D3D11 renderer (Windows).
-gpui = { workspace = true }
-gpui_platform = { workspace = true }
+neon-core.workspace = true
+tauri.workspace = true
+
+[build-dependencies]
+tauri-build = "2"

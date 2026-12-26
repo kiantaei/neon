@@ -71,7 +71,7 @@ private:
     unsigned hud_program_ = 0;
     unsigned shadow_fbo_ = 0;
     unsigned shadow_tex_ = 0;
-    unsigned shadow_size_ = 2048;
+    unsigned shadow_size_ = 4096;
     unsigned fullscreen_vao_ = 0;
     unsigned hud_vao_ = 0;
     unsigned hud_vbo_ = 0;

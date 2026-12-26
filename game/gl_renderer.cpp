@@ -149,7 +149,7 @@ float shadow_factor(vec4 sc, vec3 n) {
     float sum = 0.0;
     for (int x = -1; x <= 1; ++x)
         for (int y = -1; y <= 1; ++y) {
-            float depth = texture(uShadowMap, p.xy + vec2(x, y) / 2048.0).r;
+            float depth = texture(uShadowMap, p.xy + vec2(x, y) / vec2(textureSize(uShadowMap, 0))).r;
             sum += (p.z - bias <= depth) ? 1.0 : 0.0;
         }
     return sum / 9.0;

@@ -3,7 +3,7 @@
 //! Everything the editor needs from a GPU render core is behind one trait,
 //! [`RenderCore`], and the only adapter that speaks to an external renderer is
 //! [`turi`], which is confined to this module tree. The point is deliberate
-//! confinement: swapping the presentation core (GPUI today, `turi` next) must
+//! confinement: swapping the presentation core (the headless Turi adapter) must
 //! touch one directory, not the editor's model, commands or panels.
 //!
 //! The module is also where the frame policy lives, because that policy is what
