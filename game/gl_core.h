@@ -9,6 +9,7 @@
 #include "core/types.h"
 
 #include <string>
+#include "gpu/shader_cache.h"
 
 struct HWND__;
 typedef HWND__* HWND;
@@ -178,9 +179,9 @@ struct GlContext {
     PFN_glGenerateMipmap_t GenerateMipmap = nullptr;
     GlVoidFn SwapIntervalEXT = nullptr;
 
+    mutable neon::gpu::ShaderCache shaders;
     bool create(HWND window, std::string* error);
     void destroy();
-    unsigned int compile_shader(unsigned int type, const char* source, std::string* error) const;
     unsigned int link_program(const char* vertex_source, const char* fragment_source,
                               std::string* error) const;
 };

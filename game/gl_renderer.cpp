@@ -8,6 +8,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <GL/gl.h>
+#include "gpu/gl_pipeline.h"
 
 #include <algorithm>
 #include <array>
@@ -370,13 +371,25 @@ bool GlRenderer::initialize(GlContext& gl, int width, int height, std::string* e
     height_ = std::max(240, height);
 
     world_program_ = gl.link_program(WORLD_VS, WORLD_FS, error);
-    if (!world_program_) return false;
+    if (!world_program_) {
+        if (error) *error = "world: " + *error;
+        return false;
+    }
     depth_program_ = gl.link_program(DEPTH_VS, DEPTH_FS, error);
-    if (!depth_program_) return false;
+    if (!depth_program_) {
+        if (error) *error = "depth: " + *error;
+        return false;
+    }
     sky_program_ = gl.link_program(SKY_VS, SKY_FS, error);
-    if (!sky_program_) return false;
+    if (!sky_program_) {
+        if (error) *error = "sky: " + *error;
+        return false;
+    }
     hud_program_ = gl.link_program(HUD_VS, HUD_FS, error);
-    if (!hud_program_) return false;
+    if (!hud_program_) {
+        if (error) *error = "hud: " + *error;
+        return false;
+    }
 
     gl.GenVertexArrays(1, &fullscreen_vao_);
     gl.GenVertexArrays(1, &hud_vao_);
@@ -645,17 +658,17 @@ void GlRenderer::setup_uniforms(const GlContext& gl, const math::Mat4& model,
                                 const GpuMesh& mesh, const math::Vec3& color_override,
                                 const math::Vec3& emissive_override, bool use_override) const {
     const auto set_mat = [&](const char* name, const math::Mat4& m) {
-        gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, name), 1, GL_FALSE, m.m);
+        gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, name), 1, GL_FALSE, m.m);
     };
     set_mat("uModel", model);
     set_mat("uViewProj", proj * view);
     set_mat("uLightVP", light_vp);
     const math::Vec3 base = use_override ? color_override : mesh.material.albedo;
     const math::Vec3 em = use_override ? emissive_override : mesh.material.emission;
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uBaseColor"), base.x, base.y, base.z);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uEmissive"), em.x, em.y, em.z);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uRoughness"), mesh.material.roughness);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uMetallic"), mesh.material.metallic);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uBaseColor"), base.x, base.y, base.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"), em.x, em.y, em.z);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uRoughness"), mesh.material.roughness);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uMetallic"), mesh.material.metallic);
 }
 
 void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAssets& assets,
@@ -753,20 +766,18 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
     // ---- 1. Shadow map pass --------------------------------------------------
     gl.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
     ::glViewport(0, 0, static_cast<int>(shadow_size_), static_cast<int>(shadow_size_));
-    ::glEnable(GL_DEPTH_TEST);
-    ::glDisable(GL_BLEND);
+    gpu::bind_pipeline(gl, depth_program_, gpu::Pass::shadow, GL_LEQUAL);
     ::glClear(GL_DEPTH_BUFFER_BIT);
-    gl.UseProgram(depth_program_);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(depth_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
     const auto draw_depth_model = [&](const math::Mat4& m, const GpuModel& model) {
-        gl.UniformMatrix4fv(gl.GetUniformLocation(depth_program_, "uModel"), 1, GL_FALSE, m.m);
+        gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uModel"), 1, GL_FALSE, m.m);
         draw_model(gl, model);
     };
-    gl.UniformMatrix4fv(gl.GetUniformLocation(depth_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
     draw_mesh(gl, city_lit_);
     for (const auto& item : items) draw_depth_model(item.mat, *item.model);
     for (const auto& g : glows) {
-        gl.UniformMatrix4fv(gl.GetUniformLocation(depth_program_, "uModel"), 1, GL_FALSE, g.mat.m);
+        gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uModel"), 1, GL_FALSE, g.mat.m);
         draw_mesh(gl, marker_mesh_);
     }
 
@@ -776,51 +787,46 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
     ::glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // Sky (drawn behind everything, depth disabled).
-    ::glDisable(GL_DEPTH_TEST);
-    ::glDisable(GL_CULL_FACE);
-    gl.UseProgram(sky_program_);
+    gpu::bind_pipeline(gl, sky_program_, gpu::Pass::fullscreen);
     const math::Mat4 inv_vp = (proj * view).inverted();
-    gl.UniformMatrix4fv(gl.GetUniformLocation(sky_program_, "uInvViewProj"), 1, GL_FALSE, inv_vp.m);
-    gl.Uniform3f(gl.GetUniformLocation(sky_program_, "uCamPos"),
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, sky_program_, "uInvViewProj"), 1, GL_FALSE, inv_vp.m);
+    gl.Uniform3f(gl.shaders.uniform(gl, sky_program_, "uCamPos"),
                  game.camera_position.x, game.camera_position.y, game.camera_position.z);
-    gl.Uniform3f(gl.GetUniformLocation(sky_program_, "uSunDir"), sun_dir.x, sun_dir.y, sun_dir.z);
-    gl.Uniform3f(gl.GetUniformLocation(sky_program_, "uSkyTop"), sky_top.x, sky_top.y, sky_top.z);
-    gl.Uniform3f(gl.GetUniformLocation(sky_program_, "uSkyHorizon"), sky_horizon.x, sky_horizon.y, sky_horizon.z);
-    gl.Uniform2f(gl.GetUniformLocation(sky_program_, "uResolution"),
+    gl.Uniform3f(gl.shaders.uniform(gl, sky_program_, "uSunDir"), sun_dir.x, sun_dir.y, sun_dir.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, sky_program_, "uSkyTop"), sky_top.x, sky_top.y, sky_top.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, sky_program_, "uSkyHorizon"), sky_horizon.x, sky_horizon.y, sky_horizon.z);
+    gl.Uniform2f(gl.shaders.uniform(gl, sky_program_, "uResolution"),
                  static_cast<f32>(width_), static_cast<f32>(height_));
     gl.BindVertexArray(fullscreen_vao_);
     ::glDrawArrays(GL_TRIANGLES, 0, 3);
-    ::glEnable(GL_DEPTH_TEST);
-    ::glEnable(GL_CULL_FACE);
-
-    gl.UseProgram(world_program_);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uCamPos"),
+    gpu::bind_pipeline(gl, world_program_, gpu::Pass::opaque, GL_LEQUAL);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uCamPos"),
                  game.camera_position.x, game.camera_position.y, game.camera_position.z);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uSunDir"), sun_dir.x, sun_dir.y, sun_dir.z);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uSunColor"), sun_color.x, sun_color.y, sun_color.z);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uFogColor"), fog_color.x, fog_color.y, fog_color.z);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uFogDensity"), 0.0020f);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uSkyTop"), sky_top.x, sky_top.y, sky_top.z);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uSkyHorizon"), sky_horizon.x, sky_horizon.y, sky_horizon.z);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uUseVertexColor"), 1);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasTexture"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasEmissiveMap"), 0);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uSunDir"), sun_dir.x, sun_dir.y, sun_dir.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uSunColor"), sun_color.x, sun_color.y, sun_color.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uFogColor"), fog_color.x, fog_color.y, fog_color.z);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uFogDensity"), 0.0020f);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uSkyTop"), sky_top.x, sky_top.y, sky_top.z);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uSkyHorizon"), sky_horizon.x, sky_horizon.y, sky_horizon.z);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uUseVertexColor"), 1);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasTexture"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasEmissiveMap"), 0);
     gl.ActiveTexture(GL_TEXTURE0);
     ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uShadowMap"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uShadowMap"), 0);
 
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uViewProj"), 1, GL_FALSE, (proj * view).m);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uRoughness"), 0.85f);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uMetallic"), 0.05f);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uViewProj"), 1, GL_FALSE, (proj * view).m);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uRoughness"), 0.85f);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uMetallic"), 0.05f);
     draw_mesh(gl, city_lit_);
 
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uUseVertexColor"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uUseVertexColor"), 0);
     for (const auto& item : items) {
         const math::Mat4 mv = proj * view;
-        gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uViewProj"), 1, GL_FALSE, mv.m);
+        gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uViewProj"), 1, GL_FALSE, mv.m);
         for (size_t sub_i = 0; sub_i < item.model->meshes.size(); ++sub_i) {
             const auto& m = item.model->meshes[sub_i];
             GpuMesh temp = m;
@@ -829,46 +835,46 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
             gl.ActiveTexture(GL_TEXTURE0 + 2);
             ::glBindTexture(GL_TEXTURE_2D, m.emissive_texture);
             gl.ActiveTexture(GL_TEXTURE0);
-            gl.Uniform1i(gl.GetUniformLocation(world_program_, "uBaseColorMap"), 1);
-            gl.Uniform1i(gl.GetUniformLocation(world_program_, "uEmissiveMap"), 2);
-            gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasTexture"), m.texture ? 1 : 0);
-            gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasEmissiveMap"), m.emissive_texture ? 1 : 0);
+            gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uBaseColorMap"), 1);
+            gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uEmissiveMap"), 2);
+            gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasTexture"), m.texture ? 1 : 0);
+            gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasEmissiveMap"), m.emissive_texture ? 1 : 0);
             const bool body_paint = item.override_mat && sub_i == 0 && item.model == &assets.interceptor;
             if (body_paint) {
-                gl.Uniform3f(gl.GetUniformLocation(world_program_, "uBaseColor"), item.tint.x, item.tint.y, item.tint.z);
-                gl.Uniform3f(gl.GetUniformLocation(world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
+                gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uBaseColor"), item.tint.x, item.tint.y, item.tint.z);
+                gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
             } else {
-                gl.Uniform3f(gl.GetUniformLocation(world_program_, "uBaseColor"),
+                gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uBaseColor"),
                              m.material.albedo.x, m.material.albedo.y, m.material.albedo.z);
-                gl.Uniform3f(gl.GetUniformLocation(world_program_, "uEmissive"),
+                gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"),
                              m.material.emission.x, m.material.emission.y, m.material.emission.z);
             }
-            gl.Uniform1f(gl.GetUniformLocation(world_program_, "uRoughness"), m.material.roughness);
-            gl.Uniform1f(gl.GetUniformLocation(world_program_, "uMetallic"), m.material.metallic);
-            gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uModel"), 1, GL_FALSE, item.mat.m);
+            gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uRoughness"), m.material.roughness);
+            gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uMetallic"), m.material.metallic);
+            gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uModel"), 1, GL_FALSE, item.mat.m);
             draw_mesh(gl, temp);
         }
     }
 
     // Emissive city windows/lanes (unlit look via high emissive).
     gl.UseProgram(world_program_);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasTexture"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasEmissiveMap"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uUseVertexColor"), 1);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uViewProj"), 1, GL_FALSE, (proj * view).m);
-    gl.UniformMatrix4fv(gl.GetUniformLocation(world_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uRoughness"), 0.5f);
-    gl.Uniform1f(gl.GetUniformLocation(world_program_, "uMetallic"), 0.0f);
-    gl.Uniform3f(gl.GetUniformLocation(world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasTexture"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasEmissiveMap"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uUseVertexColor"), 1);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uViewProj"), 1, GL_FALSE, (proj * view).m);
+    gl.UniformMatrix4fv(gl.shaders.uniform(gl, world_program_, "uLightVP"), 1, GL_FALSE, light_vp.m);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uRoughness"), 0.5f);
+    gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uMetallic"), 0.0f);
+    gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
     ::glDisable(GL_CULL_FACE);
     draw_mesh(gl, city_emissive_);
     ::glEnable(GL_CULL_FACE);
 
     // Glowing markers / sirens.
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasTexture"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uHasEmissiveMap"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(world_program_, "uUseVertexColor"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasTexture"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uHasEmissiveMap"), 0);
+    gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uUseVertexColor"), 0);
     for (const auto& g : glows) {
         setup_uniforms(gl, g.mat, view, proj, light_vp, game.camera_position, marker_mesh_,
                        g.color, g.emissive, true);
@@ -1072,11 +1078,7 @@ void GlRenderer::draw_hud(const GlContext& gl, const Game& game, const HudSnapsh
         hud_text((W - sw) * 0.5f, H * 0.38f + 66.0f, 2.0f, sub, 0.85f, 0.92f, 1.0f, 1.0f);
     }
 
-    ::glEnable(GL_BLEND);
-    ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    ::glDisable(GL_DEPTH_TEST);
-    ::glDisable(GL_CULL_FACE);
-    gl.UseProgram(hud_program_);
+    gpu::bind_pipeline(gl, hud_program_, gpu::Pass::overlay);
     gl.BindVertexArray(hud_vao_);
     gl.BindBuffer(GL_ARRAY_BUFFER, hud_vbo_);
     if (!hud_vertices_.empty()) {

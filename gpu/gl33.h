@@ -18,6 +18,7 @@
 #include <GL/gl.h>
 
 #include <string>
+#include "gpu/shader_cache.h"
 
 #ifndef GL_COMPILE_STATUS
 #define GL_COMPILE_STATUS 0x8B81
@@ -196,6 +197,7 @@ struct GpuGlContext {
     int max_samples = 0;
     std::string renderer_name, version;
 
+    mutable neon::gpu::ShaderCache shaders;
     bool create(HWND window, std::string* error);
     void destroy();
     unsigned link_program(const char* vs, const char* fs, std::string* error) const;

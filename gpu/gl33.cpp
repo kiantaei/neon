@@ -190,52 +190,28 @@ bool GpuGlContext::create(HWND window, std::string* error) {
     glGetIntegerv(0x8D57 /*GL_MAX_SAMPLES*/, &max_s);
     if (max_s < max_samples) max_samples = max_s;
     if (a.wglSwapInterval) a.wglSwapInterval(1);
+    if (!(a.ShaderSource && a.CompileShader && a.GetShaderiv && a.GetShaderInfoLog && a.DeleteShader && a.AttachShader && a.LinkProgram && a.GetProgramiv && a.GetProgramInfoLog && a.DeleteProgram && a.UseProgram)) {
+        if (error) *error = "Missing OpenGL shader entry points";
+        destroy();
+        return false;
+    }
     valid = true;
     return true;
 }
 
 void GpuGlContext::destroy() {
+    shaders.clear(g_gl, hglrc && wglGetCurrentContext() == hglrc);
     if (hglrc) { wglMakeCurrent(nullptr, nullptr); wglDeleteContext(hglrc); hglrc = nullptr; }
     if (hwnd && hdc) { ReleaseDC(hwnd, hdc); hdc = nullptr; }
     valid = false;
 }
 
 unsigned GpuGlContext::link_program(const char* vs_src, const char* fs_src, std::string* error) const {
-    auto compile = [&](unsigned type, const char* src) -> unsigned {
-        const unsigned s = g_gl.CreateShader(type);
-        g_gl.ShaderSource(s, 1, &src, nullptr);
-        g_gl.CompileShader(s);
-        int ok = 0;
-        g_gl.GetShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) {
-            char log[4096]{};
-            g_gl.GetShaderInfoLog(s, sizeof(log), nullptr, log);
-            if (error) *error = std::string("shader compile: ") + log;
-            g_gl.DeleteShader(s);
-            return 0;
-        }
-        return s;
-    };
-    const unsigned v = compile(GL_VERTEX_SHADER, vs_src);
-    if (!v) return 0;
-    const unsigned f = compile(GL_FRAGMENT_SHADER, fs_src);
-    if (!f) { g_gl.DeleteShader(v); return 0; }
-    const unsigned p = g_gl.CreateProgram();
-    g_gl.AttachShader(p, v);
-    g_gl.AttachShader(p, f);
-    g_gl.LinkProgram(p);
-    g_gl.DeleteShader(v);
-    g_gl.DeleteShader(f);
-    int ok = 0;
-    g_gl.GetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[4096]{};
-        g_gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
-        if (error) *error = std::string("program link: ") + log;
-        g_gl.DeleteProgram(p);
+    if (!valid || wglGetCurrentContext() != hglrc) {
+        if (error) *error = "OpenGL context is not current";
         return 0;
     }
-    return p;
+    return shaders.link(g_gl, vs_src, fs_src, error);
 }
 
 #endif // _WIN32

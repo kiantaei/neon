@@ -4,6 +4,7 @@
 #ifdef _WIN32
 
 #include "renderer.h"
+#include "gpu/gl_pipeline.h"
 #include "render/png_writer.h"
 
 #include <algorithm>
@@ -482,15 +483,9 @@ void main() {
         color += uPointCol[i].rgb * uPointCol[i].w * s * att * 0.9;
     }
 
-    // Shoreline foam bands near beach edge (subtle).
-    float foam_n = vnoise2(vWorldPos.xz * 1.4 + uTime * 0.4);
-    float shore = smoothstep(-1.0, 0.35, -vWorldPos.y - uCamPos.y * 0.0 + 0.0);
-    (void)shore;
-
     float dist = length(uCamPos - vWorldPos);
     float fog = 1.0 - exp(-uFogDensity * dist);
     color = mix(color, uFogColor, clamp(fog, 0.0, 0.95));
-    (void)foam_n;
     fragColor = vec4(color, vTint.a);
 }
 )";
@@ -859,10 +854,6 @@ void delete_rb(unsigned& r) {
     if (r) { g_gl.DeleteRenderbuffers(1, &r); r = 0; }
 }
 
-void delete_prog(unsigned& p) {
-    if (p) { g_gl.DeleteProgram(p); p = 0; }
-}
-
 const char* kPointPosNames[32] = {
     "uPointPos[0]", "uPointPos[1]", "uPointPos[2]", "uPointPos[3]",
     "uPointPos[4]", "uPointPos[5]", "uPointPos[6]", "uPointPos[7]",
@@ -1221,9 +1212,12 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
     height_ = std::max(64, height);
     shadow_size_ = std::max(512, shadow_size);
 
+    bool failed = false;
     auto link = [&](const char* vs, const char* fs, const char* label) -> unsigned {
+        if (failed) return 0;
         std::string local_err;
         unsigned p = ctx_->link_program(vs, fs, &local_err);
+        failed = !p;
         if (!p && error) *error = std::string(label) + ": " + local_err;
         return p;
     };
@@ -1340,10 +1334,6 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
 
 void Renderer::shutdown() {
     if (g_gl.DeleteProgram && ctx_ && ctx_->valid) {
-        unsigned progs[11] = {world_prog_, depth_prog_, sky_prog_, water_prog_, bright_prog_,
-                              blur_prog_, comp_prog_, fxaa_prog_, part_prog_, cone_prog_, hud_prog_};
-        for (unsigned p : progs) if (p) g_gl.DeleteProgram(p);
-
         delete_tex(shadow_tex_);
         delete_fbo(shadow_fbo_);
         for (auto& lvl : bloom_) { destroy_fbo(lvl[0]); destroy_fbo(lvl[1]); }
@@ -1864,7 +1854,7 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     ::glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // Sky background.
-    g_gl.UseProgram(sky_prog_);
+    neon::gpu::bind_pipeline(g_gl, sky_prog_, neon::gpu::Pass::fullscreen);
     g_gl.UniformMatrix4fv(u_sky_.get("uInvViewProj"), 1, 0, inv_view_proj.m);
     g_gl.Uniform3f(u_sky_.get("uCamPos"), cam.position.x, cam.position.y, cam.position.z);
     g_gl.Uniform3f(u_sky_.get("uSunDir"), env.sun_dir.x, env.sun_dir.y, env.sun_dir.z);
@@ -1880,7 +1870,7 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     ::glDepthMask(GL_TRUE);
 
     // Opaque PBR geometry.
-    g_gl.UseProgram(world_prog_);
+    neon::gpu::bind_pipeline(g_gl, world_prog_, neon::gpu::Pass::opaque);
     apply_world_uniforms(cam, env, view_proj, light_vp);
     g_gl.UseProgram(world_prog_);
     g_gl.ActiveTexture(GL_TEXTURE0);
@@ -2135,12 +2125,8 @@ void Renderer::hud_flush() {
     if (hud_verts_.empty() || !ctx_ || !ctx_->valid) return;
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     ::glViewport(0, 0, width_, height_);
-    g_gl.UseProgram(hud_prog_);
+    neon::gpu::bind_pipeline(g_gl, hud_prog_, neon::gpu::Pass::overlay);
     g_gl.Uniform2f(u_hud_.get("uScreenSize"), static_cast<f32>(width_), static_cast<f32>(height_));
-    ::glDisable(GL_DEPTH_TEST);
-    ::glDisable(GL_CULL_FACE);
-    ::glEnable(GL_BLEND);
-    ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g_gl.BindVertexArray(hud_vao_);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, hud_vbo_);
     g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(hud_verts_.size() * sizeof(f32)),
