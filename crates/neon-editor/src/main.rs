@@ -15,6 +15,7 @@
 
 mod app;
 mod panels;
+mod present;
 mod selftest;
 mod studio;
 

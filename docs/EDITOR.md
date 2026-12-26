@@ -33,6 +33,9 @@ cargo run --release -p neon-editor -- --project /path/to/your/game
 On Linux the IDE needs the usual GPUI system libraries
 (`libxkbcommon`, `libwayland`, `libx11-xcb`, `libxcb`, Mesa/EGL, fontconfig).
 
+The frame policy, the presentation seam and the embedded viewport handoff are
+specified in [EDITOR-ARCHITECTURE.md](EDITOR-ARCHITECTURE.md).
+
 ## Layout
 
 ```
