@@ -20,7 +20,7 @@ use neon_core::viewport::{self, Camera, Vec3};
 use neon_core::zip::ZipWriter;
 use neon_core::{human_bytes, VERSION};
 
-use crate::present;
+use crate::present::{self, RenderCore};
 
 /// Runs every check and prints a JSON report.
 pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
