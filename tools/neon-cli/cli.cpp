@@ -1008,6 +1008,7 @@ int render_command(const std::vector<std::string>& args) {
         const auto graphics = render::GraphicsSettings::for_preset(render::GraphicsQualityPreset::ExtraHigh);
         scene.settings.width = graphics.resolution_x;
         scene.settings.height = graphics.resolution_y;
+        scene.settings.indirect_diffuse = true;
         scene.settings.samples_per_pixel = 16;
         scene.settings.shadow_rays_per_light = 4;
         scene.settings.ray_traced_shadows = true;
@@ -1043,6 +1044,8 @@ int render_command(const std::vector<std::string>& args) {
         root["lights"] = json::Value(static_cast<double>(t.lights));
         root["primary_rays"] = json::Value(static_cast<double>(t.primary_rays));
         root["ray_triangle_tests"] = json::Value(static_cast<double>(t.ray_triangle_tests));
+        root["indirect_diffuse"] = json::Value(scene.settings.indirect_diffuse);
+        root["bounce_rays"] = json::Value(static_cast<double>(t.bounce_rays));
         root["bvh_nodes"] = json::Value(static_cast<double>(t.bvh_nodes));
         root["shadow_rays"] = json::Value(static_cast<double>(t.shadow_rays));
         root["render_time_ms"] = json::Value(t.render_time_ms);

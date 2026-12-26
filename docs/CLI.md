@@ -187,13 +187,12 @@ Renderer details to know (`engine/render/model_io.cpp`, `transform_from_json`, `
   **ignored** here — use `rotation_deg` for `neon render` inputs. Use uniform `scale`
   (or avoid large non-uniform scale on rotated meshes) since the matrix is built as
   `translation * scaling * rotation_euler`.
-- Materials/textures: each `"glb"` entry is **flattened into one mesh**, and uses
-  `entry["material"]` if given (keys: `albedo`, `roughness`, `metallic`, `emission`),
-  otherwise `doc.meshes[0].material` (the first submesh's material factors). The CPU
-  ray-tracer uses material factors, not baseColor image textures — a model like
-  `Duck.glb` whose color comes from an image texture renders with its factor albedo.
-  `double_sided` on a `"glb"` entry is OR-ed from the GLB's own mesh flags (the
-  entry-level `"double_sided"` JSON override applies to `"shape"`/`"obj"` entries).
+- GLB primitives retain their own materials, vertex colors and embedded base color,
+  normal and emissive maps. The renderer uses repeating UVs with bilinear filtering.
+  A JSON material override replaces the imported materials. Set `indirect_diffuse`
+  to true in settings to enable one diffuse bounce and emissive mesh lighting.
+  Extra High enables both automatically. Multi-sample renders filter indirect light
+  using depth, surface normals and albedo. The CLI reports bounce ray counts.
 - Auto framing: in a `neon.render` document, if `"camera"` or `"lights"` are omitted, no
   auto-light/auto-frame is added by `load_render_scene` (only `render_scene_from_document`
   adds a default sun and auto-frames the camera), so specify camera and lights in

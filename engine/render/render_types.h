@@ -10,6 +10,7 @@
 #include "core/types.h"
 #include "serialization/json.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,11 +53,13 @@ struct Mesh {
 };
 
 // Metallic/roughness PBR material.
+struct GlbTexture;
 struct Material {
     math::Vec3 albedo{0.8f, 0.8f, 0.8f};
     f32 roughness = 0.5f;
     f32 metallic = 0.0f;
     math::Vec3 emission{0.0f, 0.0f, 0.0f};
+    std::shared_ptr<const GlbTexture> base_map, normal_map, emission_map;
 };
 
 // ---- Lighting ---------------------------------------------------------------

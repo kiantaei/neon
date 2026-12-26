@@ -53,26 +53,6 @@ math::Mat4 transform_from_json(const json::Value& value) {
     return transform;
 }
 
-// Average sRGB-weighted color of an image texture (used by CPU ray tracing when
-// a submesh's appearance comes from a baseColor texture rather than a factor).
-math::Vec3 texture_average_color(const GlbTexture& tex) {
-    if (!tex.valid()) return math::Vec3(1.0f, 1.0f, 1.0f);
-    double r = 0.0, g = 0.0, b = 0.0;
-    const usize n = static_cast<usize>(tex.width) * tex.height;
-    // Subsample very large images for speed while staying deterministic.
-    const usize stride = n > 65536 ? n / 65536 : 1;
-    usize count = 0;
-    for (usize i = 0; i < n; i += stride) {
-        r += tex.rgba[i * 4 + 0] / 255.0;
-        g += tex.rgba[i * 4 + 1] / 255.0;
-        b += tex.rgba[i * 4 + 2] / 255.0;
-        ++count;
-    }
-    if (!count) return math::Vec3(1.0f, 1.0f, 1.0f);
-    auto to_linear = [](double s) { return static_cast<f32>(std::pow(s, 2.2)); };
-    return math::Vec3(to_linear(r / count), to_linear(g / count), to_linear(b / count));
-}
-
 Material material_from_json(const json::Value& value) {
     Material material;
     if (!value.is_object()) return material;
@@ -294,7 +274,7 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
             // (car paint, glass, tires, headlights, neon) render with their own
             // materials instead of collapsing into the first submesh material.
             const math::Mat4 extra_transform = transform_from_json(entry["transform"]);
-            for (const auto& item : doc.meshes) {
+            for (auto& item : doc.meshes) {
                 Mesh sub;
                 sub.vertices = item.mesh.vertices;
                 sub.indices = item.mesh.indices;
@@ -303,8 +283,14 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
                                    (entry["double_sided"].is_bool() && entry["double_sided"].as_bool());
                 Material mat = entry.contains("material")
                     ? material_from_json(entry["material"]) : item.material;
-                if (!entry.contains("material") && item.base_color_texture.valid())
-                    mat.albedo = mat.albedo * texture_average_color(item.base_color_texture);
+                if (!entry.contains("material")) {
+                    if (item.base_color_texture.valid())
+                        mat.base_map = std::make_shared<GlbTexture>(std::move(item.base_color_texture));
+                    if (item.normal_texture.valid())
+                        mat.normal_map = std::make_shared<GlbTexture>(std::move(item.normal_texture));
+                    if (item.emissive_texture.valid())
+                        mat.emission_map = std::make_shared<GlbTexture>(std::move(item.emissive_texture));
+                }
                 scene.meshes.push_back(std::move(sub));
                 scene.materials.push_back(mat);
             }

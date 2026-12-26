@@ -10,6 +10,7 @@
 // No GPU is used; the telemetry reports the GPU probe status honestly.
 // =============================================================================
 #include "render/renderer.h"
+#include "render/glb_io.h"
 
 #include "render/png_writer.h"
 #include "core/math/transform.h"
@@ -73,6 +74,8 @@ Vec3 random_on_sphere(Rng& rng) {
 struct Tri {
     Vec3 p[3];
     Vec3 n[3];
+    math::Vec2 uv[3];
+    Vec3 tint[3];
     u32 material = 0;
     bool double_sided = false;
 };
@@ -108,6 +111,28 @@ struct Hit {
     Vec3 normal{0, 1, 0};
     Vec3 position{0, 0, 0};
 };
+
+// Repeat at UV seams and filter in linear light. Normal maps store linear data.
+Vec3 sample_map(const GlbTexture& map, math::Vec2 uv, bool srgb) {
+    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return {1, 1, 1};
+    const f32 x = (uv.x - std::floor(uv.x)) * map.width - 0.5f;
+    const f32 y = (uv.y - std::floor(uv.y)) * map.height - 0.5f;
+    const u32 left = static_cast<u32>(std::floor(x) + map.width) % map.width;
+    const u32 top = static_cast<u32>(std::floor(y) + map.height) % map.height;
+    const auto pixel = [&](u32 col, u32 row) {
+        const usize offset = (static_cast<usize>(row) * map.width + col) * 4;
+        Vec3 value;
+        for (int i = 0; i < 3; ++i) {
+            const f32 c = map.rgba[offset + i] / 255.0f;
+            value[i] = !srgb ? c : (c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f));
+        }
+        return value;
+    };
+    const u32 right = (left + 1) % map.width, bottom = (top + 1) % map.height;
+    const f32 u = x - std::floor(x);
+    return vlerp(vlerp(pixel(left, top), pixel(right, top), u),
+                 vlerp(pixel(left, bottom), pixel(right, bottom), u), y - std::floor(y));
+}
 
 struct Counters {
     std::atomic<usize> primary{0}, shadow{0}, bounce{0}, tri_tests{0};
@@ -153,6 +178,57 @@ struct Renderer::Impl {
     RenderSettings settings;
     usize mesh_count = 0;
     Counters counters;
+
+    struct Emitter {
+        u32 triangle;
+        double cumulative_area;
+    };
+    std::vector<Emitter> emitters;
+
+    void build_emitters() {
+        emitters.clear();
+        if (!settings.indirect_diffuse) return;
+        double total = 0;
+        for (u32 i = 0; i < tris.size(); ++i) {
+            const Tri& tri = tris[i];
+            const Vec3 emission = materials[tri.material].emission;
+            if (std::max({emission.x, emission.y, emission.z}) <= 0) continue;
+            const f32 area = math::cross(tri.p[1] - tri.p[0], tri.p[2] - tri.p[0]).length() * 0.5f;
+            if (!(area > 0) || !std::isfinite(area)) continue;
+            total += area;
+            emitters.push_back({i, total});
+        }
+    }
+
+    // Sample one point uniformly over the combined area of all luminous meshes.
+    Vec3 area_light(Vec3 p, Vec3 n, Rng& rng, usize& shadows, usize& tests) const {
+        const double area = emitters.back().cumulative_area;
+        const auto choice = std::lower_bound(emitters.begin(), emitters.end(), area * rng.uniform(),
+            [](const Emitter& entry, double sample) { return entry.cumulative_area < sample; });
+        const Tri& tri = tris[choice->triangle];
+        const f32 root = std::sqrt(rng.uniform());
+        const f32 a = 1 - root, b = root * rng.uniform(), c = root - b;
+        const Vec3 point = tri.p[0] * a + tri.p[1] * b + tri.p[2] * c;
+        const Vec3 origin = p + n * (4 * kEps);
+        const Vec3 delta = point - origin;
+        const f32 distance = delta.length();
+        if (distance <= 8 * kEps) return {};
+        const Vec3 direction = delta / distance;
+        const Vec3 face = math::cross(tri.p[1] - tri.p[0], tri.p[2] - tri.p[0]).normalized();
+        const f32 cosine = math::dot(n, direction) * std::fabs(math::dot(face, direction));
+        if (math::dot(n, direction) <= 0 || cosine <= 0) return {};
+        if (settings.ray_traced_shadows) {
+            ++shadows;
+            if (occluded(origin, direction, distance - 4 * kEps, tests)) return {};
+        }
+        const Material& material = materials[tri.material];
+        Vec3 emission = material.emission;
+        if (material.emission_map) {
+            const auto uv = tri.uv[0] * a + tri.uv[1] * b + tri.uv[2] * c;
+            emission = vmul(emission, sample_map(*material.emission_map, uv, true));
+        }
+        return emission * (static_cast<f32>(area) * cosine / (kPi * distance * distance));
+    }
 
     void build_bvh() {
         nodes.clear();
@@ -310,7 +386,7 @@ struct Renderer::Impl {
         return traverse<true>(o, d, hit, tests);
     }
 
-    Vec3 sky(const Vec3& d) const {
+    Vec3 sky(const Vec3& d, bool disk_visible) const {
         const RenderSettings& s = settings;
         if (d.y < 0.0f) {
             // Below the horizon: ground colour fading into the horizon haze.
@@ -318,7 +394,7 @@ struct Renderer::Impl {
         }
         const Vec3 base = vlerp(s.sky_horizon, s.sky_zenith, std::pow(clamp01(d.y), 0.6f));
         Vec3 result = base;
-        if (s.sun_disk_enabled) {
+        if (disk_visible && s.sun_disk_enabled) {
             for (const Light& l : lights) {
                 if (l.type != LightType::Directional) continue;
                 const f32 cosang = math::dot(d, -l.direction);
@@ -370,11 +446,18 @@ struct Renderer::Impl {
         return static_cast<f32>(lit) / static_cast<f32>(samples);
     }
 
+    struct Lighting {
+        Vec3 indirect;
+        Vec3 normal;
+        Vec3 albedo;
+        f32 depth = 0;
+    };
+
     Vec3 trace(const Vec3& o, const Vec3& d, u32 depth, Rng& rng, usize& bounces,
-               usize& shadow_rays, usize& tests) const {
+               usize& shadow_rays, usize& tests, bool diffuse = false, Lighting* layer = nullptr) const {
         Hit hit;
         if (!closest_hit(o, d, hit, tests)) {
-            return sky(d);
+            return sky(d, !diffuse);
         }
         const Tri& tri = tris[hit.tri];
         const Material& mat = materials[std::min<usize>(tri.material, materials.size() - 1)];
@@ -386,21 +469,59 @@ struct Renderer::Impl {
             }
             n = -n;
         }
+        const f32 w = 1.0f - hit.b1 - hit.b2;
+        const auto uv = tri.uv[0] * w + tri.uv[1] * hit.b1 + tri.uv[2] * hit.b2;
+        Vec3 albedo = vmul(mat.albedo, tri.tint[0] * w + tri.tint[1] * hit.b1 + tri.tint[2] * hit.b2);
+        if (mat.base_map) albedo = vmul(albedo, sample_map(*mat.base_map, uv, true));
+        if (mat.normal_map) {
+            const auto a = tri.uv[1] - tri.uv[0], b = tri.uv[2] - tri.uv[0];
+            const f32 det = a.x * b.y - a.y * b.x;
+            if (std::fabs(det) > 1e-8f) {
+                const Vec3 edge = ((tri.p[1] - tri.p[0]) * b.y - (tri.p[2] - tri.p[0]) * a.y) / det;
+                const Vec3 tangent = (edge - n * math::dot(n, edge)).normalized();
+                const Vec3 bitangent = math::cross(n, tangent) * ((det < 0) != backface ? -1.0f : 1.0f);
+                const Vec3 local = sample_map(*mat.normal_map, uv, false) * 2.0f - Vec3{1,1,1};
+                const Vec3 mapped = (tangent * local.x + bitangent * local.y + n * local.z).normalized();
+                if (math::dot(mapped, n) > 0 && math::dot(mapped, d) < 0) n = mapped;
+            }
+        }
         const Vec3 p = hit.position;
         const Vec3 v = -d;
         const f32 rough = std::clamp(mat.roughness, 0.045f, 1.0f);
         const f32 metal = clamp01(mat.metallic);
-        const Vec3 f0 = vlerp(Vec3{0.04f, 0.04f, 0.04f}, mat.albedo, metal);
-        const Vec3 diffuse_color = mat.albedo * (1.0f - metal);
+        const Vec3 f0 = vlerp(Vec3{0.04f, 0.04f, 0.04f}, albedo, metal);
+        const Vec3 diffuse_color = albedo * (1.0f - metal);
         const f32 n_dot_v = std::max(math::dot(n, v), 1e-4f);
         const f32 alpha = rough * rough;
 
-        Vec3 color = mat.emission;
+        Vec3 color = diffuse ? Vec3{} : mat.emission;
+        if (mat.emission_map) color = vmul(color, sample_map(*mat.emission_map, uv, true));
+
+        // Direct emission is sampled separately from the diffuse bounce.
+        if (!diffuse && !emitters.empty() && metal < 1.0f)
+            color += vmul(diffuse_color, area_light(p, n, rng, shadow_rays, tests));
 
         // Ambient: hemisphere sky irradiance approximation.
         const Vec3 sky_avg = vlerp(settings.sky_horizon, settings.sky_zenith, 0.5f);
         const Vec3 ambient = vlerp(settings.ground_color, sky_avg, n.y * 0.5f + 0.5f);
-        color += vmul(ambient, diffuse_color) * 0.35f;
+        if (settings.indirect_diffuse && depth == 0 && metal < 1.0f) {
+            // Adding a uniform sphere direction to the normal samples a cosine hemisphere.
+            const Vec3 direction = (n + random_on_sphere(rng)).normalized();
+            ++bounces;
+            const Vec3 incoming = trace(p + n * (4 * kEps), direction, 1, rng,
+                                        bounces, shadow_rays, tests, true);
+            const Vec3 bounced = vmul(incoming, diffuse_color);
+            if (layer) {
+                layer->indirect += bounced;
+                layer->depth = hit.t;
+                layer->normal = n;
+                layer->albedo = albedo;
+            } else {
+                color += bounced;
+            }
+        } else if (!settings.indirect_diffuse) {
+            color += vmul(ambient, diffuse_color) * 0.35f;
+        }
 
         for (const Light& light : lights) {
             Vec3 l_dir;
@@ -425,12 +546,12 @@ struct Renderer::Impl {
             const Vec3 F = f0 + (Vec3{1, 1, 1} - f0) * std::pow(1.0f - vh, 5.0f);
             const Vec3 specular = F * (D * G / (4.0f * n_dot_l * n_dot_v + 1e-5f));
             const Vec3 kd = (Vec3{1, 1, 1} - F) * (1.0f - metal);
-            color += vmul(kd, diffuse_color) * (1.0f / kPi) * radiance * n_dot_l;
+            color += vmul(kd, albedo) * (1.0f / kPi) * radiance * n_dot_l;
             color += vmul(specular, radiance) * n_dot_l;
         }
 
         // Mirror-like reflection bounces for glossy or metallic surfaces.
-        if (depth < settings.max_bounces && (metal > 0.2f || rough < 0.35f)) {
+        if (!diffuse && depth < settings.max_bounces && (metal > 0.2f || rough < 0.35f)) {
             const Vec3 rd = reflect_dir(d, n).normalized();
             ++bounces;
             const Vec3 reflected = trace(p + n * kEps * 4.0f, rd, depth + 1, rng,
@@ -440,7 +561,7 @@ struct Renderer::Impl {
             color += vmul(reflected, fresnel) * gloss;
         }
 
-        if (settings.fog_density > 0.0f) {
+        if (!diffuse && settings.fog_density > 0.0f) {
             const f32 fog = std::exp(-settings.fog_density * hit.t);
             color = vlerp(settings.fog_color, color, fog);
         }
@@ -493,11 +614,17 @@ void Renderer::prepare(const RenderScene& scene) {
             Tri t;
             t.p[0] = wp[a]; t.p[1] = wp[b]; t.p[2] = wp[c];
             t.n[0] = wn[a]; t.n[1] = wn[b]; t.n[2] = wn[c];
+            const u32 indices[] = {a, b, c};
+            for (int j = 0; j < 3; ++j) {
+                t.uv[j] = mesh.vertices[indices[j]].uv;
+                t.tint[j] = mesh.vertices[indices[j]].color;
+            }
             t.material = static_cast<u32>(std::min(m, im.materials.size() - 1));
             t.double_sided = mesh.double_sided;
             im.tris.push_back(t);
         }
     }
+    im.build_emitters();
     im.build_bvh();
     telemetry_.meshes = im.mesh_count;
     telemetry_.triangles = im.tris.size();
@@ -527,12 +654,27 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     const u32 spp = std::max<u32>(1, s.samples_per_pixel);
 
     std::vector<f32> lum(static_cast<usize>(fb.width) * fb.height, 0.0f);
+    const bool filter = s.indirect_diffuse && spp > 1;
+    std::vector<Impl::Lighting> layers(filter ? lum.size() : 0);
+    std::vector<Vec3> direct(filter ? lum.size() : 0);
     std::atomic<u32> next_row{0};
     unsigned hw = std::thread::hardware_concurrency();
     u32 workers = s.worker_threads > 0 ? s.worker_threads : std::max(1u, hw);
     workers = std::min<u32>(workers, fb.height);
 
     const auto t0 = std::chrono::steady_clock::now();
+    auto write_pixel = [&](usize idx, Vec3 c) {
+        const Vec3 mapped = im.tonemap(c);
+        auto to8 = [](f32 value) {
+            const f32 srgb = std::pow(clamp01(value), 1.0f / 2.2f);
+            return static_cast<u8>(std::lround(srgb * 255.0f));
+        };
+        fb.pixels[idx * 4 + 0] = to8(mapped.x);
+        fb.pixels[idx * 4 + 1] = to8(mapped.y);
+        fb.pixels[idx * 4 + 2] = to8(mapped.z);
+        fb.pixels[idx * 4 + 3] = 255;
+        lum[idx] = 0.2126f * mapped.x + 0.7152f * mapped.y + 0.0722f * mapped.z;
+    };
     auto worker = [&]() {
         usize primary = 0, shadows = 0, bounces = 0, tests = 0;
         for (;;) {
@@ -541,6 +683,7 @@ Framebuffer Renderer::render(const RenderScene& scene) {
             for (u32 x = 0; x < fb.width; ++x) {
                 Rng rng(y * fb.width + x + 1);
                 Vec3 accum{0, 0, 0};
+                const usize idx = static_cast<usize>(y) * fb.width + x;
                 for (u32 sIdx = 0; sIdx < spp; ++sIdx) {
                     const f32 jx = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
                     const f32 jy = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
@@ -550,20 +693,16 @@ Framebuffer Renderer::render(const RenderScene& scene) {
                     const f32 v = (1.0f - 2.0f * py) * tan_half;
                     const Vec3 dir = (forward + right * u + up * v).normalized();
                     ++primary;
-                    accum += im.trace(im.camera.position, dir, 0, rng, bounces, shadows, tests);
+                    accum += im.trace(im.camera.position, dir, 0, rng, bounces, shadows, tests, false,
+                                      filter ? &layers[idx] : nullptr);
                 }
                 Vec3 c = accum * (1.0f / static_cast<f32>(spp));
-                const Vec3 mapped = im.tonemap(c);
-                const usize idx = (static_cast<usize>(y) * fb.width + x);
-                auto to8 = [](f32 value) {
-                    const f32 srgb = std::pow(clamp01(value), 1.0f / 2.2f);
-                    return static_cast<u8>(std::lround(srgb * 255.0f));
-                };
-                fb.pixels[idx * 4 + 0] = to8(mapped.x);
-                fb.pixels[idx * 4 + 1] = to8(mapped.y);
-                fb.pixels[idx * 4 + 2] = to8(mapped.z);
-                fb.pixels[idx * 4 + 3] = 255;
-                lum[idx] = 0.2126f * mapped.x + 0.7152f * mapped.y + 0.0722f * mapped.z;
+                if (filter) {
+                    direct[idx] = c;
+                    layers[idx].indirect *= 1.0f / static_cast<f32>(spp);
+                    continue;
+                }
+                write_pixel(idx, c);
             }
         }
         im.counters.primary += primary;
@@ -576,6 +715,35 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     for (u32 i = 1; i < workers; ++i) pool.emplace_back(worker);
     worker();
     for (auto& t : pool) t.join();
+    // Filter only bounced light. Reject neighbours across silhouettes and material edges.
+    if (filter) {
+        for (u32 y = 0; y < fb.height; ++y) {
+            for (u32 x = 0; x < fb.width; ++x) {
+                const usize idx = static_cast<usize>(y) * fb.width + x;
+                const auto& center = layers[idx];
+                Vec3 sum = center.indirect;
+                f32 weight = 1.0f;
+                if (center.depth > 0) {
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            if (!dx && !dy) continue;
+                            const u32 row = y + dy, col = x + dx;
+                            if (row >= fb.height || col >= fb.width) continue;
+                            const auto& other = layers[static_cast<usize>(row) * fb.width + col];
+                            if (std::fabs(other.depth - center.depth) > center.depth * 0.025f ||
+                                math::dot(other.normal, center.normal) < 0.94f ||
+                                (other.albedo - center.albedo).length() > 0.12f) continue;
+                            const f32 factor = 1.0f / (1.0f + dx * dx + dy * dy);
+                            sum += other.indirect * factor;
+                            weight += factor;
+                        }
+                    }
+                }
+                const f32 fog = std::exp(-s.fog_density * center.depth);
+                write_pixel(idx, direct[idx] + sum * (fog / weight));
+            }
+        }
+    }
     const auto t1 = std::chrono::steady_clock::now();
 
     telemetry_.backend = "cpu-raytracer";
