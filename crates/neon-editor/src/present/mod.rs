@@ -410,6 +410,7 @@ pub struct ViewportRing {
     slots: [Option<Stamp>; RING_SLOTS],
     published: u64,
     consumed: u64,
+    dropped: u64,
     next_slot: usize,
     frame_time: f32,
     scale: f32,
@@ -429,6 +430,7 @@ impl ViewportRing {
             slots: [None; RING_SLOTS],
             published: 0,
             consumed: 0,
+            dropped: 0,
             next_slot: 0,
             frame_time: 0.0,
             scale: 1.0,
@@ -455,17 +457,27 @@ impl ViewportRing {
     }
 
     /// The newest frame not yet composited, marked consumed.
+    ///
+    /// Every frame published since the last acquire but superseded by the newest
+    /// one counts as dropped: the compositor never showed it, and pretending
+    /// otherwise hides exactly the stall the ring exists to make visible.
     pub fn acquire(&mut self) -> Option<Stamp> {
         let newest = self.latest()?;
         if newest.frame <= self.consumed {
             return None;
         }
+        self.dropped += (newest.frame - self.consumed - 1).min(self.published);
         self.consumed = newest.frame;
         Some(newest)
     }
 
-    /// Frames the engine has produced that were never composited.
+    /// Frames the engine produced that the compositor never showed.
     pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Frames published but not yet composited.
+    pub fn pending(&self) -> u64 {
         self.published.saturating_sub(self.consumed)
     }
 
@@ -642,6 +654,7 @@ mod tests {
         let newest = ring.acquire().expect("newest frame");
         assert_eq!(newest.frame, 3);
         assert_eq!(ring.dropped(), 1);
+        assert_eq!(ring.pending(), 0);
         assert_eq!(ring.acquire(), None);
     }
 
