@@ -41,7 +41,7 @@ pre,textarea { margin:0; font:14px/22px 'JetBrains Mono',Consolas,monospace; tab
 #view,#preview { display:block; width:100%; height:100%; touch-action:none }
 #preview { object-fit:contain }
 #debug { background:var(--panel); padding:8px 12px; border-radius:6px; color:var(--fg) }
-#telemetry { font:12px monospace; margin-top:5px }
+#telemetry { white-space:pre-line; font:12px/1.6 monospace; margin-top:6px; font-variant-numeric:tabular-nums }
 #inspector>button { flex-shrink:0 }
 .overlay { position:absolute; bottom:10px; left:12px; color:var(--muted); font-size:12px }
 #console { height:26%; border-top:1px solid var(--line); display:flex; flex-direction:column }

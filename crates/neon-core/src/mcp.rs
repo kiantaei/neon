@@ -495,8 +495,7 @@ impl McpServer {
                 document.render_preview(settings)
             }
             None => {
-                let runtime =
-                    crate::game::Runtime::starter(crate::game::GameConfig::named("preview"));
+                let runtime = crate::game::Runtime::from_project(self.project.root())?;
                 runtime.render(&runtime.chase_camera(), settings)
             }
         };

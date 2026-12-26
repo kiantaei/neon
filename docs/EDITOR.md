@@ -44,7 +44,19 @@ Press **F7** to save and build. The Problems panel shows compiler errors and war
 
 Press **F5** to build and play. The NEON Studio simulation uses the active model as the player. The game code runs in a separate process during play. Use only trusted source files. F5 pauses or resumes a session, and Esc stops it. Stop and press F5 again to rebuild after editing.
 
+## Custom courses and physics
+
+Open [Sky Steps](../samples/SkySteps) as a project or copy its `level.neon.json` beside your game's `game.neon.json`. Without a course file, Play uses the original arena. The MCP game preview also reads this course when no model path is specified.
+
+Each position is an XYZ array. Y points up. The spawn is the player's center, 0.9 units above the floor. Blocks use their center and full size. The engine accepts up to 256 blocks and 256 pickups. An empty pickup list lets you practice until the timer runs out. Restart resets the course. Stop and press F5 to load file changes.
+
+The controller caps diagonal movement at the configured speed. Jump up to 90 ms after leaving an edge or press Space up to 120 ms before landing to queue a jump.
+
+Select ¼, ½ or normal speed in the Studio inspector. Pause with F5 and press F10 to simulate 1/60 second, including one native game callback when attached. Hold a movement key while stepping to inspect velocity and ground contact. Stepping uses the same interval at all playback speeds.
+
 ## PNG rendering
+
+The CPU renderer uses a bounding volume hierarchy that groups nearby triangles and visits nearer geometry first. Both presets use it automatically. The CLI JSON in the IDE console includes `bvh_nodes` and `ray_triangle_tests` for profiling.
 
 Open a renderable scene such as `assets/Showcase.scene.json`. Choose Render PNG or press Ctrl+Shift+R. The editor saves pending scene changes and runs the engine CLI. The PNG is written next to the scene.
 

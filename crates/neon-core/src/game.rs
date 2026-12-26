@@ -229,6 +229,9 @@ pub struct Runtime {
     pub input: Input,
     /// Ticks simulated so far.
     pub ticks: u32,
+    spawn: Vec3,
+    jump_buffer: f32,
+    grace: f32,
 }
 
 impl Runtime {
@@ -264,7 +267,66 @@ impl Runtime {
             status: Status::Running,
             input: Input::default(),
             ticks: 0,
+            spawn: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
+            jump_buffer: 0.0,
+            grace: 0.0,
         }
+    }
+
+    /// Load the optional project course. Coordinates refer to body centres.
+    pub fn from_project(root: &Path) -> Result<Self, String> {
+        let config = root.join("game.neon.json");
+        let mut game = Self::starter(if config.try_exists().map_err(|e| e.to_string())? {
+            GameConfig::load(config)?
+        } else {
+            GameConfig::default()
+        });
+        let path = root.join("level.neon.json");
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            Json::parse(&text).map_err(|e| e.to_string())
+                .and_then(|level| game.load_course(&level))
+                .map_err(|e| format!("level.neon.json: {e}"))?;
+        }
+        Ok(game)
+    }
+
+    fn load_course(&mut self, level: &Json) -> Result<(), String> {
+        fn point(value: Option<&Json>, label: &str) -> Result<Vec3, String> {
+            let error = || format!("{label} needs [x, y, z] within ±1000");
+            let xyz = value.and_then(Json::as_array).filter(|a| a.len() == 3).ok_or_else(error)?;
+            let component = |i: usize| xyz[i].as_f32().filter(|n| n.abs() <= 1000.0).ok_or_else(error);
+            Ok(Vec3::new(component(0)?, component(1)?, component(2)?))
+        }
+        let list = |key: &str| level.get(key).and_then(Json::as_array)
+            .filter(|a| a.len() <= 256).ok_or_else(|| format!("{key} needs an array of up to 256 items"));
+        let spawn = point(level.get("spawn"), "spawn")?;
+        if spawn.y < PLAYER_HALF.y {
+            return Err("spawn height must be at least 0.9".into());
+        }
+        let mut blocks = Vec::new();
+        for (i, item) in list("blocks")?.iter().enumerate() {
+            let center = point(item.get("center"), &format!("blocks[{i}].center"))?;
+            let size = point(item.get("size"), &format!("blocks[{i}].size"))?;
+            if size.x.min(size.y).min(size.z) <= 0.0 {
+                return Err(format!("blocks[{i}].size must be positive"));
+            }
+            let block = Block::new(center, Vec3::new(size.x * 0.5, size.y * 0.5, size.z * 0.5));
+            if block.overlaps(spawn, PLAYER_HALF) {
+                return Err(format!("spawn intersects blocks[{i}]"));
+            }
+            blocks.push(block);
+        }
+        let mut pickups = Vec::new();
+        for (i, item) in list("pickups")?.iter().enumerate() {
+            let position = point(Some(item), &format!("pickups[{i}]"))?;
+            pickups.push(Pickup { position, taken: false });
+        }
+        self.blocks = blocks;
+        self.pickups = pickups;
+        self.spawn = spawn;
+        self.restart();
+        Ok(())
     }
 
     /// Total number of collectibles.
@@ -283,11 +345,15 @@ impl Runtime {
         }
         let input = self.input.clamped();
         self.input.jump = false;
+        if input.jump {
+            self.jump_buffer = 0.12;
+        }
 
         let steps = ((dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 24);
         let step = dt / steps as f32;
         for _ in 0..steps {
             self.step(input, step);
+            if self.status.is_over() { break; }
         }
         self.elapsed += dt;
         self.ticks += 1;
@@ -303,14 +369,22 @@ impl Runtime {
             self.velocity.x *= damping;
             self.velocity.z *= damping;
         } else {
-            self.velocity.x = input.strafe * self.config.speed;
-            self.velocity.z = -input.forward * self.config.speed;
+            let speed = self.config.speed / input.strafe.hypot(input.forward).max(1.0);
+            self.velocity.x = input.strafe * speed;
+            self.velocity.z = -input.forward * speed;
         }
 
-        if input.jump && self.on_ground {
+        if self.on_ground {
+            self.grace = 0.09;
+        }
+        if self.jump_buffer > 0.0 && self.grace > 0.0 {
+            self.jump_buffer = 0.0;
+            self.grace = 0.0;
             self.velocity.y = self.config.jump;
             self.on_ground = false;
         }
+        self.grace = (self.grace - dt).max(0.0);
+        self.jump_buffer = (self.jump_buffer - dt).max(0.0);
         self.velocity.y -= self.config.gravity * dt;
 
         // Move and resolve one axis at a time so sliding along a wall works.
@@ -403,7 +477,19 @@ impl Runtime {
 
     /// Restarts the level.
     pub fn restart(&mut self) {
-        *self = Self::starter(self.config.clone());
+        self.position = self.spawn;
+        self.velocity = Vec3::new(0.0, 0.0, 0.0);
+        self.on_ground = self.position.y == PLAYER_HALF.y;
+        for pickup in &mut self.pickups {
+            pickup.taken = false;
+        }
+        self.score = 0;
+        self.elapsed = 0.0;
+        self.status = Status::Running;
+        self.input = Input::default();
+        self.ticks = 0;
+        self.jump_buffer = 0.0;
+        self.grace = 0.0;
     }
 
     /// One-line HUD text for the IDE status bar.
@@ -711,6 +797,64 @@ pub fn load_config(directory: impl AsRef<Path>) -> Result<GameConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_steps_can_be_completed_with_the_default_controller() {
+        let mut game = Runtime::starter(GameConfig::default());
+        let level = Json::parse(include_str!("../../../samples/SkySteps/level.neon.json")).unwrap();
+        game.load_course(&level).unwrap();
+        game.input.forward = 1.0;
+        for frame in 0..130 {
+            game.input.jump = matches!(frame, 8 | 48 | 88);
+            game.update(1.0 / 60.0);
+        }
+        assert_eq!(game.status, Status::Won);
+        game.restart();
+        assert_eq!(game.position.z, 6.0);
+        assert!(game.pickups.iter().all(|p| !p.taken));
+    }
+
+    #[test]
+    fn course_checks_dimensions_and_spawn() {
+        let mut game = Runtime::starter(GameConfig::default());
+        let course = r#"{"spawn":[0,0.9,0],"blocks":[{"center":[0,1,0],"size":[2,2,2]}],"pickups":[]}"#;
+        assert!(game.load_course(&Json::parse(course).unwrap()).unwrap_err().contains("intersects"));
+        let invalid = course.replace("[2,2,2]", "[2,0,2]");
+        assert!(game.load_course(&Json::parse(&invalid).unwrap()).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn diagonal_movement_and_jump_buffer() {
+        let mut game = Runtime::starter(GameConfig::default());
+        game.input.forward = 1.0;
+        game.input.strafe = 1.0;
+        game.update(0.02);
+        assert!((game.velocity.x.hypot(game.velocity.z) - game.config.speed).abs() < 0.001);
+        game.position.y = 1.0;
+        game.on_ground = false;
+        game.grace = 0.0;
+        game.velocity.y = -4.0;
+        game.input.jump = true;
+        game.update(0.06);
+        assert!(game.velocity.y > 0.0);
+        game.input.jump = true;
+        let before = game.velocity.y;
+        game.update(0.02);
+        assert!(game.velocity.y < before);
+    }
+
+    #[test]
+    fn jump_just_after_walking_off_a_platform() {
+        let mut game = Runtime::starter(GameConfig::default());
+        game.position = Vec3::new(0.0, 3.9, -6.0);
+        game.update(0.02);
+        game.position.x = 2.0;
+        game.update(0.04);
+        assert!(!game.on_ground);
+        game.input.jump = true;
+        game.update(0.02);
+        assert!(game.velocity.y > 0.0);
+    }
 
     #[test]
     fn gravity_pulls_the_player_to_the_ground() {

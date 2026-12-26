@@ -424,8 +424,8 @@ async fn build_game(state: Editor<'_>, play: bool) -> Result<String, String> {
     let (report, script) = result.map_err(|e| e.to_string())??;
     if let Some(script) = script {
         ws.studio.stop();
+        ws.studio.play()?;
         ws.studio.script = Some(script);
-        ws.studio.play();
     }
     Ok(report.to_compact_string())
 }
@@ -440,11 +440,16 @@ fn studio(
 ) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
-    if studio.game.is_some() && !matches!(action.as_str(), "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
+    if studio.game.is_some() && !matches!(action.as_str(), "step" | "rate" | "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
         return Err("Stop playback to edit the model".into());
     }
+    if matches!(action.as_str(), "play" | "step" | "restart") && studio.script_error.is_some() {
+        return Err("Stop the failed game and rebuild with F5".into());
+    }
     match action.as_str() {
-        "play" => studio.play(),
+        "play" => studio.play()?,
+        "step" => studio.step_frame()?,
+        "rate" if [0.25, 0.5, 1.0].contains(&value) => studio.time_scale = value,
         "pause" => studio.pause(),
         "stop" => studio.stop(),
         "restart" => studio.restart(),
@@ -475,6 +480,7 @@ fn studio(
         ("nodes", Json::Array(nodes)),
         ("selected", Json::number(studio.selected as f64)),
         ("status", studio.status.clone().into()),
+        ("rate", Json::number(studio.time_scale as f64)),
         ("playing", Json::Bool(studio.is_playing())),
         ("session", Json::Bool(studio.game.is_some())),
         ("text", studio.model.to_json().to_pretty_string().into()),
@@ -485,7 +491,7 @@ fn studio(
 #[tauri::command]
 fn game_input(state: Editor, forward: f32, strafe: f32, jump: bool) {
     let mut ws = state.lock().unwrap();
-    if ws.studio.is_playing() {
+    if ws.studio.game.is_some() {
         ws.studio.set_input(neon_core::game::Input { forward, strafe, jump });
     }
 }
@@ -499,13 +505,13 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     settings.shadows = studio.game.is_none();
     let mut pixels = studio.render_frame(settings).pixels;
     if let Some(game) = &studio.game {
-        let debug = if !studio.is_playing() && !game.status.is_over() {
-            studio.status.clone()
-        } else {
-            format!("{} · XYZ {:.2} {:.2} {:.2} · speed {:.1} · tick {}", game.hud(),
-                game.position.x, game.position.y, game.position.z, game.config.speed, game.ticks)
-        };
-        pixels.extend_from_slice(debug.as_bytes());
+        let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
+        let debug = format!("{state}{} · tick {} · {}×\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
+            game.hud(), game.ticks, studio.time_scale,
+            game.position.x, game.position.y, game.position.z,
+            game.velocity.x, game.velocity.y, game.velocity.z,
+            if game.on_ground { "grounded" } else { "airborne" });
+        pixels.extend_from_slice(studio.script_error.as_deref().unwrap_or(&debug).as_bytes());
     }
     Ok(tauri::ipc::Response::new(pixels))
 }

@@ -1042,6 +1042,8 @@ int render_command(const std::vector<std::string>& args) {
         root["triangles"] = json::Value(static_cast<double>(t.triangles));
         root["lights"] = json::Value(static_cast<double>(t.lights));
         root["primary_rays"] = json::Value(static_cast<double>(t.primary_rays));
+        root["ray_triangle_tests"] = json::Value(static_cast<double>(t.ray_triangle_tests));
+        root["bvh_nodes"] = json::Value(static_cast<double>(t.bvh_nodes));
         root["shadow_rays"] = json::Value(static_cast<double>(t.shadow_rays));
         root["render_time_ms"] = json::Value(t.render_time_ms);
         root["backend"] = json::Value(t.backend);

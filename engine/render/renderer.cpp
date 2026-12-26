@@ -2,7 +2,7 @@
 // NEON Engine - CPU ray tracer (see renderer.h).
 //
 // Pipeline: triangles are transformed to world space once in prepare(), then
-// a median-split BVH accelerates closest-hit and any-hit (shadow) queries.
+// a binned surface-area heuristic BVH accelerates closest-hit and any-hit (shadow) queries.
 // Shading is metallic/roughness PBR (GGX specular + Lambert diffuse) with
 // ray-traced soft shadows from directional, point and sphere lights, mirror
 // style reflection bounces, a procedural sky with a sun disk, exponential fog
@@ -84,6 +84,23 @@ struct BvhNode {
     u32 right = 0;   // inner: right child index
 };
 
+struct Bin {
+    Vec3 lo{kInf, kInf, kInf}, hi{-kInf, -kInf, -kInf};
+    u32 count = 0;
+
+    void merge(const Bin& other) {
+        lo = vmin(lo, other.lo);
+        hi = vmax(hi, other.hi);
+        count += other.count;
+    }
+
+    f32 cost() const {
+        if (!count) return 0.0f;
+        const Vec3 d = hi - lo;
+        return static_cast<f32>(count) * (d.x * d.y + d.y * d.z + d.z * d.x);
+    }
+};
+
 struct Hit {
     f32 t = kInf;
     u32 tri = 0;
@@ -147,7 +164,7 @@ struct Renderer::Impl {
         build_node(0, 0, static_cast<u32>(tris.size()));
     }
 
-    void build_node(u32 node_index, u32 begin, u32 end) {
+    void build_node(u32 node_index, u32 begin, u32 end, u32 depth = 0) {
         Vec3 lo{kInf, kInf, kInf}, hi{-kInf, -kInf, -kInf};
         Vec3 clo{kInf, kInf, kInf}, chi{-kInf, -kInf, -kInf};
         for (u32 i = begin; i < end; ++i) {
@@ -166,42 +183,97 @@ struct Renderer::Impl {
         }
         const Vec3 ext = chi - clo;
         const int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : (ext.y >= ext.z ? 1 : 2);
-        const u32 mid = begin + n / 2;
-        std::nth_element(order.begin() + begin, order.begin() + mid, order.begin() + end,
-                         [&](u32 a, u32 b) {
-                             const Vec3 ca = (tris[a].p[0] + tris[a].p[1] + tris[a].p[2]);
-                             const Vec3 cb = (tris[b].p[0] + tris[b].p[1] + tris[b].p[2]);
-                             return ca[axis] < cb[axis];
-                         });
+        // Bound skewed splits to 28 levels. Median splits then need at most
+        // 30 more levels for 32-bit triangle counts and four-triangle leaves.
+        constexpr int bins = 12;
+        auto bucket = [&](u32 id, int dim) {
+            const Tri& t = tris[id];
+            const f32 c = (t.p[0][dim] + t.p[1][dim] + t.p[2][dim]) * (1.0f / 3.0f);
+            const f32 u = (c - clo[dim]) / ext[dim];
+            return static_cast<int>(std::min(static_cast<f32>(bins - 1), std::max(0.0f, u * bins)));
+        };
+        f32 best = kInf;
+        int split = -1, dim = axis;
+        if (depth < 28 && n > 8) {
+            for (int a = 0; a < 3; ++a) {
+                if (!(ext[a] > 1e-8f)) continue;
+                Bin groups[bins], suffix[bins];
+                for (u32 i = begin; i < end; ++i) {
+                    Bin& group = groups[bucket(order[i], a)];
+                    for (const Vec3& p : tris[order[i]].p) {
+                        group.lo = vmin(group.lo, p);
+                        group.hi = vmax(group.hi, p);
+                    }
+                    ++group.count;
+                }
+                Bin right;
+                for (int j = bins - 1; j > 0; --j) {
+                    right.merge(groups[j]);
+                    suffix[j] = right;
+                }
+                Bin left;
+                for (int j = 1; j < bins; ++j) {
+                    left.merge(groups[j - 1]);
+                    if (!left.count || !suffix[j].count) continue;
+                    const f32 cost = left.cost() + suffix[j].cost();
+                    if (cost < best) {
+                        best = cost;
+                        dim = a;
+                        split = j;
+                    }
+                }
+            }
+        }
+        u32 mid = begin;
+        if (split >= 0) {
+            auto pivot = std::partition(order.begin() + begin, order.begin() + end,
+                                        [&](u32 id) { return bucket(id, dim) < split; });
+            mid = static_cast<u32>(pivot - order.begin());
+        }
+        if (mid == begin || mid == end) {
+            mid = begin + n / 2;
+            std::nth_element(order.begin() + begin, order.begin() + mid, order.begin() + end,
+                             [&](u32 a, u32 b) {
+                                 const Vec3 ca = tris[a].p[0] + tris[a].p[1] + tris[a].p[2];
+                                 const Vec3 cb = tris[b].p[0] + tris[b].p[1] + tris[b].p[2];
+                                 return ca[axis] < cb[axis];
+                             });
+        }
         const u32 left = static_cast<u32>(nodes.size());
         nodes.emplace_back();
         nodes.emplace_back();
         nodes[node_index].first = left;
         nodes[node_index].count = 0;
         nodes[node_index].right = left + 1;
-        build_node(left, begin, mid);
-        build_node(left + 1, mid, end);
+        build_node(left, begin, mid, depth + 1);
+        build_node(left + 1, mid, end, depth + 1);
     }
 
-    bool closest_hit(const Vec3& o, const Vec3& d, Hit& hit, usize& tests) const {
+    template<bool shadow>
+    bool traverse(const Vec3& o, const Vec3& d, Hit& hit, usize& tests) const {
         if (nodes.empty()) return false;
         const Vec3 inv{1.0f / (std::fabs(d.x) > 1e-12f ? d.x : 1e-12f),
                        1.0f / (std::fabs(d.y) > 1e-12f ? d.y : 1e-12f),
                        1.0f / (std::fabs(d.z) > 1e-12f ? d.z : 1e-12f)};
-        u32 stack[64];
+        struct Entry { u32 index; f32 distance; };
+        Entry stack[64];
         int sp = 0;
-        stack[sp++] = 0;
+        const f32 root = slab_hit(nodes[0], o, inv, hit.t);
+        if (root == kInf) return false;
+        stack[sp++] = {0, root};
         bool found = false;
         while (sp > 0) {
-            const BvhNode& node = nodes[stack[--sp]];
-            if (slab_hit(node, o, inv, hit.t) == kInf) continue;
+            const Entry entry = stack[--sp];
+            if (entry.distance > hit.t) continue;
+            const BvhNode& node = nodes[entry.index];
             if (node.count > 0) {
                 for (u32 i = 0; i < node.count; ++i) {
                     const u32 ti = order[node.first + i];
                     ++tests;
                     f32 u = 0, v = 0;
                     const f32 t = intersect_tri(tris[ti], o, d, u, v);
-                    if (t < hit.t) {
+                    if (t < hit.t || (found && t == hit.t && ti < hit.tri)) {
+                        if constexpr (shadow) return true;
                         hit.t = t;
                         hit.tri = ti;
                         hit.b1 = u;
@@ -209,11 +281,20 @@ struct Renderer::Impl {
                         found = true;
                     }
                 }
-            } else if (sp < 62) {
-                stack[sp++] = node.right;
-                stack[sp++] = node.first;
+            } else {
+                // Visit the nearer child first and reuse both box tests.
+                Entry a{node.first, slab_hit(nodes[node.first], o, inv, hit.t)};
+                Entry b{node.right, slab_hit(nodes[node.right], o, inv, hit.t)};
+                if (b.distance < a.distance) std::swap(a, b);
+                if (b.distance != kInf) stack[sp++] = b;
+                if (a.distance != kInf) stack[sp++] = a;
             }
         }
+        return found;
+    }
+
+    bool closest_hit(const Vec3& o, const Vec3& d, Hit& hit, usize& tests) const {
+        const bool found = traverse<false>(o, d, hit, tests);
         if (found) {
             const Tri& t = tris[hit.tri];
             const f32 w = 1.0f - hit.b1 - hit.b2;
@@ -224,28 +305,9 @@ struct Renderer::Impl {
     }
 
     bool occluded(const Vec3& o, const Vec3& d, f32 max_t, usize& tests) const {
-        if (nodes.empty()) return false;
-        const Vec3 inv{1.0f / (std::fabs(d.x) > 1e-12f ? d.x : 1e-12f),
-                       1.0f / (std::fabs(d.y) > 1e-12f ? d.y : 1e-12f),
-                       1.0f / (std::fabs(d.z) > 1e-12f ? d.z : 1e-12f)};
-        u32 stack[64];
-        int sp = 0;
-        stack[sp++] = 0;
-        while (sp > 0) {
-            const BvhNode& node = nodes[stack[--sp]];
-            if (slab_hit(node, o, inv, max_t) == kInf) continue;
-            if (node.count > 0) {
-                for (u32 i = 0; i < node.count; ++i) {
-                    ++tests;
-                    f32 u = 0, v = 0;
-                    if (intersect_tri(tris[order[node.first + i]], o, d, u, v) < max_t) return true;
-                }
-            } else if (sp < 62) {
-                stack[sp++] = node.right;
-                stack[sp++] = node.first;
-            }
-        }
-        return false;
+        Hit hit;
+        hit.t = max_t;
+        return traverse<true>(o, d, hit, tests);
     }
 
     Vec3 sky(const Vec3& d) const {

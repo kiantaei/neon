@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neon_core::debug::{self, DebugLog, Level, Stream};
-use neon_core::game::{self, GameConfig, Input, ModelViewport, Runtime, Status};
+use neon_core::game::{self, Input, ModelViewport, Runtime, Status};
 use neon_core::mesh::PrimitiveKind;
 use neon_core::model::ModelDocument;
 use neon_core::render::Settings;
@@ -53,6 +53,8 @@ pub struct Studio {
     hold: u32,
     jump: bool,
     controls: Option<Input>,
+    pub script_error: Option<String>,
+    pub time_scale: f32,
     last_tick: Instant,
 }
 
@@ -77,6 +79,8 @@ impl Studio {
             hold: 0,
             jump: false,
             controls: None,
+            script_error: None,
+            time_scale: 1.0,
             last_tick: Instant::now(),
         };
         match find_model(&root) {
@@ -101,6 +105,19 @@ impl Studio {
         if !self.playing {
             return;
         }
+        self.tick(dt.min(0.1) * self.time_scale);
+    }
+
+    /// Simulate one 60 Hz frame without resuming the render loop.
+    pub fn step_frame(&mut self) -> Result<(), String> {
+        if self.playing || !self.game.as_ref().is_some_and(|g| g.status == Status::Running) {
+            return Err("Pause a running game before stepping".into());
+        }
+        self.tick(1.0 / 60.0);
+        Ok(())
+    }
+
+    fn tick(&mut self, dt: f32) {
         let input = if let Some(controls) = &mut self.controls {
             let input = *controls;
             controls.jump = false;
@@ -126,6 +143,7 @@ impl Studio {
                     Err(error) => {
                         self.playing = false;
                         self.script = None;
+                        self.script_error = Some(error.clone());
                         self.status = error.clone();
                         self.note(Stream::Stderr, error);
                         return;
@@ -156,16 +174,12 @@ impl Studio {
     }
 
     /// Starts (or resumes) the game.
-    pub fn play(&mut self) {
+    pub fn play(&mut self) -> Result<(), String> {
         if self.game.is_none() {
-            self.game = Some(Runtime::starter(GameConfig::load(self.root.join("game.neon.json"))
-                .unwrap_or_else(|_| GameConfig::named("NEON Game"))));
+            self.game = Some(Runtime::from_project(&self.root)?);
         }
-        let Some(game) = self.game.as_ref() else {
-            return;
-        };
-        if game.status.is_over() {
-            if let Some(game) = self.game.as_mut() {
+        if let Some(game) = &mut self.game {
+            if game.status.is_over() {
                 game.restart();
             }
         }
@@ -176,6 +190,7 @@ impl Studio {
         self.last_tick = Instant::now();
         self.note(Stream::Ide, "play: WASD moves, Space jumps, F5 pauses".to_string());
         self.refresh_status();
+        Ok(())
     }
 
     /// Pauses the game.
@@ -193,6 +208,8 @@ impl Studio {
         self.controls = None;
         self.playing = false;
         self.game = None;
+        self.script_error = None;
+        self.time_scale = 1.0;
         self.viewport = None;
         self.script = None;
         self.hold = 0;
@@ -637,10 +654,33 @@ mod tests {
     }
 
     #[test]
+    fn paused_steps_are_exact_and_restart_keeps_the_course() {
+        let project = scratch_project("step");
+        std::fs::write(project.root().join("level.neon.json"),
+            r#"{"spawn":[2,0.9,1],"blocks":[],"pickups":[]}"#).unwrap();
+        let mut studio = Studio::new(&project);
+        studio.play().unwrap();
+        assert!(studio.step_frame().is_err());
+        studio.pause();
+        studio.time_scale = 0.25;
+        studio.set_input(Input { forward: 1.0, ..Input::default() });
+        studio.step_frame().unwrap();
+        studio.advance();
+        let game = studio.game.as_ref().unwrap();
+        assert_eq!(game.ticks, 1);
+        assert_eq!(game.elapsed, 1.0 / 60.0);
+        assert!(game.position.z < 1.0);
+        assert!(!studio.playing);
+        studio.restart();
+        assert_eq!(studio.game.unwrap().position.z, 1.0);
+        std::fs::remove_dir_all(project.root()).unwrap();
+    }
+
+    #[test]
     fn playing_advances_the_game_and_steering_moves_the_player() {
         let project = scratch_project("play");
         let mut studio = Studio::new(&project);
-        studio.play();
+        studio.play().unwrap();
         assert!(studio.is_playing());
         let start = studio.game.as_ref().unwrap().position.z;
         assert!(studio.steer("w"));

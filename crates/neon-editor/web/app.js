@@ -188,6 +188,9 @@ function inspector() {
   if (pane === 'studio') {
     if (!model) return
     if (model.session) {
+      for (const rate of [0.25, 0.5, 1]) {
+        panel.append(button('Playback  ' + rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate))
+      }
       panel.append(button('Restart', actions.restart), button('Stop and edit', actions.end))
       return
     }
@@ -326,7 +329,8 @@ async function studio(action, index = 0, axis = 0, value = 0) {
     tabBar()
   }
   $('debug').hidden = !model.session
-  if (!model.playing) keys.clear()
+  if (!model.session || action === 'pause' || action === 'restart') keys.clear()
+  $('step').disabled = model.playing
   status(model.status)
   playing = model.playing
   $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
@@ -343,6 +347,7 @@ async function studio(action, index = 0, axis = 0, value = 0) {
       $('telemetry').textContent = debug
       if (!debug.startsWith('running') && playing) {
         playing = false
+        $('step').disabled = !debug.startsWith('paused')
         $('play').textContent = '▶ Play'
       }
     }
@@ -409,7 +414,7 @@ async function buildGame(play) {
   $('play').disabled = true
   status('Building C/C++ game…')
   try {
-    for (const tab of tabs.values()) if (isSource(tab.path)) await save(tab)
+    for (const tab of tabs.values()) if (isSource(tab.path) || (play && ['game.neon.json','level.neon.json'].includes(tab.path))) await save(tab)
     const result = JSON.parse(await invoke('build_game', {play}))
     log([result.log])
     diagnostics = result.problems
@@ -453,6 +458,7 @@ const actions = {
   problems: () => $('problems').hidden = !$('problems').hidden,
   buildGame: () => buildGame(false),
   save: () => save(pane === 'studio' ? modelTab : active),
+  step: () => studio('step'),
   restart: () => studio('restart'),
   end: () => studio('stop'),
   newModel: async () => {
@@ -465,7 +471,6 @@ const actions = {
   play: () => {
     if (hasGame() && !model?.session) return buildGame(true)
     if (pane !== 'studio') switchPane('studio')
-    keys.clear()
     return studio(playing ? 'pause' : 'play')
   },
   frame: () => draw('frame'),
@@ -522,10 +527,13 @@ document.onkeydown = event => {
   const key = event.key.toLowerCase()
   const shortcuts = {s:'save',p:'palette',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
   const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {r:'render',v:'validate'}[key] : shortcuts[key])
-  if (name) {
+  if (pane === 'studio' && model?.session && !playing && key === 'f10') {
+    event.preventDefault()
+    if (!event.repeat) run(actions.step)()
+  } else if (name) {
     event.preventDefault()
     run(actions[name])()
-  } else if (pane === 'studio' && playing && ['w','a','s','d',' '].includes(key)) {
+  } else if (pane === 'studio' && model?.session && ['w','a','s','d',' '].includes(key)) {
     event.preventDefault()
     if (!event.repeat) {
       keys.add(key)
@@ -550,7 +558,7 @@ document.onkeyup = event => {
 }
 window.onblur = () => {
   keys.clear()
-  if (playing) sendInput()
+  if (model?.session) sendInput()
 }
 window.onbeforeunload = event => {
   if (Array.from(tabs.values()).some(tab => tab.text !== tab.original)) event.preventDefault()
