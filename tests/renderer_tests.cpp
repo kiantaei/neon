@@ -1,5 +1,6 @@
 #include "catch_amalgamated.hpp"
 #include "render/renderer.h"
+#include "render/visibility.h"
 
 using namespace neon;
 
@@ -32,4 +33,19 @@ TEST_CASE("Empty scenes skip triangle traversal", "[render]") {
     render::Renderer renderer;
     REQUIRE(renderer.render(scene).valid());
     REQUIRE(renderer.telemetry().ray_triangle_tests == 0);
+}
+
+TEST_CASE("Clip bounds preserve partially visible and mirrored meshes", "[render]") {
+    render::MeshBounds bounds;
+    const auto identity = math::Mat4::identity();
+    REQUIRE(bounds.visible(identity));
+    bounds.include({-1, -1, -1});
+    bounds.include({1, 1, 1});
+    const auto mirrored = math::Mat4::scaling({-2, 0.5f, 1});
+    REQUIRE(bounds.visible(math::Mat4::translation({2.9f, 0, 0}) * mirrored));
+    REQUIRE_FALSE(bounds.visible(math::Mat4::translation({3.1f, 0, 0}) * mirrored));
+    const auto perspective = math::Mat4::perspective(1, 1, 0.25f, 100);
+    REQUIRE(bounds.visible(perspective * math::Mat4::translation({0, 0, -4})));
+    REQUIRE_FALSE(bounds.visible(perspective * math::Mat4::translation({0, 0, 4})));
+    REQUIRE_FALSE(bounds.visible(perspective * math::Mat4::translation({0, 0, -110})));
 }

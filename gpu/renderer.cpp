@@ -70,6 +70,9 @@ void main() {
 // Shared lighting snippet used by WORLD_FS and WATER_FS.
 const char* LIGHT_GLSL = R"(
 uniform sampler2D uShadowMap;
+uniform sampler2D uNearShadowMap;
+uniform mat4 uNearLightVP;
+uniform int uLocalShadows;
 uniform sampler2D uBaseColorMap;
 uniform sampler2D uNormalMap;
 uniform sampler2D uEmissiveMap;
@@ -115,7 +118,7 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float shadow_factor(vec4 sc, vec3 N) {
+float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N) {
     vec3 proj = sc.xyz / sc.w;
     proj = proj * 0.5 + 0.5;
     if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002 || proj.y > 0.998 || proj.z > 0.999 || proj.z < 0.0)
@@ -136,10 +139,20 @@ float shadow_factor(vec4 sc, vec3 N) {
     for (int i = 0; i < 16; ++i) {
         if (i >= samples) break;
         vec2 off = (rot * disk[i]) * radius;
-        float d = texture(uShadowMap, proj.xy + off).r;
+        float d = texture(depthMap, proj.xy + off).r;
         sum += (proj.z - bias <= d) ? 1.0 : 0.0;
     }
     return sum / float(samples);
+}
+
+float shadow_factor(vec3 position, vec3 N) {
+    if (uLocalShadows == 0) return shadow_sample(uShadowMap, vShadowCoord, N);
+    vec4 nearCoord = uNearLightVP * vec4(position, 1.0);
+    float edge = max(abs(nearCoord.x), abs(nearCoord.y));
+    if (edge >= 0.98) return shadow_sample(uShadowMap, vShadowCoord, N);
+    float close = shadow_sample(uNearShadowMap, nearCoord, N);
+    if (edge <= 0.80) return close;
+    return mix(close, shadow_sample(uShadowMap, vShadowCoord, N), smoothstep(0.80, 0.98, edge));
 }
 
 vec3 f_schlick(vec3 f0, float cos_theta) {
@@ -181,7 +194,7 @@ vec3 shade_pbr(vec3 world_pos, vec3 N, vec3 albedo, float rough, float metallic,
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     // Shadow (shadow_override >= 0 overrides sun shadow).
-    float sh = shadow_override >= 0.0 ? shadow_override : shadow_factor(vShadowCoord, N);
+    float sh = shadow_override >= 0.0 ? shadow_override : shadow_factor(world_pos, N);
     float ndl = max(dot(N, uSunDir), 0.0);
     vec3 color = vec3(0.0);
 
@@ -942,11 +955,13 @@ bool Renderer::create_mesh(const render::Mesh& m, const render::Material& mat, G
     }
     destroy_mesh_gl(out);
 
+    out.bounds = {};
     const bool has_tf = !mat_is_identity(m.transform);
     std::vector<f32> verts(m.vertices.size() * 11, 0.0f);
     for (usize i = 0; i < m.vertices.size(); ++i) {
         const auto& v = m.vertices[i];
         math::Vec3 p = has_tf ? m.transform.transform_point(v.position) : v.position;
+        out.bounds.include(p);
         math::Vec3 n = has_tf ? m.transform.transform_dir(v.normal).normalized() : v.normal;
         f32* d = &verts[i * 11];
         d[0] = p.x; d[1] = p.y; d[2] = p.z;
@@ -1254,29 +1269,10 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ::glBindTexture(GL_TEXTURE_2D, 0);
 
-    // Shadow depth FBO.
-    ::glGenTextures(1, &shadow_tex_);
-    ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
-    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, shadow_size_, shadow_size_, 0,
-                   GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    ::glBindTexture(GL_TEXTURE_2D, 0);
-
-    g_gl.GenFramebuffers(1, &shadow_fbo_);
-    g_gl.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
-    g_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadow_tex_, 0);
-    g_gl.DrawBuffers(0, nullptr);
-    ::glReadBuffer(GL_NONE);
-    if (g_gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        if (error) *error = "shadow FBO incomplete";
+    if (!set_shadow_map_size(shadow_size_, error)) {
         shutdown();
         return false;
     }
-    g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
-
     g_gl.GenVertexArrays(1, &fullscreen_vao_);
 
     // HUD VAO (2D pos + RGBA color).
@@ -1334,6 +1330,7 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
 
 void Renderer::shutdown() {
     if (g_gl.DeleteProgram && ctx_ && ctx_->valid) {
+        delete_tex(near_shadow_tex_);
         delete_tex(shadow_tex_);
         delete_fbo(shadow_fbo_);
         for (auto& lvl : bloom_) { destroy_fbo(lvl[0]); destroy_fbo(lvl[1]); }
@@ -1355,7 +1352,7 @@ void Renderer::shutdown() {
     }
     world_prog_ = depth_prog_ = sky_prog_ = water_prog_ = bright_prog_ = blur_prog_ = 0;
     comp_prog_ = fxaa_prog_ = part_prog_ = cone_prog_ = hud_prog_ = post_prog_ = 0;
-    shadow_fbo_ = shadow_tex_ = 0;
+    near_shadow_tex_ = shadow_fbo_ = shadow_tex_ = 0;
     hdr_msaa_fbo_ = hdr_msaa_color_ = hdr_msaa_depth_ = 0;
     hdr_tex_fbo_ = hdr_tex_ = hdr_depth_tex_ = 0;
     hud_vao_ = hud_vbo_ = part_vao_ = part_vbo_ = part_inst_vbo_ = fullscreen_vao_ = 0;
@@ -1366,6 +1363,7 @@ void Renderer::shutdown() {
     u_part_.locs.clear(); u_cone_.locs.clear(); u_hud_.locs.clear();
     items_.clear(); particles_.clear(); lights_.clear();
     owned_textures_.clear();
+    shadow_batches_.clear();
     opaque_batches_.clear(); trans_batches_.clear(); water_batches_.clear(); volumetric_batches_.clear();
     ctx_ = nullptr;
 }
@@ -1386,7 +1384,7 @@ bool Renderer::set_shadow_map_size(int size, std::string* error) {
     const int prev_size = shadow_size_;
     unsigned prev_fbo = shadow_fbo_, prev_tex = shadow_tex_;
 
-    unsigned new_tex = 0, new_fbo = 0;
+    unsigned new_tex = 0, new_fbo = 0, new_near = 0;
     ::glGenTextures(1, &new_tex);
     ::glBindTexture(GL_TEXTURE_2D, new_tex);
     ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
@@ -1401,10 +1399,23 @@ bool Renderer::set_shadow_map_size(int size, std::string* error) {
     g_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, new_tex, 0);
     g_gl.DrawBuffers(0, nullptr);
     ::glReadBuffer(GL_NONE);
-    const bool ok = (g_gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    bool ok = g_gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        ::glGenTextures(1, &new_near);
+        ::glBindTexture(GL_TEXTURE_2D, new_near);
+        ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        ::glBindTexture(GL_TEXTURE_2D, 0);
+        g_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, new_near, 0);
+        ok = g_gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
 
     if (!ok) {
+        delete_tex(new_near);
         delete_tex(new_tex);
         delete_fbo(new_fbo);
         if (error) *error = "Shadow FBO incomplete at size " + std::to_string(size);
@@ -1413,6 +1424,8 @@ bool Renderer::set_shadow_map_size(int size, std::string* error) {
 
     // Swap in the new target and release the previous one.
     shadow_size_ = size;
+    delete_tex(near_shadow_tex_);
+    near_shadow_tex_ = new_near;
     shadow_tex_ = new_tex;
     shadow_fbo_ = new_fbo;
     unsigned old_tex = prev_tex, old_fbo = prev_fbo;
@@ -1483,14 +1496,15 @@ int Renderer::max_live_texture_width() const {
     return best;
 }
 
-void Renderer::prepare_batches(const CameraView& cam) {
-    (void)cam;
+void Renderer::prepare_batches(const math::Mat4& view_proj) {
+    frame_stats_ = {};
+    shadow_batches_.clear();
     opaque_batches_.clear();
     trans_batches_.clear();
     water_batches_.clear();
     volumetric_batches_.clear();
 
-    std::unordered_map<const GpuMesh*, usize> opaque_map, trans_map, water_map, vol_map;
+    std::unordered_map<const GpuMesh*, usize> opaque_map, trans_map, water_map, vol_map, shadow_map;
     auto push_into = [](std::vector<Batch>& list, std::unordered_map<const GpuMesh*, usize>& map,
                         const DrawItem& item) {
         auto it = map.find(item.mesh);
@@ -1512,6 +1526,11 @@ void Renderer::prepare_batches(const CameraView& cam) {
         const u32 f = item.flags;
         if ((f & DF_Volumetric) && !volumetric_enabled_) continue;
         if ((f & DF_Water) && !water_enabled_) continue;
+        ++frame_stats_.submitted;
+        if (!(f & (DF_Volumetric | DF_Marker | DF_Water | DF_Transparent | DF_Additive | DF_NoShadow))
+            && item.alpha >= 0.995f) push_into(shadow_batches_, shadow_map, item);
+        if (!item.mesh->bounds.visible(view_proj * item.matrix)) continue;
+        ++frame_stats_.visible;
         if (f & (DF_Volumetric | DF_Marker)) push_into(volumetric_batches_, vol_map, item);
         else if (f & DF_Water) push_into(water_batches_, water_map, item);
         else if ((f & (DF_Transparent | DF_Additive)) || item.alpha < 0.995f)
@@ -1541,13 +1560,15 @@ void Renderer::prepare_batches(const CameraView& cam) {
             }
         }
     };
+    pack(shadow_batches_);
     pack(opaque_batches_);
     pack(trans_batches_);
     pack(water_batches_);
     pack(volumetric_batches_);
 }
 
-void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, bool is_shadow) {
+void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, const math::Mat4* shadow_view) {
+    const bool is_shadow = shadow_view != nullptr;
     const bool is_world = (prog == world_prog_);
     const bool is_water = (prog == water_prog_);
 
@@ -1555,25 +1576,21 @@ void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, bo
         if (b.draws.empty() || !b.mesh) continue;
         const GpuMesh* m = b.mesh;
 
-        // Shadow pass skips items flagged DF_NoShadow (regardless of batch grouping).
         std::vector<f32> filtered;
         const std::vector<f32>* upload = &b.instance_data;
         if (is_shadow) {
-            bool any_no_shadow = false;
-            for (const DrawItem* d : b.draws) if (d->flags & DF_NoShadow) { any_no_shadow = true; break; }
-            if (any_no_shadow) {
-                filtered.reserve(b.draws.size() * INSTANCE_FLOATS);
-                for (usize i = 0; i < b.draws.size(); ++i) {
-                    if (b.draws[i]->flags & DF_NoShadow) continue;
-                    const f32* src = &b.instance_data[i * INSTANCE_FLOATS];
-                    filtered.insert(filtered.end(), src, src + INSTANCE_FLOATS);
-                }
-                if (filtered.empty()) continue;
-                upload = &filtered;
+            for (usize i = 0; i < b.draws.size(); ++i) {
+                if (!m->bounds.visible(*shadow_view * b.draws[i]->matrix)) continue;
+                const f32* src = &b.instance_data[i * INSTANCE_FLOATS];
+                filtered.insert(filtered.end(), src, src + INSTANCE_FLOATS);
             }
+            if (filtered.empty()) continue;
+            upload = &filtered;
+            auto& count = shadow_view == &near_light_vp_ ? frame_stats_.near_casters : frame_stats_.far_casters;
+            count += filtered.size() / INSTANCE_FLOATS;
         }
 
-        if (is_shadow && (m->double_sided)) {
+        if (m->double_sided) {
             ::glDisable(GL_CULL_FACE);
         } else {
             ::glEnable(GL_CULL_FACE);
@@ -1675,6 +1692,9 @@ void Renderer::apply_world_uniforms(const CameraView& cam, const Environment& en
         g_gl.UniformMatrix4fv(u.get("uViewProj"), 1, 0, view_proj.m);
         g_gl.UniformMatrix4fv(u.get("uLightVP"), 1, 0, light_vp.m);
         g_gl.Uniform1i(u.get("uShadowMap"), 0);
+        g_gl.Uniform1i(u.get("uNearShadowMap"), 4);
+        g_gl.Uniform1i(u.get("uLocalShadows"), local_shadows_ ? 1 : 0);
+        g_gl.UniformMatrix4fv(u.get("uNearLightVP"), 1, 0, near_light_vp_.m);
         g_gl.Uniform1i(u.get("uBaseColorMap"), 1);
         g_gl.Uniform1i(u.get("uNormalMap"), 2);
         g_gl.Uniform1i(u.get("uEmissiveMap"), 3);
@@ -1827,7 +1847,15 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
                                                    20.0f, 700.0f);
     const math::Mat4 light_vp = light_proj * light_view;
 
-    prepare_batches(cam);
+    // The local map has four times the linear texel density of the wide map.
+    const f32 near_extent = extent * 0.25f;
+    const f32 near_texel = texel * 0.25f;
+    const auto near_focus = light_view.transform_point(cam.position + (tgt - cam.position).normalized() * near_extent * 0.5f);
+    const f32 cx = std::floor(near_focus.x / near_texel) * near_texel;
+    const f32 cy = std::floor(near_focus.y / near_texel) * near_texel;
+    near_light_vp_ = math::Mat4::ortho(cx - near_extent, cx + near_extent, cy - near_extent,
+                                       cy + near_extent, 20.0f, 700.0f) * light_view;
+    prepare_batches(view_proj);
 
     // ---- Pass 1: shadow map ----
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
@@ -1836,12 +1864,20 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     ::glDepthFunc(GL_LESS);
     ::glDepthMask(GL_TRUE);
     ::glDisable(GL_BLEND);
-    ::glClear(GL_DEPTH_BUFFER_BIT);
     ::glEnable(GL_POLYGON_OFFSET_FILL);
     ::glPolygonOffset(1.5f, 4.0f);
     g_gl.UseProgram(depth_prog_);
-    g_gl.UniformMatrix4fv(u_depth_.get("uLightVP"), 1, 0, light_vp.m);
-    draw_batch_list(opaque_batches_, depth_prog_, true);
+    const auto shadow_pass = [&](unsigned target, const math::Mat4& matrix) {
+        g_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, target, 0);
+        ::glClear(GL_DEPTH_BUFFER_BIT);
+        g_gl.UniformMatrix4fv(u_depth_.get("uLightVP"), 1, 0, matrix.m);
+        draw_batch_list(shadow_batches_, depth_prog_, &matrix);
+    };
+    shadow_pass(shadow_tex_, light_vp);
+    if (local_shadows_) shadow_pass(near_shadow_tex_, near_light_vp_);
+    g_gl.ActiveTexture(GL_TEXTURE0 + 4);
+    ::glBindTexture(GL_TEXTURE_2D, near_shadow_tex_);
+    g_gl.ActiveTexture(GL_TEXTURE0);
     ::glDisable(GL_POLYGON_OFFSET_FILL);
     g_gl.BindVertexArray(0);
 
@@ -1875,7 +1911,7 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     g_gl.UseProgram(world_prog_);
     g_gl.ActiveTexture(GL_TEXTURE0);
     ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
-    draw_batch_list(opaque_batches_, world_prog_, false);
+    draw_batch_list(opaque_batches_, world_prog_);
 
     // Animated water.
     if (water_enabled_ && !water_batches_.empty()) {
@@ -1884,7 +1920,7 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
         ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
         ::glEnable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        draw_batch_list(water_batches_, water_prog_, false);
+        draw_batch_list(water_batches_, water_prog_);
         ::glDisable(GL_BLEND);
         ::glDepthMask(GL_TRUE);
     }
@@ -1897,7 +1933,7 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
         ::glEnable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         ::glDepthMask(GL_FALSE);
-        draw_batch_list(trans_batches_, world_prog_, false);
+        draw_batch_list(trans_batches_, world_prog_);
         ::glDepthMask(GL_TRUE);
         ::glDisable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

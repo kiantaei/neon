@@ -21,6 +21,7 @@
 #include "ecs/text.h"
 #include "particles/particle_system.h"
 #include "render/render_types.h"
+#include "render/visibility.h"
 #include "render/glb_io.h"
 
 #include <algorithm>
@@ -52,6 +53,7 @@ struct GpuMesh {
     math::Vec2 uv_scale{1.0f, 1.0f};
     f32 normal_strength = 1.0f;
     bool double_sided = false;
+    render::MeshBounds bounds;
     bool owns_textures = false; // true when created via create_mesh (not shared)
 };
 
@@ -191,6 +193,11 @@ public:
 
     // ---- Runtime graphics quality settings (applied to real GPU passes) ----
     bool set_shadow_map_size(int size, std::string* error = nullptr);
+    struct FrameStats {
+        usize submitted = 0, visible = 0, near_casters = 0, far_casters = 0;
+    };
+    const FrameStats& frame_stats() const { return frame_stats_; }
+    void set_local_shadows(bool enabled) { local_shadows_ = enabled; }
     int shadow_map_size() const { return shadow_size_; }
     bool set_msaa_samples(int samples);
     int msaa_samples() const { return msaa_samples_; }
@@ -287,6 +294,10 @@ private:
     int loc_pt_pos_[32]{}, loc_pt_col_[32]{}, loc_spot_[32]{};
 
     // Shadow map.
+    FrameStats frame_stats_;
+    bool local_shadows_ = true;
+    unsigned near_shadow_tex_ = 0;
+    math::Mat4 near_light_vp_;
     unsigned shadow_fbo_ = 0, shadow_tex_ = 0;
 
     // HDR MSAA render target + resolved texture target.
@@ -318,13 +329,14 @@ private:
         std::vector<const DrawItem*> draws;
         std::vector<f32> instance_data;
     };
+    std::vector<Batch> shadow_batches_;
     std::vector<Batch> opaque_batches_, trans_batches_, water_batches_, volumetric_batches_;
 
     bool make_fbo_color_tex(int w, int h, int internal_fmt, unsigned& fbo, unsigned& tex, bool depth_renderbuffer, std::string* error);
     void destroy_fbo(FboTex& f);
     void rebuild_targets();
-    void prepare_batches(const CameraView& cam);
-    void draw_batch_list(const std::vector<Batch>& list, unsigned prog, bool is_shadow);
+    void prepare_batches(const math::Mat4& view_proj);
+    void draw_batch_list(const std::vector<Batch>& list, unsigned prog, const math::Mat4* shadow_view = nullptr);
     void draw_fullscreen(unsigned prog);
     void draw_particles(const CameraView& cam);
     void draw_cones_and_markers(const CameraView& cam);
