@@ -406,12 +406,12 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     Ok(tauri::ipc::Response::new(frame.pixels))
 }
 
-pub fn launch(project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
-    let cli = project.find_cli(cli.as_deref());
+pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
+    let cli = workspace_project.find_cli(cli.as_deref());
     let ws = Workspace {
-        studio: Studio::new(&project),
-        mcp: McpServer::with_cli(project.clone(), cli.clone()),
-        project,
+        studio: Studio::new(&workspace_project),
+        mcp: McpServer::with_cli(workspace_project.clone(), cli.clone()),
+        project: workspace_project,
         cli,
         light,
         camera: Camera::default(),
