@@ -20,6 +20,8 @@ use neon_core::viewport::{self, Camera, Vec3};
 use neon_core::zip::ZipWriter;
 use neon_core::{human_bytes, VERSION};
 
+use crate::present::{self, RenderCore};
+
 /// Runs every check and prints a JSON report.
 pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
     let mut checks: Vec<Check> = Vec::new();
@@ -110,6 +112,58 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         "3D viewport",
         !faces.is_empty() && !grid.is_empty(),
         format!("{} shaded faces, {} grid lines", faces.len(), grid.len()),
+    ));
+
+    // Presentation seam ---------------------------------------------------
+    // The frame policy is pure data, so the same code that decides when the
+    // IDE paints can be proven headlessly: damage merges, the viewport ring
+    // hands frames over without queueing, and an idle editor schedules nothing.
+    let mut damage = present::DamageTracker::new(present::Rect::new(0, 0, 1280, 720));
+    damage.add(present::Rect::new(10, 10, 100, 20));
+    damage.add(present::Rect::new(20, 20, 100, 20));
+    let mut ring = present::ViewportRing::new();
+    ring.publish(0.0);
+    let handed_over = ring.acquire().is_some();
+    let mut planner = present::turi::TuriCore::new(present::turi::DetachedSurface::new((1280, 720)));
+    let batches = present::batches(&[
+        present::Quad {
+            layer: present::Layer::Chrome,
+            atlas: 0,
+        },
+        present::Quad {
+            layer: present::Layer::Chrome,
+            atlas: 0,
+        },
+        present::Quad {
+            layer: present::Layer::Viewport,
+            atlas: 0,
+        },
+    ]);
+    let mut scheduler = present::RepaintScheduler::new();
+    let idle = scheduler.hint(std::time::Instant::now()) == present::RepaintHint::Idle;
+    let mut plan = present::FramePlan {
+        size: (1280, 720),
+        damage: damage.rects().to_vec(),
+        full_redraw: false,
+        quads: Vec::new(),
+        viewport: ring.latest(),
+        viewport_stale: false,
+    };
+    plan.quads.push(present::Quad {
+        layer: present::Layer::Chrome,
+        atlas: 0,
+    });
+    let stats = planner.submit(&plan);
+    checks.push(Check::new(
+        "present seam",
+        handed_over && damage.rects().len() == 1 && batches.len() == 2 && idle && stats.draw_calls == 1,
+        format!(
+            "{} damage rects, {} batches, {} draw calls, ring {} slots",
+            damage.rects().len(),
+            batches.len(),
+            stats.draw_calls,
+            present::RING_SLOTS
+        ),
     ));
 
     // MCP tool surface ----------------------------------------------------
