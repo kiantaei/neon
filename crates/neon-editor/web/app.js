@@ -27,7 +27,7 @@ function files() {
   $('starter').hidden = hasGame()
   $('buildGame').disabled = building || !hasGame()
   const query = $('filter').value.toLowerCase()
-  $('files').replaceChildren(...info.files.filter(path => path.toLowerCase().includes(query)).map(path => {
+  $('files').replaceChildren(...info.files.filter(path => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(path) && path.toLowerCase().includes(query)).map(path => {
     const b = button(path, () => open(path), active?.path === path)
     b.title = path
     return b

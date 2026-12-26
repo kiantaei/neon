@@ -160,18 +160,43 @@ fn highlight(path: String, text: String, light: bool) -> Vec<Vec<(String, u32)>>
     let mut lexer = Highlighter::new(Language::from_path(path));
     text.split('\n')
         .map(|line| {
-            lexer
-                .line(line)
-                .into_iter()
-                .map(|token| {
-                    (
-                        line[token.start..token.end].to_string(),
-                        theme.syntax(token.kind),
-                    )
-                })
-                .collect()
+            // The lexer only returns styled ranges. Preserve the intervening
+            // identifiers and whitespace so the overlay matches the textarea.
+            let mut runs = Vec::new();
+            let mut offset = 0;
+            for token in lexer.line(line) {
+                if token.start < offset || !line.is_char_boundary(token.start)
+                    || !line.is_char_boundary(token.end) {
+                    continue;
+                }
+                if offset < token.start {
+                    runs.push((line[offset..token.start].to_string(), theme.text));
+                }
+                runs.push((line[token.start..token.end].to_string(), theme.syntax(token.kind)));
+                offset = token.end;
+            }
+            if offset < line.len() {
+                runs.push((line[offset..].to_string(), theme.text));
+            }
+            runs
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlighted_text_preserves_identifiers_whitespace_and_unicode() {
+        let text = "\tconst float walk_speed = 6.0f;\n\nplayer->speed = walk_speed; // café\n名前";
+        for path in ["game.cpp", "collect.c", "notes.txt"] {
+            let rows = highlight(path.into(), text.into(), false);
+            let plain = rows.into_iter().map(|row| row.into_iter().map(|(word, _)| word).collect::<String>())
+                .collect::<Vec<_>>().join("\n");
+            assert_eq!(plain, text);
+        }
+    }
 }
 
 #[tauri::command]
