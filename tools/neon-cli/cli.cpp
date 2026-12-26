@@ -1,4 +1,10 @@
 #include "cli.h"
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <mmsystem.h>
+#include <filesystem>
+#endif
 #include "dashboard.h"
 
 #include "ai/behavior_tree.h"
@@ -100,7 +106,7 @@ void print_help() {
               << "  assets validate [path]      Validate assets or an asset directory\n"
               << "  assets cook <path>          Cook assets into NEON containers\n"
               << "  assets list                 List manifest records\n"
-              << "  audio test [--output path]  Synthesize a spatial test WAV\n"
+              << "  audio test [--play] [--output path]  Synthesize a spatial test WAV\n"
               << "  audio profile [--json]      Benchmark CPU spatial mixing\n"
               << "  ai test [--json]            Check behavior trees and A* navigation\n"
               << "  ai profile [--json]         Benchmark A* queries and crowd steering\n"
@@ -458,10 +464,13 @@ int assets_command(const std::vector<std::string>& args) {
 int audio_test_command(const std::vector<std::string>& args) {
     std::string output = "neon_audio_test.wav";
     double seconds = 1.0;
+    bool play = false;
     bool json_output = false;
     for (size_t i = 2; i < args.size(); ++i) {
         if (args[i] == "--json") {
             json_output = true;
+        } else if (args[i] == "--play") {
+            play = true;
         } else if (args[i] == "--output" || args[i] == "--seconds") {
             if (i + 1 >= args.size()) return option_error(args[i] + " requires a value");
             const std::string value = args[++i];
@@ -493,6 +502,17 @@ int audio_test_command(const std::vector<std::string>& args) {
         auto buffer = engine.render(frames);
         const std::string output_path = fs::absolute(output);
         audio::write_wav_pcm16(output_path, buffer);
+        const char* status = "CPU synthesis only; no audio device opened";
+        if (play) {
+#ifdef _WIN32
+            const auto path = std::filesystem::path(std::u8string(output_path.begin(), output_path.end()));
+            if (!PlaySoundW(path.c_str(), nullptr, SND_FILENAME | SND_SYNC | SND_NODEFAULT))
+                throw std::runtime_error("Windows could not play the WAV file");
+            status = "Windows playback completed";
+#else
+            throw std::runtime_error("--play requires Windows");
+#endif
+        }
 
         if (json_output) {
             json::Value root(json::Type::Object);
@@ -506,7 +526,7 @@ int audio_test_command(const std::vector<std::string>& args) {
             root["clipped_samples"] = json::Value(static_cast<double>(buffer.clipped_samples));
             root["mix_time_ms"] = json::Value(buffer.mix_time_ms);
             root["telemetry"] = json::parse(engine.telemetry().to_json());
-            root["device_status"] = json::Value("CPU synthesis only; no audio device opened");
+            root["device_status"] = json::Value(status);
             std::cout << json::stringify(root, 2) << '\n';
         } else {
             std::cout << "Audio test WAV: " << output_path << "\n"
@@ -515,7 +535,7 @@ int audio_test_command(const std::vector<std::string>& args) {
                       << "  RMS / peak  : " << buffer.rms << " / " << buffer.peak << "\n"
                       << "  Clipped     : " << buffer.clipped_samples << " samples\n"
                       << "  Mix time    : " << buffer.mix_time_ms << " ms\n"
-                      << "  Device      : CPU synthesis only; no audio device opened\n";
+                      << "  Device      : " << status << "\n";
         }
         return 0;
     } catch (const std::exception& exception) {

@@ -51,12 +51,7 @@ private:
         u32 flags = 0;
     };
 
-    struct ViewParticle {
-        math::Vec3 pos{0, 0, 0}, vel{0, 0, 0}, color{1, 1, 1};
-        f32 size = 1.0f, growth = 0.0f, life = 1.0f, max_life = 1.0f;
-        f32 alpha = 1.0f, drag = 0.0f, gravity = 0.0f, rot = 0.0f, rot_vel = 0.0f;
-        bool additive = false, ring = false;
-    };
+    using ViewParticle = particles::Particle;
 
     struct FlashLight {
         math::Vec3 pos{0, 0, 0}, color{1, 1, 1};
@@ -88,7 +83,7 @@ private:
     f32 last_w_ = 1920.0f, last_h_ = 1080.0f;
 
     // Runtime FX pools.
-    std::vector<ViewParticle> particles_;
+    particles::ParticleSystem particles_;
     std::vector<FlashLight> flashes_;
     u32 rng_ = 987654321u;
 

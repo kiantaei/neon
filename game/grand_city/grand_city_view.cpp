@@ -1562,17 +1562,16 @@ void GameView::add_flash(const Vec3& pos, const Vec3& color, f32 radius, f32 int
 
 void GameView::consume_sim_fx(const Sim& sim) {
     const f32 q = std::max(0.15f, std::min(1.3f, gs_.max_particles / 6000.0f));
-    auto budget = [&]() { return static_cast<int>(gs_.max_particles); };
+    particles_.set_capacity(static_cast<usize>(std::max(0, gs_.max_particles)));
     auto spawn = [&](const Vec3& pos, const Vec3& vel, const Vec3& col, f32 size, f32 growth,
                      f32 life, f32 alpha, f32 drag, f32 grav, bool add, bool ring = false) {
-        if (static_cast<int>(particles_.size()) >= budget()) return;
         ViewParticle p;
         p.pos = pos; p.vel = vel; p.color = col;
         p.size = size; p.growth = growth; p.life = life; p.max_life = life;
         p.alpha = alpha; p.drag = drag; p.gravity = grav;
         p.rot = rand_range(0, 6.28f); p.rot_vel = rand_range(-3.0f, 3.0f);
         p.additive = add; p.ring = ring;
-        particles_.push_back(p);
+        particles_.spawn(p);
     };
 
     for (const auto& f : sim.fx) {
@@ -1693,7 +1692,7 @@ void GameView::update_and_submit_particles(f32 dt, const Sim& sim) {
                     p.color = {0.72f, 0.72f, 0.75f};
                     p.size = 0.75f; p.growth = 2.0f; p.life = p.max_life = rand_range(0.7f, 1.2f);
                     p.alpha = 0.42f; p.drag = 2.0f; p.gravity = -0.2f; p.rot_vel = rand_range(-2, 2);
-                    if (static_cast<int>(particles_.size()) < gs_.max_particles) particles_.push_back(p);
+                    if (static_cast<int>(particles_.size()) < gs_.max_particles) particles_.spawn(p);
                 }
             }
         }
@@ -1707,7 +1706,7 @@ void GameView::update_and_submit_particles(f32 dt, const Sim& sim) {
                 p.size = rand_range(0.64f, 0.95f); p.growth = -0.4f;
                 p.life = p.max_life = rand_range(0.12f, 0.24f);
                 p.alpha = 0.95f; p.drag = 3.0f; p.additive = true;
-                particles_.push_back(p);
+                particles_.spawn(p);
             }
         }
         if (v.health < 45.0f || v.destroyed) {
@@ -1718,7 +1717,7 @@ void GameView::update_and_submit_particles(f32 dt, const Sim& sim) {
                 p.color = v.destroyed ? Vec3(0.12f, 0.12f, 0.13f) : Vec3(0.32f, 0.32f, 0.34f);
                 p.size = 0.9f; p.growth = 1.6f; p.life = p.max_life = rand_range(1.0f, 1.9f);
                 p.alpha = 0.5f; p.drag = 0.8f;
-                particles_.push_back(p);
+                particles_.spawn(p);
             }
             if (v.destroyed && rand01() < 0.35f && static_cast<int>(particles_.size()) < gs_.max_particles) {
                 ViewParticle p;
@@ -1727,39 +1726,13 @@ void GameView::update_and_submit_particles(f32 dt, const Sim& sim) {
                 p.color = {1.0f, 0.45f, 0.1f};
                 p.size = 0.8f; p.growth = 0.4f; p.life = p.max_life = 0.45f;
                 p.alpha = 0.85f; p.additive = true;
-                particles_.push_back(p);
+                particles_.spawn(p);
             }
         }
     }
 
-    std::vector<ViewParticle> alive;
-    alive.reserve(particles_.size());
-    for (auto& p : particles_) {
-        p.life -= dt;
-        if (p.life <= 0.0f) continue;
-        const f32 damp = std::max(0.0f, 1.0f - p.drag * dt);
-        p.vel = p.vel * damp;
-        p.vel.y -= p.gravity * dt;
-        p.pos = p.pos + p.vel * dt;
-        p.size = std::max(0.02f, p.size + p.growth * dt);
-        p.rot += p.rot_vel * dt;
-        alive.push_back(p);
-    }
-    particles_.swap(alive);
-    const size_t cap = static_cast<size_t>(std::max(64, gs_.max_particles));
-    if (particles_.size() > cap) particles_.erase(particles_.begin(), particles_.begin() + (particles_.size() - cap));
-
-    for (const auto& p : particles_) {
-        gpu::ParticleDraw pd;
-        pd.pos = p.pos;
-        pd.size = p.size;
-        pd.color = p.color;
-        pd.alpha = clamp01(p.life / std::max(0.01f, p.max_life)) * p.alpha;
-        pd.rotation = p.rot;
-        pd.additive = p.additive;
-        pd.ring = p.ring;
-        r_->add_particle(pd);
-    }
+    particles_.advance(dt);
+    r_->add_particles(particles_);
 
     for (auto it = flashes_.begin(); it != flashes_.end();) {
         it->life -= dt;

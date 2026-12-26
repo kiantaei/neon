@@ -60,6 +60,9 @@ add_executable(neon
     tools/neon-cli/cli.cpp
     tools/neon-cli/dashboard.cpp)
 target_link_libraries(neon PRIVATE neon_engine)
+if(WIN32)
+    target_link_libraries(neon PRIVATE winmm)
+endif()
 target_include_directories(neon PRIVATE "${CMAKE_SOURCE_DIR}/engine")
 target_compile_definitions(neon PRIVATE
     NEON_ENGINE_VERSION="${PROJECT_VERSION}"

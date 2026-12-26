@@ -18,6 +18,8 @@
 #ifdef _WIN32
 
 #include "gl33.h"
+#include "ecs/text.h"
+#include "particles/particle_system.h"
 #include "render/render_types.h"
 #include "render/glb_io.h"
 
@@ -118,15 +120,7 @@ struct Environment {
     f32 shadow_extent = 85.0f;
 };
 
-struct ParticleDraw {
-    math::Vec3 pos{0, 0, 0};
-    f32 size = 1.0f;
-    math::Vec3 color{1, 1, 1};
-    f32 alpha = 1.0f;
-    f32 rotation = 0.0f;
-    bool additive = false;
-    bool ring = false; // shockwave ring instead of soft disc
-};
+using ParticleDraw = particles::ParticleDraw;
 
 struct Color4 {
     f32 r = 1, g = 1, b = 1, a = 1;
@@ -162,6 +156,13 @@ public:
     void begin_frame() { items_.clear(); particles_.clear(); lights_.clear(); }
     void draw(const DrawItem& item) { if (item.mesh && item.mesh->vao) items_.push_back(item); }
     void add_particle(const ParticleDraw& p) { particles_.push_back(p); }
+    void add_particles(const particles::ParticleSystem& system) {
+        if (!particles_enabled_) return;
+        for (const auto& particle : system.particles()) {
+            if (particles_.size() >= static_cast<usize>(max_particles_)) break;
+            add_particle(particle.draw());
+        }
+    }
     void add_light(const PointLight& l) { lights_.push_back(l); }
 
     // Render scene through HDR + bloom + tonemap + FXAA to the default framebuffer.
@@ -179,7 +180,8 @@ public:
     void hud_diamond(f32 cx, f32 cy, f32 r, Color4 col);
     // align: 0 = left, 1 = center, 2 = right. Draws soft outline shadow automatically.
     void hud_text(f32 x, f32 y, f32 scale, const std::string& text, Color4 col,
-                  int align = 0, bool outline = true);
+                  int align = 0, bool outline = true, f32 outline_width = 0);
+    void hud_text(const ecs::TextRenderer& text, const ecs::Localization& translations);
     f32 hud_text_width(f32 scale, const std::string& text) const { return text.size() * 6.0f * scale; }
     void hud_flush();
 

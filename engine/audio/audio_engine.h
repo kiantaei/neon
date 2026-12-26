@@ -136,6 +136,7 @@ public:
 private:
     struct SourceSlot {
         SoundSource source;
+        double elapsed = 0;
         u32 generation = 1;
         bool alive = false;
     };

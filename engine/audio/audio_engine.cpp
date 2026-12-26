@@ -86,11 +86,13 @@ SourceHandle AudioEngine::add_source(const SoundSource& source) {
         if (generation == 0) generation = 1;
         sources_[index].generation = generation;
         sources_[index].source = source;
+        sources_[index].elapsed = source.age_seconds;
         sources_[index].alive = true;
     } else {
         index = static_cast<u32>(sources_.size());
         SourceSlot slot;
         slot.source = source;
+        slot.elapsed = source.age_seconds;
         slot.generation = 1;
         slot.alive = true;
         if (slot.source.noise_state == 0) slot.source.noise_state = 0x9E3779B9u;
@@ -316,6 +318,7 @@ AudioBuffer AudioEngine::render(usize frames) {
             slot.source.enabled = false;
             continue;
         }
+        if (slot.source.age_seconds != static_cast<f32>(slot.elapsed)) slot.elapsed = slot.source.age_seconds;
         spatial[i] = compute_spatial(slot.source);
         render_source[i] = true;
         ++active;
@@ -338,10 +341,13 @@ AudioBuffer AudioEngine::render(usize frames) {
             if (!std::isfinite(sample)) throw std::runtime_error("audio mixer produced a non-finite waveform");
             buffer.samples[frame * 2] += sample * gain * spatial[i].left_gain;
             buffer.samples[frame * 2 + 1] += sample * gain * spatial[i].right_gain;
-            source.age_seconds += 1.0f / static_cast<f32>(sample_rate_);
+            slot.elapsed += 1.0 / sample_rate_;
+            source.age_seconds = static_cast<f32>(slot.elapsed);
             if (!source.loop && source.duration_seconds > 0.0f &&
-                source.age_seconds >= source.duration_seconds)
+                source.age_seconds >= source.duration_seconds) {
                 source.enabled = false;
+                --active;
+            }
         }
     }
 

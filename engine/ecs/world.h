@@ -134,11 +134,12 @@ public:
     template <typename T>
     bool has_component(Entity e) const {
         const auto* store = get_store<T>(false);
-        return store && store->has(e.index());
+        return is_alive(e) && store && store->has(e.index());
     }
 
     template <typename T>
     T& get_component(Entity e) {
+        NEON_ASSERT(is_alive(e), "cannot access a dead entity");
         auto* store = get_store<T>(true);
         NEON_ASSERT(store->has(e.index()), "component is not attached to entity");
         return store->get(e.index());
@@ -146,6 +147,7 @@ public:
 
     template <typename T>
     const T& get_component(Entity e) const {
+        NEON_ASSERT(is_alive(e), "cannot access a dead entity");
         const auto* store = get_store<T>(false);
         NEON_ASSERT(store && store->has(e.index()), "component is not attached to entity");
         return store->get(e.index());
@@ -153,6 +155,7 @@ public:
 
     template <typename T>
     void remove_component(Entity e) {
+        if (!is_alive(e)) return;
         auto* store = get_store<T>(false);
         if (store) store->remove(e.index());
     }

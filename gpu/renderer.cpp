@@ -2074,8 +2074,16 @@ void Renderer::hud_diamond(f32 cx, f32 cy, f32 r, Color4 col) {
     hud_tri({cx, cy - r}, {cx, cy + r}, {cx - r, cy}, col);
 }
 
+void Renderer::hud_text(const ecs::TextRenderer& text, const ecs::Localization& translations) {
+    const auto layout = ecs::layout_text(text, translations);
+    const auto c = text.color;
+    for (const auto& line : layout.lines)
+        hud_text(line.position.x, line.position.y, text.scale, line.text,
+                 {c.x, c.y, c.z, c.w}, 0, text.outline > 0, text.outline);
+}
+
 void Renderer::hud_text(f32 x, f32 y, f32 scale, const std::string& text, Color4 col,
-                        int align, bool outline) {
+                        int align, bool outline, f32 outline_width) {
     std::string up;
     up.reserve(text.size());
     for (char ch : text) {
@@ -2112,7 +2120,7 @@ void Renderer::hud_text(f32 x, f32 y, f32 scale, const std::string& text, Color4
 
     if (outline && col.a > 0.02f) {
         Color4 oc{0.0f, 0.0f, 0.0f, col.a * 0.82f};
-        const f32 o = std::max(0.8f, scale * 0.30f);
+        const f32 o = outline_width > 0 ? outline_width : std::max(0.8f, scale * 0.30f);
         draw_pass(-o, 0, oc); draw_pass(o, 0, oc);
         draw_pass(0, -o, oc); draw_pass(0, o, oc);
         draw_pass(-o * 0.7f, -o * 0.7f, oc); draw_pass(o * 0.7f, -o * 0.7f, oc);
