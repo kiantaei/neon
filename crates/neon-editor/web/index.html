@@ -10,16 +10,18 @@
 <body>
   <header>
     <strong>NEON</strong><span id="project"></span>
-    <button data-action="build">Build</button><button data-action="test">Test</button>
-    <button data-action="play" id="play">▶ Play</button>
+    <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build game</button>
+    <button data-action="play" id="play" class="primary" title="Play or pause (F5)">▶ Play</button>
+    <button data-action="build" title="Build the engine (Ctrl+B)">Engine</button><button data-action="test">Test</button>
     <button id="quality" title="Switch PNG render quality">Extra High</button>
-    <button data-action="render" class="primary">Render PNG</button>
+    <button data-action="render">Render PNG</button>
     <button data-action="palette" title="Command palette (Ctrl+P)">⌘</button>
     <button data-action="theme" title="Switch theme">◐</button>
   </header>
   <main>
     <aside>
-      <h2>Explorer <button data-action="new" title="New scene">＋</button></h2>
+      <h2>Explorer <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
+      <button id="starter" data-action="gameCode">Create game code</button>
       <input id="filter" type="search" placeholder="Find files" aria-label="Find files">
       <nav id="files"></nav>
     </aside>
@@ -53,6 +55,10 @@
         <textarea id="args" spellcheck="false" aria-label="Tool arguments">{}</textarea>
         <button id="execute" class="primary">Run tool</button><pre id="output"></pre>
       </article>
+      <div id="problems" hidden>
+        <h2>Problems <button data-action="problems">Hide</button></h2>
+        <nav id="diagnostics"></nav>
+      </div>
       <div id="console" hidden>
         <h2>Console <button data-action="stop">Stop</button><button data-action="console">Hide</button></h2>
         <pre id="log"></pre>
@@ -60,7 +66,15 @@
     </section>
     <aside id="inspector"></aside>
   </main>
-  <footer><button data-action="console">Console</button><span id="status" role="status"></span><span id="engine"></span></footer>
+  <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="engine"></span></footer>
+  <dialog id="sourceDialog">
+    <form id="sourceForm">
+      <h2>New source file</h2>
+      <input id="sourceName" placeholder="player.cpp" aria-label="Source filename" required pattern="[a-zA-Z0-9_]+\.(cpp|c|h|hpp)">
+      <button type="button" id="cancelSource">Cancel</button>
+      <button class="primary">Create</button>
+    </form>
+  </dialog>
   <dialog id="palette"><input id="query" placeholder="Search commands" aria-label="Search commands"><nav id="commands"></nav></dialog>
 </body>
 </html>

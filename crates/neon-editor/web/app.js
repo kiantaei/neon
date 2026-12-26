@@ -8,6 +8,10 @@ let info, active, scene, pane, selected = 0, extra = true, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
 const keys = new Set()
+let building = false
+let diagnostics = []
+const hasGame = () => info.files.includes('src/neon_game.h')
+const isSource = path => /^src\/[^/]+\.(cpp|c|h|hpp|cc|cxx|hxx|inl)$/.test(path)
 const status = message => $('status').textContent = message
 const report = error => status(String(error))
 const run = fn => () => Promise.resolve().then(fn).catch(report)
@@ -20,6 +24,8 @@ function button(label, fn, active = false) {
   return b
 }
 function files() {
+  $('starter').hidden = hasGame()
+  $('buildGame').disabled = building || !hasGame()
   const query = $('filter').value.toLowerCase()
   $('files').replaceChildren(...info.files.filter(path => path.toLowerCase().includes(query)).map(path => {
     const b = button(path, () => open(path), active?.path === path)
@@ -88,12 +94,25 @@ function scroll() {
   $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
   $('syntax').scrollLeft = editor.scrollLeft
 }
+function annotate() {
+  const rows = new Set(diagnostics.filter(d => d.path === active?.path && d.severity === 'error').map(d => d.line))
+  const numbers = document.createDocumentFragment()
+  const count = editor.value.split('\n').length
+  for (let i = 1; i <= count; i++) {
+    const line = document.createElement('span')
+    line.textContent = i
+    if (rows.has(i)) line.className = 'error'
+    numbers.append(line)
+  }
+  $('numbers').replaceChildren(numbers)
+  scroll()
+}
 function highlight() {
   clearTimeout(highlightTimer)
   const version = ++highlightVersion
   const text = editor.value
   $('syntax').textContent = text + '\n'
-  $('numbers').textContent = text.split('\n').map((_, i) => i + 1).join('\n')
+  annotate()
   scroll()
   if (!active || text.length > 300000) return
   highlightTimer = setTimeout(run(async () => {
@@ -114,8 +133,16 @@ function highlight() {
   }), 100)
 }
 editor.onscroll = scroll
+editor.onselectionchange = () => {
+  const lines = editor.value.slice(0, editor.selectionStart).split('\n')
+  $('cursor').textContent = 'Ln ' + lines.length + '  Col ' + (lines.at(-1).length + 1)
+}
 editor.oninput = () => {
   if (!active) return
+  if (diagnostics.some(d => d.path === active.path)) {
+    diagnostics = diagnostics.filter(d => d.path !== active.path)
+    showProblems()
+  }
   active.text = editor.value
   tabBar()
   highlight()
@@ -130,6 +157,7 @@ function switchPane(id) {
   const modelViewport = id === 'scene' && (!scene || active === modelTab)
   if (modelViewport) id = 'studio'
   pane = id
+  $('cursor').hidden = id !== 'code'
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
   for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === (modelViewport ? 'scene' : id))
   if (id === 'code') {
@@ -145,8 +173,18 @@ function switchPane(id) {
 function inspector() {
   const panel = $('inspector')
   const heading = document.createElement('h2')
-  heading.textContent = pane === 'studio' ? 'Model' : 'Scene'
+  heading.textContent = pane === 'studio' ? 'Model' : pane === 'code' ? 'Game code' : 'Scene'
   panel.replaceChildren(heading)
+  if (pane === 'code') {
+    if (hasGame()) {
+      for (const path of ['src/game.cpp', 'src/collect.c', 'src/neon_game.h']) {
+        if (info.files.includes(path)) panel.append(button(path.split('/').pop(), () => open(path), active?.path === path))
+      }
+      panel.append(button('Build game   F7', () => buildGame(false)), button('Build & play   F5', actions.play))
+    }
+    panel.append(button('New scene', actions.new))
+    return
+  }
   if (pane === 'studio') {
     if (!model) return
     if (model.session) {
@@ -335,7 +373,85 @@ async function task(action) {
   }
   await poll()
 }
+function showProblems() {
+  $('problemCount').textContent = 'Problems' + (diagnostics.length ? '  ' + diagnostics.length : '')
+  $('diagnostics').replaceChildren(...diagnostics.map(d => {
+    const row = button('', async () => {
+      if (!d.path) return
+      await open(d.path)
+      const lines = editor.value.split('\n')
+      const start = lines.slice(0, d.line - 1).reduce((n, line) => n + line.length + 1, 0)
+      const offset = Math.min(editor.value.length, start + Math.max(0, d.column - 1))
+      editor.focus()
+      editor.setSelectionRange(offset, offset)
+      editor.scrollTop = Math.max(0, (d.line - 3) * 22)
+      scroll()
+    })
+    row.className = d.severity
+    const location = document.createElement('strong')
+    location.textContent = d.path ? d.path + ':' + d.line + ':' + d.column : 'Build'
+    const message = document.createElement('span')
+    message.textContent = d.message
+    row.append(location, message)
+    if (d.hint) {
+      const hint = document.createElement('small')
+      hint.textContent = d.hint
+      row.append(hint)
+    }
+    return row
+  }))
+  annotate()
+}
+async function buildGame(play) {
+  if (building) return
+  building = true
+  files()
+  $('play').disabled = true
+  status('Building C/C++ game…')
+  try {
+    for (const tab of tabs.values()) if (isSource(tab.path)) await save(tab)
+    const result = JSON.parse(await invoke('build_game', {play}))
+    log([result.log])
+    diagnostics = result.problems
+    if (!result.ok && !diagnostics.length) {
+      diagnostics.push({severity:'error', message:'Build failed. Open Console for the compiler output.'})
+      $('console').hidden = false
+    }
+    showProblems()
+    $('problems').hidden = !diagnostics.length
+    if (!result.ok) {
+      status('Fix the highlighted errors before playing.')
+      return
+    }
+    status('Game built successfully')
+    if (play) {
+      keys.clear()
+      switchPane('studio')
+    }
+  } catch (error) {
+    diagnostics = [{severity:'error', message:String(error)}]
+    showProblems()
+    $('problems').hidden = false
+    report(error)
+  } finally {
+    building = false
+    $('play').disabled = false
+    files()
+  }
+}
+async function createSource(name) {
+  const paths = await invoke('create_source', {name})
+  info.files.unshift(...paths)
+  await open(name ? paths[0] : 'src/game.cpp')
+}
 const actions = {
+  gameCode: () => createSource(''),
+  newSource: () => {
+    $('sourceDialog').showModal()
+    $('sourceName').focus()
+  },
+  problems: () => $('problems').hidden = !$('problems').hidden,
+  buildGame: () => buildGame(false),
   save: () => save(pane === 'studio' ? modelTab : active),
   restart: () => studio('restart'),
   end: () => studio('stop'),
@@ -347,6 +463,7 @@ const actions = {
     await open(path)
   },
   play: () => {
+    if (hasGame() && !model?.session) return buildGame(true)
     if (pane !== 'studio') switchPane('studio')
     keys.clear()
     return studio(playing ? 'pause' : 'play')
@@ -385,6 +502,13 @@ $('query').onkeydown = event => {
   if (event.key === 'Enter') $('commands').firstElementChild?.click()
 }
 $('filter').oninput = files
+$('cancelSource').onclick = () => $('sourceDialog').close()
+$('sourceForm').onsubmit = event => {
+  event.preventDefault()
+  const name = $('sourceName').value
+  $('sourceDialog').close()
+  run(() => createSource(name))()
+}
 $('quality').onclick = () => {
   extra = !extra
   $('quality').textContent = extra ? 'Extra High' : 'Preview'
@@ -397,7 +521,7 @@ for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclic
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
   const shortcuts = {s:'save',p:'palette',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
-  const name = key === 'f5' ? 'play' : event.ctrlKey && (event.shiftKey ? {r:'render',v:'validate'}[key] : shortcuts[key])
+  const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {r:'render',v:'validate'}[key] : shortcuts[key])
   if (name) {
     event.preventDefault()
     run(actions[name])()
@@ -438,7 +562,7 @@ run(async () => {
   $('engine').textContent = info.cli ? 'Engine connected' : 'Engine CLI unavailable'
   for (const tool of info.tools) $('tool').add(new Option(tool.name,tool.name))
   files()
-  const first = info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => path.endsWith('.model.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
+  const first = hasGame() && info.files.includes('src/game.cpp') ? 'src/game.cpp' : info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => path.endsWith('.model.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
   if (first) await open(first)
   else switchPane('code')
   setInterval(run(async () => {

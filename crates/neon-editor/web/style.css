@@ -55,4 +55,18 @@ dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line);
 dialog::backdrop { background:#0007 }
 dialog input { width:100% }
 #commands { max-height:50vh }
+#starter { margin:8px 12px 0; border:1px solid var(--line); color:var(--accent) }
+#numbers span { display:block; height:22px }
+#numbers .error { color:#ff828c; box-shadow:inset 3px 0 #ff6977 }
+#problems { flex:0 0 24%; min-height:100px; display:flex; flex-direction:column; border-top:1px solid var(--line) }
+#diagnostics button { display:grid; grid-template-columns: minmax(130px, 26%) 1fr; gap:4px 12px; text-align:left; width:100%; white-space:normal; padding:9px 16px; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+#diagnostics .error strong { color:#fa737f }
+#diagnostics .warning strong { color:#e7ad55 }
+#diagnostics small { grid-column:2; color:var(--muted); font-size:12px }
+#cursor { font-variant-numeric:tabular-nums; white-space:nowrap; margin-right:12px }
+#sourceForm input { width:100%; margin:0 0 12px }
+#sourceForm button { float:right; margin-left:6px }
+button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+#files button { display:block; line-height:1.55 }
+#inspector>button { flex-shrink:0 }
 @media(max-width:1050px) { header { gap:2px } header button { padding:6px } }

@@ -1,4 +1,5 @@
 mod app;
+mod game_code;
 mod present;
 mod selftest;
 mod studio;
@@ -28,6 +29,7 @@ KEY BINDINGS:
     Ctrl+S save      Ctrl+B build engine      Ctrl+T run tests
     Ctrl+P palette   Ctrl+J console           Ctrl+1/2/3 panes
     Ctrl+N new scene Ctrl+Shift+V validate    F5 play / pause viewport
+    F7 build C/C++ game code
 ";
 
 fn main() -> ExitCode {

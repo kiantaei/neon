@@ -1,4 +1,5 @@
 use crate::studio::Studio;
+use crate::game_code;
 use neon_core::{
     highlight::{Highlighter, Language},
     mesh::PrimitiveKind,
@@ -21,6 +22,7 @@ struct Workspace {
     watched: Option<(PathBuf, std::time::SystemTime)>,
     job: Option<Job>,
     build_pending: bool,
+    game_building: bool,
 }
 
 type Editor<'a> = State<'a, Mutex<Workspace>>;
@@ -376,6 +378,34 @@ fn create_model(state: Editor, name: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn create_source(state: Editor, name: String) -> Result<Vec<String>, String> {
+    let ws = state.lock().unwrap();
+    game_code::create(&ws.project, &name)
+}
+
+#[tauri::command]
+async fn build_game(state: Editor<'_>, play: bool) -> Result<String, String> {
+    let project = {
+        let mut ws = state.lock().unwrap();
+        if ws.game_building {
+            return Err("A game build is already running".into());
+        }
+        ws.game_building = true;
+        ws.project.clone()
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || game_code::build(&project, play)).await;
+    let mut ws = state.lock().unwrap();
+    ws.game_building = false;
+    let (report, script) = result.map_err(|e| e.to_string())??;
+    if let Some(script) = script {
+        ws.studio.stop();
+        ws.studio.script = Some(script);
+        ws.studio.play();
+    }
+    Ok(report.to_compact_string())
+}
+
+#[tauri::command]
 fn studio(
     state: Editor,
     action: String,
@@ -444,8 +474,12 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     settings.shadows = studio.game.is_none();
     let mut pixels = studio.render_frame(settings).pixels;
     if let Some(game) = &studio.game {
-        let debug = format!("{} · XYZ {:.2} {:.2} {:.2} · tick {}", game.hud(),
-            game.position.x, game.position.y, game.position.z, game.ticks);
+        let debug = if !studio.is_playing() && !game.status.is_over() {
+            studio.status.clone()
+        } else {
+            format!("{} · XYZ {:.2} {:.2} {:.2} · speed {:.1} · tick {}", game.hud(),
+                game.position.x, game.position.y, game.position.z, game.config.speed, game.ticks)
+        };
         pixels.extend_from_slice(debug.as_bytes());
     }
     Ok(tauri::ipc::Response::new(pixels))
@@ -464,6 +498,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         watched: None,
         job: None,
         build_pending: false,
+        game_building: false,
     };
     tauri::Builder::default()
         .manage(Mutex::new(ws))
@@ -480,6 +515,8 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             poll,
             mcp,
             studio,
+            create_source,
+            build_game,
             select_model,
             create_model,
             game_input,

@@ -38,6 +38,7 @@ pub struct Studio {
     /// The playable session, once the user pressed Play.
     pub game: Option<Runtime>,
     viewport: Option<ModelViewport>,
+    pub script: Option<crate::game_code::Script>,
     /// Whether the game is ticking.
     pub playing: bool,
     /// Classified output of the game and the engine.
@@ -66,6 +67,7 @@ impl Studio {
             selected: 0,
             game: None,
             viewport: None,
+            script: None,
             playing: false,
             log: DebugLog::new(2000),
             status: "studio ready".to_string(),
@@ -118,9 +120,24 @@ impl Studio {
             let Some(game) = self.game.as_mut() else {
                 return;
             };
+            let points = match &mut self.script {
+                Some(script) => match script.tick(game, input) {
+                    Ok(points) => points,
+                    Err(error) => {
+                        self.playing = false;
+                        self.script = None;
+                        self.status = error.clone();
+                        self.note(Stream::Stderr, error);
+                        return;
+                    }
+                },
+                None => 10,
+            };
+            let previous_score = game.score;
             game.input = input;
             // Clamp the step so a stalled UI never teleports the player.
             game.update(dt.min(0.1));
+            game.score = previous_score + (game.score - previous_score) / 10 * points;
             if game.status == Status::Running {
                 None
             } else {
@@ -177,6 +194,7 @@ impl Studio {
         self.playing = false;
         self.game = None;
         self.viewport = None;
+        self.script = None;
         self.hold = 0;
         self.jump = false;
         self.note(Stream::Ide, "play: stopped".to_string());

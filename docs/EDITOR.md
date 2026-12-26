@@ -30,6 +30,20 @@ Use the Explorer to open a file and Ctrl+S to save. The editor checks the origin
 
 Ctrl+P opens the command palette. Ctrl+1 through Ctrl+4 switch between Code, Viewport, Studio and MCP.
 
+## C and C++ game code
+
+Install CMake 3.20 or newer and a C17/C++20 compiler. On Windows, install the Visual Studio 2022 Desktop development with C++ workload. On Linux, install GCC and G++.
+
+Choose **Create game code** in Explorer to create the starter files. Existing projects with `src/neon_game.h` use their own code. **＋ File** adds a C, C++ or header file in `src/`. Keep the source files directly in that directory.
+
+- `game.cpp` implements `neon_tick`. NEON passes the player's position, controls, elapsed time and pickup count. Set the speed, jump, gravity, pickup radius and points per pickup.
+- `collect.c` implements the scoring function used by the starter game.
+- `neon_game.h` defines the shared C interface. The IDE supplies the entry point, so game files should define `neon_tick` instead of `main`.
+
+Press **F7** to save and build. The Problems panel shows compiler errors and warnings. Click a diagnostic to jump to the file, line and column. The Console includes the full compiler output.
+
+Press **F5** to build and play. The NEON Studio simulation uses the active model as the player. The game code runs in a separate process during play. Use only trusted source files. F5 pauses or resumes a session, and Esc stops it. Stop and press F5 again to rebuild after editing.
+
 ## PNG rendering
 
 Open a renderable scene such as `assets/Showcase.scene.json`. Choose Render PNG or press Ctrl+Shift+R. The editor saves pending scene changes and runs the engine CLI. The PNG is written next to the scene.
