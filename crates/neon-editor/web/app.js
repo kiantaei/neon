@@ -99,14 +99,20 @@ async function save(tab = active) {
   tabBar()
   status('Saved ' + path)
 }
+let caretLine = 0
 function scroll() {
+  $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
   $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
   $('syntax').scrollLeft = editor.scrollLeft
 }
+let gutterKey
 function annotate() {
   const rows = new Set(diagnostics.filter(d => d.path === active?.path && d.severity === 'error').map(d => d.line))
   const numbers = document.createDocumentFragment()
   const count = editor.value.split('\n').length
+  const key = [count, ...rows].join(',')
+  if (key === gutterKey) return
+  gutterKey = key
   for (let i = 1; i <= count; i++) {
     const line = document.createElement('span')
     line.textContent = i
@@ -124,9 +130,10 @@ function highlight() {
   annotate()
   scroll()
   if (!active || text.length > 300000) return
+  const path = active.path
   highlightTimer = setTimeout(run(async () => {
-    const rows = await invoke('highlight', {path: active.path, text, light: info.light})
-    if (version !== highlightVersion) return
+    const rows = await invoke('highlight', {path, text, light: info.light})
+    if (version !== highlightVersion || active?.path !== path || editor.value !== text) return
     const fragment = document.createDocumentFragment()
     for (const row of rows) {
       for (const [word, color] of row) {
@@ -141,9 +148,17 @@ function highlight() {
     scroll()
   }), 100)
 }
-editor.onscroll = scroll
+let scrollFrame
+editor.onscroll = () => {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    scroll()
+  })
+}
 editor.onselectionchange = () => {
   const lines = editor.value.slice(0, editor.selectionStart).split('\n')
+  caretLine = lines.length - 1
+  $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
   $('cursor').textContent = 'Ln ' + lines.length + '  Col ' + (lines.at(-1).length + 1)
 }
 editor.oninput = () => {
@@ -152,15 +167,62 @@ editor.oninput = () => {
     diagnostics = diagnostics.filter(d => d.path !== active.path)
     showProblems()
   }
+  const wasDirty = active.text !== active.original
   active.text = editor.value
-  tabBar()
+  if (wasDirty !== (active.text !== active.original)) tabBar()
   highlight()
 }
 editor.onkeydown = event => {
-  if (event.key !== 'Tab') return
+  if (event.ctrlKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    $('findBar').hidden = false
+    const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd)
+    if (selected && !selected.includes('\n')) $('findText').value = selected
+    $('findText').focus()
+    $('findText').select()
+    return
+  }
+  if (event.key !== 'Tab' || editor.readOnly || event.ctrlKey) return
   event.preventDefault()
-  editor.setRangeText('    ', editor.selectionStart, editor.selectionEnd, 'end')
+  const {value, selectionStart: start, selectionEnd: end} = editor
+  if (start === end && !event.shiftKey) {
+    editor.setRangeText('    ', start, end, 'end')
+  } else {
+    const first = value.slice(0,start).lastIndexOf('\n') + 1
+    const last = end > start && value[end-1] === '\n' ? end-1 : end
+    const lines = value.slice(first,last).split('\n')
+    const changed = lines.map(line => event.shiftKey ? line.replace(/^( {1,4}|\t)/, '') : '    ' + line)
+    editor.setRangeText(changed.join('\n'), first, last, 'select')
+    if (start === end) editor.selectionStart = editor.selectionEnd
+  }
   editor.oninput()
+}
+function findMatch(backward) {
+  const query = $('findText').value
+  if (!query) return
+  const text = editor.value
+  let index = backward ? (editor.selectionStart >= query.length ?
+    text.lastIndexOf(query, editor.selectionStart - query.length) : -1) :
+    text.indexOf(query, editor.selectionEnd)
+  if (index < 0) index = backward ? text.lastIndexOf(query) : text.indexOf(query)
+  $('findResult').textContent = index < 0 ? 'No matches' : ''
+  if (index < 0) return
+  editor.setSelectionRange(index, index + query.length)
+  const prefix = text.slice(0,index)
+  editor.scrollTop = (prefix.split('\n').length - 1) * 22 - editor.clientHeight / 2
+  const column = prefix.slice(prefix.lastIndexOf('\n') + 1).replaceAll('\t','    ').length
+  editor.scrollLeft = column * 8.4 - editor.clientWidth / 2
+  scroll()
+}
+$('findNext').onclick = () => findMatch(false)
+$('findPrev').onclick = () => findMatch(true)
+$('findClose').onclick = () => {
+  $('findBar').hidden = true
+  editor.focus()
+}
+$('findBar').onkeydown = event => {
+  if (event.key === 'Escape') $('findClose').click()
+  if (event.key === 'Enter' && event.target === $('findText')) findMatch(event.shiftKey)
 }
 function switchPane(id) {
   const modelViewport = id === 'scene' && (!scene || active === modelTab)

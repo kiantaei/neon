@@ -106,3 +106,14 @@ footer button:hover { color:#fff; background:#ffffff22 }
   #printArea img { max-width:100%; height:auto }
   #printArea [hidden] { display:none !important }
 }
+
+#tabs { overflow-x:auto; scrollbar-width:thin }
+.tab { flex:none }
+.tab button, #panes button { transition:background-color 120ms,color 120ms }
+#code::before { content:""; position:absolute; inset:var(--line-top,14px) 0 auto; height:22px; background:color-mix(in srgb,var(--accent) 7%,transparent) }
+#code #numbers { border-right:1px solid var(--line) }
+#code #syntax { pointer-events:none }
+#code #findBar { inset:8px 18px auto auto; z-index:3; display:flex; align-items:center; gap:3px; padding:5px; max-width:95%; background:var(--panel); border:1px solid var(--line); border-radius:7px; box-shadow:0 8px 24px #0004 }
+#findText { min-width:0; background:var(--bg); border-color:var(--line) }
+#findText:focus { outline:1px solid var(--accent) }
+#findResult { color:var(--muted); font-size:12px }

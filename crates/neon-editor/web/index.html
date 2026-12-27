@@ -36,6 +36,13 @@
         <button data-action="save" id="save">Save</button>
       </nav>
       <article id="code">
+        <div id="findBar" role="search" hidden>
+          <input id="findText" aria-label="Find in file" placeholder="Find in file">
+          <span id="findResult" role="status"></span>
+          <button id="findPrev" title="Previous match (Shift+Enter)">↑</button>
+          <button id="findNext" title="Next match (Enter)">↓</button>
+          <button id="findClose" title="Close (Esc)">×</button>
+        </div>
         <pre id="numbers"></pre><pre id="syntax"></pre>
         <textarea id="editor" spellcheck="false" wrap="off" aria-label="Source editor"></textarea>
       </article>
