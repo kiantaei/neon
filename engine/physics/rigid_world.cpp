@@ -16,22 +16,26 @@ constexpr f32 kMargin = 0.01f;  // contacts are created slightly before touching
 constexpr f32 kSlop = 0.005f;   // penetration left uncorrected to avoid jitter
 constexpr f32 kBeta = 0.2f;     // fraction of penetration removed per step
 constexpr f32 kBounceSpeed = 1.0f;
+constexpr f32 kSleepSpeed = 0.05f; // m/s and rad/s
+constexpr f32 kSleepDelay = 0.5f;  // seconds
 
-std::array<Vec3, 3> axes_of(const RigidBox& box) {
+std::array<Vec3, 3> axes_of(const RigidBody& box) {
     return {box.orientation.rotate(Vec3(1, 0, 0)), box.orientation.rotate(Vec3(0, 1, 0)),
             box.orientation.rotate(Vec3(0, 0, 1))};
 }
 
 // Half the length of the box's shadow on a unit axis.
-f32 extent_on(const RigidBox& box, const std::array<Vec3, 3>& axes, const Vec3& axis) {
+f32 extent_on(const RigidBody& box, const std::array<Vec3, 3>& axes, const Vec3& axis) {
+    if (box.shape == Shape::Sphere) return box.radius;
     f32 result = 0.0f;
     for (int i = 0; i < 3; ++i) result += box.half_extents[i] * std::abs(math::dot(axes[i], axis));
     return result;
 }
 
-// World-space inverse inertia tensor of a solid box applied to v.
-Vec3 apply_inverse_inertia(const RigidBox& box, const Vec3& v) {
+// World-space inverse inertia tensor of a solid body applied to v.
+Vec3 apply_inverse_inertia(const RigidBody& box, const Vec3& v) {
     if (box.mass <= 0.0f) return Vec3(0, 0, 0);
+    if (box.shape == Shape::Sphere) return v * (2.5f / (box.mass * box.radius * box.radius));
     const Vec3 h = box.half_extents;
     const Vec3 local = box.orientation.conjugate().rotate(v);
     const f32 k = 3.0f / box.mass;
@@ -77,9 +81,50 @@ void reduce_to_four(std::vector<Contact>& points, const Vec3& normal) {
     points = std::move(kept);
 }
 
+// Contact between two spheres; the normal points from a toward b.
+bool sphere_sphere(const RigidBody& a, const RigidBody& b, Vec3& normal, Vec3& point,
+                   f32& penetration) {
+    const Vec3 d = b.position - a.position;
+    const f32 distance = d.length();
+    penetration = a.radius + b.radius - distance;
+    if (penetration < -kMargin) return false;
+    normal = distance > 1e-6f ? d * (1.0f / distance) : Vec3(0, 1, 0);
+    point = a.position + normal * (a.radius - penetration * 0.5f);
+    return true;
+}
+
+// Contact between a box and a sphere; the normal points from box to sphere.
+bool box_sphere(const RigidBody& box, const RigidBody& ball, Vec3& normal, Vec3& point,
+                f32& penetration) {
+    const Vec3 h = box.half_extents;
+    const Vec3 centre = box.orientation.conjugate().rotate(ball.position - box.position);
+    Vec3 closest(std::clamp(centre.x, -h.x, h.x), std::clamp(centre.y, -h.y, h.y),
+                 std::clamp(centre.z, -h.z, h.z));
+    Vec3 local_normal = centre - closest;
+    const f32 distance = local_normal.length();
+    if (distance > 1e-6f) {
+        penetration = ball.radius - distance;
+        if (penetration < -kMargin) return false;
+        local_normal = local_normal * (1.0f / distance);
+    } else {
+        // The centre is inside the box: leave through the nearest face.
+        int axis = 0;
+        for (int i = 1; i < 3; ++i)
+            if (h[i] - std::abs(centre[i]) < h[axis] - std::abs(centre[axis])) axis = i;
+        const f32 sign = centre[axis] < 0.0f ? -1.0f : 1.0f;
+        penetration = ball.radius + h[axis] - std::abs(centre[axis]);
+        local_normal = Vec3(axis == 0 ? sign : 0.0f, axis == 1 ? sign : 0.0f,
+                            axis == 2 ? sign : 0.0f);
+        closest = centre + local_normal * (h[axis] - std::abs(centre[axis]));
+    }
+    normal = box.orientation.rotate(local_normal);
+    point = box.position + box.orientation.rotate(closest) - normal * (penetration * 0.5f);
+    return true;
+}
+
 } // namespace
 
-u32 RigidWorld::add_box(const RigidBox& box) {
+u32 RigidWorld::add_body(const RigidBody& box) {
     const auto finite = [](const Vec3& v) {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     };
@@ -89,14 +134,36 @@ u32 RigidWorld::add_box(const RigidBox& box) {
         !finite(box.half_extents) || box.half_extents.x <= 0.0f || box.half_extents.y <= 0.0f ||
         box.half_extents.z <= 0.0f || !std::isfinite(box.mass) || box.mass < 0.0f ||
         !(box.friction >= 0.0f) || !(box.restitution >= 0.0f) || !std::isfinite(q_length) ||
-        q_length < 1e-8f)
-        throw std::invalid_argument("invalid rigid box parameters");
-    boxes_.push_back(box);
-    boxes_.back().orientation = q.normalized();
-    return static_cast<u32>(boxes_.size() - 1);
+        q_length < 1e-8f || !std::isfinite(box.radius) || box.radius <= 0.0f ||
+        !(box.angular_damping >= 0.0f))
+        throw std::invalid_argument("invalid rigid body parameters");
+    bodies_.push_back(box);
+    bodies_.back().orientation = q.normalized();
+    State state;
+    state.position = bodies_.back().position;
+    state.orientation = bodies_.back().orientation;
+    state_.push_back(state);
+    return static_cast<u32>(bodies_.size() - 1);
 }
 
-bool RigidWorld::collide(const RigidBox& a, const RigidBox& b, Manifold& out) const {
+bool RigidWorld::collide(const RigidBody& a, const RigidBody& b, Manifold& out) const {
+    if (a.shape == Shape::Sphere || b.shape == Shape::Sphere) {
+        Contact contact;
+        Vec3 normal;
+        bool hit;
+        if (a.shape == Shape::Sphere && b.shape == Shape::Sphere) {
+            hit = sphere_sphere(a, b, normal, contact.point, contact.penetration);
+        } else if (a.shape == Shape::Box) {
+            hit = box_sphere(a, b, normal, contact.point, contact.penetration);
+        } else {
+            hit = box_sphere(b, a, normal, contact.point, contact.penetration);
+            normal = -normal;
+        }
+        if (!hit) return false;
+        out.normal = normal;
+        out.contacts.assign(1, contact);
+        return true;
+    }
     const auto ax = axes_of(a);
     const auto bx = axes_of(b);
     const Vec3 d = b.position - a.position;
@@ -156,8 +223,8 @@ bool RigidWorld::collide(const RigidBox& a, const RigidBox& b, Manifold& out) co
     }
 
     // Face contact: clip the most opposed face of the other box to this one.
-    const RigidBox& ref = use_b ? b : a;
-    const RigidBox& inc = use_b ? a : b;
+    const RigidBody& ref = use_b ? b : a;
+    const RigidBody& inc = use_b ? a : b;
     const auto& rx = use_b ? bx : ax;
     const auto& ix = use_b ? ax : bx;
     const int r = use_b ? index_b : index_a;
@@ -205,13 +272,13 @@ void RigidWorld::detect() {
     // Sweep and prune along X.
     struct Span { u32 index; Vec3 lo, hi; };
     std::vector<Span> spans;
-    spans.reserve(boxes_.size());
-    for (u32 i = 0; i < boxes_.size(); ++i) {
-        const auto ax = axes_of(boxes_[i]);
-        Vec3 e(extent_on(boxes_[i], ax, Vec3(1, 0, 0)), extent_on(boxes_[i], ax, Vec3(0, 1, 0)),
-               extent_on(boxes_[i], ax, Vec3(0, 0, 1)));
+    spans.reserve(bodies_.size());
+    for (u32 i = 0; i < bodies_.size(); ++i) {
+        const auto ax = axes_of(bodies_[i]);
+        Vec3 e(extent_on(bodies_[i], ax, Vec3(1, 0, 0)), extent_on(bodies_[i], ax, Vec3(0, 1, 0)),
+               extent_on(bodies_[i], ax, Vec3(0, 0, 1)));
         e += Vec3(kMargin, kMargin, kMargin);
-        spans.push_back({i, boxes_[i].position - e, boxes_[i].position + e});
+        spans.push_back({i, bodies_[i].position - e, bodies_[i].position + e});
     }
     std::sort(spans.begin(), spans.end(),
               [](const Span& a, const Span& b) { return a.lo.x < b.lo.x; });
@@ -225,15 +292,23 @@ void RigidWorld::detect() {
                 continue;
             const u32 a = std::min(spans[i].index, spans[j].index);
             const u32 b = std::max(spans[i].index, spans[j].index);
-            if (boxes_[a].mass <= 0.0f && boxes_[b].mass <= 0.0f) continue;
+            if (bodies_[a].mass <= 0.0f && bodies_[b].mass <= 0.0f) continue;
 
             Manifold manifold;
             manifold.a = a;
             manifold.b = b;
-            if (!collide(boxes_[a], boxes_[b], manifold)) continue;
+            if (!collide(bodies_[a], bodies_[b], manifold)) continue;
 
             const auto old = manifolds_.find({a, b});
-            const RigidBox& box_a = boxes_[a];
+            if (old != manifolds_.end() && inactive(a) && inactive(b)) {
+                // Nothing moved: keep the contacts and their stored impulses.
+                contact_count_ += old->second.contacts.size();
+                next.emplace(old->first, old->second);
+                continue;
+            }
+            const RigidBody& box_a = bodies_[a];
+            const bool round =
+                box_a.shape == Shape::Sphere || bodies_[b].shape == Shape::Sphere;
             std::vector<Contact> previous;
             if (old != manifolds_.end()) previous = old->second.contacts;
             for (Contact& contact : manifold.contacts) {
@@ -242,7 +317,8 @@ void RigidWorld::detect() {
                 // Warm start from the nearest point of the previous step. Each
                 // old point is used once, so no impulse is ever counted twice.
                 usize nearest = previous.size();
-                f32 best = 0.1f * 0.1f;
+                // A rolling sphere's single contact is always the same one.
+                f32 best = round ? F32_INF : 0.1f * 0.1f;
                 for (usize k = 0; k < previous.size(); ++k) {
                     const f32 distance = (previous[k].local_a - contact.local_a).length_sq();
                     if (distance < best) {
@@ -263,13 +339,13 @@ void RigidWorld::detect() {
 }
 
 void RigidWorld::solve(f32 dt) {
-    std::vector<Vec3> push(boxes_.size()), turn(boxes_.size()); // position correction only
+    std::vector<Vec3> push(bodies_.size()), turn(bodies_.size()); // position correction only
 
-    const auto apply = [](RigidBox& body, Vec3& v, Vec3& w, const Vec3& r, const Vec3& impulse) {
+    const auto apply = [](RigidBody& body, Vec3& v, Vec3& w, const Vec3& r, const Vec3& impulse) {
         v += impulse * body.inverse_mass();
         w += apply_inverse_inertia(body, math::cross(r, impulse));
     };
-    const auto effective_mass = [](const RigidBox& a, const RigidBox& b, const Vec3& ra,
+    const auto effective_mass = [](const RigidBody& a, const RigidBody& b, const Vec3& ra,
                                    const Vec3& rb, const Vec3& n) {
         const Vec3 ta = math::cross(apply_inverse_inertia(a, math::cross(ra, n)), ra);
         const Vec3 tb = math::cross(apply_inverse_inertia(b, math::cross(rb, n)), rb);
@@ -284,8 +360,9 @@ void RigidWorld::solve(f32 dt) {
     // Bounce targets come from the approach speed before any impulse is applied.
     for (auto& entry : manifolds_) {
         Manifold& m = entry.second;
-        RigidBox& a = boxes_[m.a];
-        RigidBox& b = boxes_[m.b];
+        if (inactive(m.a) && inactive(m.b)) continue;
+        RigidBody& a = bodies_[m.a];
+        RigidBody& b = bodies_[m.b];
         const f32 restitution = std::max(a.restitution, b.restitution);
         for (Contact& c : m.contacts) {
             const f32 speed = math::dot(relative(a.velocity, a.angular_velocity, b.velocity,
@@ -299,8 +376,9 @@ void RigidWorld::solve(f32 dt) {
     }
     for (auto& entry : manifolds_) {
         Manifold& m = entry.second;
-        RigidBox& a = boxes_[m.a];
-        RigidBox& b = boxes_[m.b];
+        if (inactive(m.a) && inactive(m.b)) continue;
+        RigidBody& a = bodies_[m.a];
+        RigidBody& b = bodies_[m.b];
         for (Contact& c : m.contacts) {
             c.friction_impulse -= m.normal * math::dot(c.friction_impulse, m.normal);
             const Vec3 impulse = m.normal * c.normal_impulse + c.friction_impulse;
@@ -312,8 +390,9 @@ void RigidWorld::solve(f32 dt) {
     for (u32 iteration = 0; iteration < iterations_; ++iteration) {
         for (auto& entry : manifolds_) {
             Manifold& m = entry.second;
-            RigidBox& a = boxes_[m.a];
-            RigidBox& b = boxes_[m.b];
+            if (inactive(m.a) && inactive(m.b)) continue;
+            RigidBody& a = bodies_[m.a];
+            RigidBody& b = bodies_[m.b];
             const Vec3 n = m.normal;
             const Vec3 t1 = math::cross(n, std::abs(n.x) < 0.7f ? Vec3(1, 0, 0) : Vec3(0, 1, 0))
                                 .normalized();
@@ -364,9 +443,10 @@ void RigidWorld::solve(f32 dt) {
         }
     }
 
-    for (u32 i = 0; i < boxes_.size(); ++i) {
-        RigidBox& body = boxes_[i];
-        if (body.mass <= 0.0f) continue;
+    for (u32 i = 0; i < bodies_.size(); ++i) {
+        RigidBody& body = bodies_[i];
+        if (inactive(i)) continue;
+        body.angular_velocity = body.angular_velocity * (1.0f / (1.0f + body.angular_damping * dt));
         body.position += (body.velocity + push[i]) * dt;
         const Vec3 w = body.angular_velocity + turn[i];
         const Quat spin = Quat(w.x, w.y, w.z, 0.0f) * body.orientation;
@@ -378,13 +458,115 @@ void RigidWorld::solve(f32 dt) {
     }
 }
 
+void RigidWorld::wake(u32 index) {
+    State& state = state_.at(index);
+    state.sleeping = false;
+    state.still_for = 0.0f;
+}
+
+void RigidWorld::set_sleeping_enabled(bool enabled) {
+    sleeping_enabled_ = enabled;
+    if (!enabled)
+        for (u32 i = 0; i < state_.size(); ++i) wake(i);
+}
+
+void RigidWorld::set_gravity(const Vec3& gravity) {
+    if ((gravity - gravity_).length_sq() > 0.0f)
+        for (u32 i = 0; i < state_.size(); ++i) wake(i);
+    gravity_ = gravity;
+}
+
+// Wakes bodies the caller has edited since the last step, and whatever they
+// were touching: a support that moves away must not leave a box hanging.
+void RigidWorld::wake_disturbed() {
+    for (u32 i = 0; i < bodies_.size(); ++i) {
+        const RigidBody& body = bodies_[i];
+        const State& state = state_[i];
+        const Quat q = body.orientation, p = state.orientation;
+        const bool moved = (body.position - state.position).length_sq() > 0.0f || q.x != p.x ||
+                           q.y != p.y || q.z != p.z || q.w != p.w;
+        const bool pushed = (state.sleeping || body.mass <= 0.0f) &&
+                            (body.velocity.length_sq() > 0.0f ||
+                             body.angular_velocity.length_sq() > 0.0f);
+        if (!moved && !pushed) continue;
+        wake(i);
+        for (const auto& entry : manifolds_) {
+            if (entry.second.a == i) wake(entry.second.b);
+            if (entry.second.b == i) wake(entry.second.a);
+        }
+    }
+}
+
+// Dynamic bodies joined by contacts form an island. Static bodies do not link
+// them, so two separate stacks on one floor sleep independently.
+std::vector<u32> RigidWorld::islands() const {
+    std::vector<u32> parent(bodies_.size());
+    for (u32 i = 0; i < parent.size(); ++i) parent[i] = i;
+    const auto root = [&](u32 i) {
+        while (parent[i] != i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    for (const auto& entry : manifolds_) {
+        const u32 a = entry.second.a, b = entry.second.b;
+        if (bodies_[a].mass > 0.0f && bodies_[b].mass > 0.0f) parent[root(a)] = root(b);
+    }
+    for (u32 i = 0; i < parent.size(); ++i) parent[i] = root(i);
+    return parent;
+}
+
+// One restless member wakes its whole island.
+void RigidWorld::wake_islands() {
+    const std::vector<u32> island = islands();
+    std::vector<bool> restless(bodies_.size(), false);
+    for (u32 i = 0; i < bodies_.size(); ++i)
+        if (bodies_[i].mass > 0.0f && !state_[i].sleeping && state_[i].still_for < kSleepDelay)
+            restless[island[i]] = true;
+    for (u32 i = 0; i < bodies_.size(); ++i)
+        if (state_[i].sleeping && restless[island[i]]) wake(i);
+}
+
+void RigidWorld::sleep_islands(f32 dt) {
+    const std::vector<u32> island = islands();
+    std::vector<bool> restless(bodies_.size(), false), touching(bodies_.size(), false);
+    for (const auto& entry : manifolds_) {
+        touching[island[entry.second.a]] = true;
+        touching[island[entry.second.b]] = true;
+    }
+    for (u32 i = 0; i < bodies_.size(); ++i) {
+        const RigidBody& body = bodies_[i];
+        State& state = state_[i];
+        if (body.mass <= 0.0f || state.sleeping) continue;
+        const bool still = body.velocity.length_sq() < kSleepSpeed * kSleepSpeed &&
+                           body.angular_velocity.length_sq() < kSleepSpeed * kSleepSpeed;
+        state.still_for = still ? state.still_for + dt : 0.0f;
+        if (state.still_for < kSleepDelay) restless[island[i]] = true;
+    }
+    const bool weightless = gravity_.length_sq() == 0.0f;
+    for (u32 i = 0; i < bodies_.size(); ++i) {
+        RigidBody& body = bodies_[i];
+        State& state = state_[i];
+        // Under gravity only something that is resting on something may sleep.
+        if (sleeping_enabled_ && body.mass > 0.0f && !restless[island[i]] &&
+            (weightless || touching[island[i]])) {
+            state.sleeping = true;
+            body.velocity = Vec3(0, 0, 0);
+            body.angular_velocity = Vec3(0, 0, 0);
+        }
+        state.position = body.position;
+        state.orientation = body.orientation;
+    }
+}
+
 void RigidWorld::step(f32 dt) {
     if (!std::isfinite(dt) || dt <= 0.0f)
         throw std::invalid_argument("physics step must be finite and positive");
-    for (RigidBox& body : boxes_)
-        if (body.mass > 0.0f) body.velocity += gravity_ * dt;
+    wake_disturbed();
     detect();
+    wake_islands();
+    for (u32 i = 0; i < bodies_.size(); ++i)
+        if (!inactive(i)) bodies_[i].velocity += gravity_ * dt;
     solve(dt);
+    sleep_islands(dt);
 }
 
 } // namespace physics
