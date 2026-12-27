@@ -9,9 +9,11 @@
 //! 3. screen tiles are rasterised by parallel worker bands into their own
 //!    depth-sorted colour band (no locks, no shared mutable state),
 //! 4. once a band's depth is resolved, each visible sample is shaded exactly
-//!    once with a directional light, a hemispheric ambient term, a Blinn-Phong
-//!    specular lobe and ray-cast soft shadows, so hidden surfaces cost no
-//!    lighting work,
+//!    once with a physically based model (GGX distribution, Smith-Slick
+//!    geometry, Schlick Fresnel) lit by a directional light and an analytic sky
+//!    environment, with ray-traced soft shadows and ambient occlusion from the
+//!    bounding volume hierarchies in [`crate::raytrace`], so hidden surfaces
+//!    cost no lighting work,
 //! 5. bands are concatenated, supersample-resolved, tone mapped (ACES) and
 //!    gamma encoded into RGBA8 ready for the GPU canvas or a PNG capture.
 //!
@@ -24,6 +26,7 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use crate::mesh::Mesh;
+use crate::raytrace::Occluders;
 use crate::viewport::{Camera, Vec3};
 
 /// Near clip distance in view space.
@@ -158,12 +161,12 @@ impl Default for Light {
         Self {
             direction: Vec3::new(-0.42, 0.86, 0.34).normalized(),
             color: [1.0, 0.96, 0.90],
-            intensity: 2.55,
+            intensity: 1.85,
             ambient: [0.13, 0.17, 0.24],
-            sky_top: [0.05, 0.09, 0.19],
-            sky_bottom: [0.19, 0.25, 0.33],
-            fog: [0.17, 0.21, 0.27],
-            fog_density: 0.010,
+            sky_top: [0.08, 0.15, 0.33],
+            sky_bottom: [0.34, 0.43, 0.55],
+            fog: [0.30, 0.37, 0.47],
+            fog_density: 0.0012,
             shadow_samples: 4,
         }
     }
@@ -227,6 +230,8 @@ pub struct Settings {
     pub shadows: bool,
     /// Exposure multiplier applied before tone mapping.
     pub exposure: f32,
+    /// Ambient-occlusion rays per shaded sample; `0` turns it off.
+    pub ambient_occlusion: u32,
 }
 
 impl Default for Settings {
@@ -237,7 +242,8 @@ impl Default for Settings {
             sampling: 2,
             threads: 0,
             shadows: true,
-            exposure: 1.15,
+            exposure: 0.7,
+            ambient_occlusion: 4,
         }
     }
 }
@@ -251,11 +257,13 @@ impl Settings {
             sampling: 3,
             threads: 0,
             shadows: true,
-            exposure: 1.25,
+            exposure: 0.7,
+            ambient_occlusion: 3,
         }
     }
 
-    /// Playable frame rates: one sample per pixel, no supersampling.
+    /// Playable frame rates: one sample per pixel, no supersampling and no
+    /// ambient occlusion — shadow rays alone carry the contact shading.
     pub fn realtime(width: usize, height: usize) -> Self {
         Self {
             width,
@@ -263,7 +271,8 @@ impl Settings {
             sampling: 1,
             threads: 0,
             shadows: true,
-            exposure: 1.15,
+            exposure: 0.7,
+            ambient_occlusion: 0,
         }
     }
 }
@@ -377,13 +386,10 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
     let threads = resolve_threads(settings.threads, render_height);
     let light = scene.light;
     let shadows = settings.shadows && light.shadow_samples > 0;
-    // Built once per frame: mesh bounds walk every vertex, far too slow to do
-    // for every shadow ray.
-    let casters = if shadows {
-        shadow_casters(&scene.instances, &scene.meshes)
-    } else {
-        Vec::new()
-    };
+    // Built once per frame: the hierarchies walk every triangle, far too slow to
+    // do per ray. Both shadows and ambient occlusion read from them.
+    let occluders = (shadows || settings.ambient_occlusion > 0)
+        .then(|| Occluders::new(&scene.instances, &scene.meshes));
     let bands = split_rows(render_height, threads);
 
     let mut band_pixels: Vec<Vec<u8>> = Vec::with_capacity(bands.len());
@@ -391,7 +397,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
         let mut handles = Vec::with_capacity(bands.len());
         for &(row_start, row_end) in &bands {
             let triangles = &prepared;
-            let casters = &casters;
+            let occluders = occluders.as_ref();
             handles.push(scope.spawn(move || {
                 render_band(
                     Band {
@@ -406,9 +412,11 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         light,
                         exposure: settings.exposure,
                         shadows,
+                        sampling,
+                        ambient_occlusion: settings.ambient_occlusion.min(16),
                     },
                     triangles,
-                    casters,
+                    occluders,
                 )
             }));
         }
@@ -451,31 +459,79 @@ pub fn shade(
     eye: Vec3,
     visibility: f32,
 ) -> [f32; 3] {
+    shade_occluded(point, normal, material, light, eye, visibility, 1.0)
+}
+
+/// Cook-Torrance shading — GGX distribution, Smith-Slick geometry and Schlick
+/// Fresnel — plus an analytic sky environment. `occlusion` dims only the
+/// indirect light, which is what makes contact areas read as contact.
+fn shade_occluded(
+    point: Vec3,
+    normal: Vec3,
+    material: Material,
+    light: &Light,
+    eye: Vec3,
+    visibility: f32,
+    occlusion: f32,
+) -> [f32; 3] {
     let n = normal.normalized();
     let l = light.direction.normalized();
     let to_eye = eye.sub(point);
-    let view = to_eye.normalized();
-    let half = l.add(view).normalized();
+    let v = to_eye.normalized();
+    let h = l.add(v).normalized();
 
-    let diffuse = n.dot(l).max(0.0);
-    let exponent = (2.0 / material.roughness.powi(4) - 2.0).clamp(2.0, 2048.0);
-    let specular = n.dot(half).max(0.0).powf(exponent) * (1.0 - material.roughness);
-    let hemisphere = 0.35 + 0.65 * (0.5 * n.y + 0.5);
+    let n_l = n.dot(l).max(0.0);
+    let n_v = n.dot(v).max(1e-4);
+    let n_h = n.dot(h).max(0.0);
+    let v_h = v.dot(h).max(0.0);
+
+    let roughness = material.roughness.clamp(0.05, 1.0);
+    let metallic = material.metallic.clamp(0.0, 1.0);
+    // GGX/Trowbridge-Reitz; alpha is roughness squared, so alpha^2 is r^4.
+    let alpha2 = roughness.powi(4);
+    let d = n_h * n_h * (alpha2 - 1.0) + 1.0;
+    let distribution = alpha2 / (std::f32::consts::PI * d * d).max(1e-7);
+    // Smith-Schlick visibility, already divided by 4 n.l n.v.
+    let k = (roughness + 1.0).powi(2) / 8.0;
+    let geometry = (n_v / (n_v * (1.0 - k) + k)) * (n_l / (n_l * (1.0 - k) + k));
+    let lobe = std::f32::consts::PI * distribution * geometry / (4.0 * n_v * n_l + 1e-4);
+
+    // Environment: ground bounce below, bright horizon, deeper sky overhead.
+    let reflected = n.scale(2.0 * n.dot(v)).sub(v);
+    let up = reflected.y.clamp(-1.0, 1.0);
+    let sharp = 1.0 - roughness;
+    let hemisphere = 0.5 * n.y + 0.5;
 
     let distance = to_eye.length();
     let mut color = [0.0f32; 3];
     for channel in 0..3 {
-        let ambient = light.ambient[channel] * hemisphere;
-        let direct =
-            light.color[channel] * light.intensity * diffuse * visibility.clamp(0.0, 1.0);
-        let highlight = light.color[channel]
-            * light.intensity
-            * specular
-            * visibility.clamp(0.0, 1.0)
-            * (0.35 + 0.65 * material.metallic);
-        color[channel] = material.color[channel] * (ambient + direct)
-            + highlight
-            + material.color[channel] * material.emissive;
+        let albedo = material.color[channel];
+        let f0 = 0.04 + (albedo - 0.04) * metallic;
+        let fresnel = f0 + (1.0 - f0) * (1.0 - v_h).powi(5);
+        let diffuse_weight = (1.0 - fresnel) * (1.0 - metallic);
+        let radiance = light.color[channel] * light.intensity * n_l * visibility.clamp(0.0, 1.0);
+        let direct = (diffuse_weight * albedo + fresnel * lobe) * radiance;
+
+        let ambient = light.ambient[channel];
+        let sky = ambient * (1.4 + 1.6 * hemisphere);
+        let indirect_diffuse = albedo * sky * (1.0 - metallic);
+
+        // The ground bounces sunlight back up, which keeps metals warm.
+        let ground = ambient + light.color[channel] * light.intensity * 0.12;
+        let horizon = light.sky_bottom[channel] + light.color[channel] * 0.55;
+        let zenith = light.sky_top[channel] * 1.8;
+        let mirror = if up >= 0.0 {
+            horizon + (zenith - horizon) * up.sqrt()
+        } else {
+            horizon + (ground - horizon) * (-up).sqrt()
+        };
+        let environment = mirror * sharp + sky * (1.0 - sharp);
+        let grazing = f0.max(sharp);
+        let env_fresnel = f0 + (grazing - f0) * (1.0 - n_v).powi(5);
+        let indirect_specular = environment * env_fresnel;
+
+        color[channel] =
+            direct + (indirect_diffuse + indirect_specular) * occlusion + albedo * material.emissive;
     }
 
     if light.fog_density > 0.0 {
@@ -536,8 +592,6 @@ struct Triangle {
     sb: [f32; 2],
     sc: [f32; 2],
     material: Material,
-    /// Index of the instance that produced this triangle (self-shadow skip).
-    instance: usize,
 }
 
 /// Everything a worker band needs.
@@ -554,19 +608,15 @@ struct Band {
     light: Light,
     exposure: f32,
     shadows: bool,
+    sampling: usize,
+    ambient_occlusion: u32,
 }
 
-fn negate(v: Vec3) -> Vec3 {
-    Vec3::new(-v.x, -v.y, -v.z)
-}
 
 fn mul(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
 }
 
-fn conjugate(q: [f32; 4]) -> [f32; 4] {
-    [-q[0], -q[1], -q[2], q[3]]
-}
 
 fn resolve_threads(requested: usize, rows: usize) -> usize {
     let threads = if requested == 0 {
@@ -636,7 +686,7 @@ fn prepare_triangles(
     let focal = (camera.fov_y * 0.5).tan();
     let mut triangles = Vec::new();
 
-    for (instance_index, instance) in scene.instances.iter().enumerate() {
+    for instance in &scene.instances {
         let Some(mesh) = scene.meshes.get(instance.mesh) else {
             continue;
         };
@@ -685,7 +735,6 @@ fn prepare_triangles(
                     sb,
                     sc,
                     material: instance.material,
-                    instance: instance_index,
                 });
             }
         }
@@ -739,7 +788,7 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], casters: &[ShadowCaster]) -> Vec<u8> {
+fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<u8> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
     let mut pixels = vec![0u8; rows * width * 4];
@@ -867,18 +916,36 @@ fn render_band(band: Band, triangles: &[Triangle], casters: &[ShadowCaster]) -> 
             .add(band.up.scale(view_point.y))
             .add(band.forward.scale(view_point.z));
 
-        let visibility = if band.shadows {
-            shadow_visibility(world, normal, casters, &band.light, triangle.instance)
-        } else {
-            1.0
+        // Each supersample turns the ray pattern by a different amount, so one
+        // resolved pixel averages far more directions than it casts itself.
+        let turn = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
+            / (band.sampling * band.sampling) as f32;
+        let visibility = match occluders {
+            Some(occluders) if band.shadows => {
+                // Supersamples share the work: each casts part of the rays.
+                let rays = band
+                    .light
+                    .shadow_samples
+                    .clamp(1, 8)
+                    .div_ceil(band.sampling as u32);
+                shadow_visibility(world, normal, occluders, &band.light, rays, turn)
+            }
+            _ => 1.0,
         };
-        let linear = shade(
+        let occlusion = match occluders {
+            Some(occluders) if band.ambient_occlusion > 0 => {
+                ambient_visibility(world, normal, occluders, band.ambient_occlusion, turn)
+            }
+            _ => 1.0,
+        };
+        let linear = shade_occluded(
             world,
             normal,
             triangle.material,
             &band.light,
             band.eye,
             visibility,
+            occlusion,
         );
         let encoded = tonemap(linear, band.exposure);
         pixels[slot * 4..slot * 4 + 4].copy_from_slice(&encoded);
@@ -886,133 +953,82 @@ fn render_band(band: Band, triangles: &[Triangle], casters: &[ShadowCaster]) -> 
     pixels
 }
 
-/// An instance reduced to what a shadow ray needs, in its own object space.
-struct ShadowCaster {
-    instance: usize,
-    position: Vec3,
-    inverse_rotation: [f32; 4],
-    inverse_scale: Vec3,
-    minimum: Vec3,
-    maximum: Vec3,
-}
+/// The golden angle: successive turns by it never line up.
+const GOLDEN_ANGLE: f32 = 2.399_963;
 
-fn shadow_casters(instances: &[Instance], meshes: &[Mesh]) -> Vec<ShadowCaster> {
-    let bounds: Vec<_> = meshes.iter().map(Mesh::bounds).collect();
-    let safe = |v: f32| if v.abs() < 1e-5 { 1e-5 } else { v };
-    instances
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instance)| {
-            let (minimum, maximum) = (*bounds.get(instance.mesh)?)?;
-            let scale = instance.scale;
-            Some(ShadowCaster {
-                instance: index,
-                position: instance.position,
-                inverse_rotation: conjugate(instance.rotation),
-                inverse_scale: invert(Vec3::new(safe(scale.x), safe(scale.y), safe(scale.z))),
-                minimum,
-                maximum,
-            })
-        })
-        .collect()
+/// Two unit vectors perpendicular to `n` and to each other.
+fn tangent_frame(n: Vec3) -> (Vec3, Vec3) {
+    let helper = if n.x.abs() < 0.7 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let t = helper.cross(n).normalized();
+    (t, n.cross(t))
 }
 
 /// Fraction of shadow rays that reach the light from `point`.
+///
+/// The rays fan out over a small disc standing in for the sun, so penumbrae
+/// widen with distance from the occluder instead of being a fixed blur.
 fn shadow_visibility(
     point: Vec3,
     normal: Vec3,
-    casters: &[ShadowCaster],
+    occluders: &Occluders,
     light: &Light,
-    skip: usize,
+    samples: u32,
+    turn: f32,
 ) -> f32 {
-    let samples = light.shadow_samples.clamp(1, 8) as usize;
     let direction = light.direction.normalized();
+    // A surface facing away gets no direct light whatever the rays say.
+    if normal.dot(direction) <= 0.0 {
+        return 0.0;
+    }
+    let samples = samples.clamp(1, 8);
     let origin = point.add(normal.scale(0.02));
-    let mut lit = 0usize;
-
-    // A fixed low-discrepancy offset pattern keeps this deterministic.
-    const OFFSETS: [(f32, f32); 8] = [
-        (0.0, 0.0),
-        (0.06, 0.0),
-        (-0.06, 0.0),
-        (0.0, 0.06),
-        (0.0, -0.06),
-        (0.045, 0.045),
-        (-0.045, 0.045),
-        (-0.045, -0.045),
-    ];
-    let side = if direction.y.abs() > 0.95 {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else {
-        direction.cross(Vec3::new(0.0, 1.0, 0.0)).normalized()
-    };
-    let side_up = side.cross(direction).normalized();
-
-    for offset in OFFSETS.iter().take(samples) {
+    let (side, side_up) = tangent_frame(direction);
+    let mut lit = 0;
+    for i in 0..samples {
+        let radius = 0.05 * ((i as f32 + 0.5) / samples as f32).sqrt();
+        let angle = i as f32 * GOLDEN_ANGLE + turn * std::f32::consts::TAU;
         let ray = direction
-            .add(side.scale(offset.0))
-            .add(side_up.scale(offset.1))
+            .add(side.scale(radius * angle.cos()))
+            .add(side_up.scale(radius * angle.sin()))
             .normalized();
-        if !occluded(origin, ray, casters, skip) {
+        if !occluders.occluded(origin, ray, f32::INFINITY) {
             lit += 1;
         }
     }
     lit as f32 / samples as f32
 }
 
-/// `true` when the ray hits any other instance's object-space bounding box.
-fn occluded(origin: Vec3, direction: Vec3, casters: &[ShadowCaster], skip: usize) -> bool {
-    casters.iter().any(|caster| {
-        if caster.instance == skip {
-            return false;
-        }
-        let local_origin = mul(
-            negate(caster.position)
-                .add(origin)
-                .rotate(caster.inverse_rotation),
-            caster.inverse_scale,
-        );
-        let local_direction = mul(
-            direction.rotate(caster.inverse_rotation),
-            caster.inverse_scale,
-        );
-        slab_intersection(local_origin, local_direction, caster.minimum, caster.maximum)
-    })
-}
-
-fn invert(v: Vec3) -> Vec3 {
-    Vec3::new(1.0 / v.x, 1.0 / v.y, 1.0 / v.z)
-}
-
-/// Slab test against an axis-aligned box.
-fn slab_intersection(origin: Vec3, direction: Vec3, minimum: Vec3, maximum: Vec3) -> bool {
-    let mut near = 0.001_f32;
-    let mut far = f32::INFINITY;
-    let axes = [
-        (origin.x, direction.x, minimum.x, maximum.x),
-        (origin.y, direction.y, minimum.y, maximum.y),
-        (origin.z, direction.z, minimum.z, maximum.z),
-    ];
-    for (origin, direction, minimum, maximum) in axes {
-        if direction.abs() < 1e-8 {
-            if origin < minimum || origin > maximum {
-                return false;
-            }
-            continue;
-        }
-        let inverse = 1.0 / direction;
-        let mut t0 = (minimum - origin) * inverse;
-        let mut t1 = (maximum - origin) * inverse;
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        near = near.max(t0);
-        far = far.min(t1);
-        if near > far {
-            return false;
+/// How open the hemisphere above `point` is, from short cosine-weighted rays.
+fn ambient_visibility(
+    point: Vec3,
+    normal: Vec3,
+    occluders: &Occluders,
+    rays: u32,
+    turn: f32,
+) -> f32 {
+    const RADIUS: f32 = 1.2;
+    const STRENGTH: f32 = 0.85;
+    let origin = point.add(normal.scale(0.02));
+    let (t, b) = tangent_frame(normal);
+    let mut hits = 0;
+    for i in 0..rays {
+        let u = (i as f32 + 0.5) / rays as f32;
+        let angle = i as f32 * GOLDEN_ANGLE + turn * std::f32::consts::TAU;
+        let r = u.sqrt();
+        let ray = t
+            .scale(r * angle.cos())
+            .add(b.scale(r * angle.sin()))
+            .add(normal.scale((1.0 - u).sqrt()))
+            .normalized();
+        if occluders.occluded(origin, ray, RADIUS) {
+            hits += 1;
         }
     }
-    true
+    1.0 - STRENGTH * hits as f32 / rays as f32
 }
 
 fn downsample(
@@ -1123,6 +1139,7 @@ mod tests {
             threads: 1,
             shadows: true,
             exposure: 1.15,
+            ambient_occlusion: 0,
         });
         assert_eq!(frame.width, 96);
         assert_eq!(frame.height, 54);
@@ -1160,6 +1177,7 @@ mod tests {
             threads: 1,
             shadows: false,
             exposure: 1.0,
+            ambient_occlusion: 0,
         });
         let centre = frame.pixel(16, 16);
         assert!(
@@ -1183,6 +1201,7 @@ mod tests {
             threads: 1,
             shadows: true,
             exposure: 1.0,
+            ambient_occlusion: 0,
         };
         let shaded = render(&scene, &camera, settings);
         let lit = render(&scene, &camera, Settings {
@@ -1228,6 +1247,7 @@ mod tests {
             threads: 1,
             shadows: true,
             exposure: 1.15,
+            ambient_occlusion: 4,
         };
         let single = render(&scene, &camera(), settings);
         let parallel = render(&scene, &camera(), Settings {
@@ -1247,8 +1267,72 @@ mod tests {
             threads: 2,
             shadows: false,
             exposure: 1.0,
+            ambient_occlusion: 0,
         });
         assert_eq!(frame.pixels.len(), 40 * 24 * 4);
+    }
+
+    #[test]
+    fn shadows_follow_the_silhouette_not_the_bounding_box() {
+        let mut scene = Scene::new();
+        let ball = scene.add_mesh(mesh::sphere(1.0, 32, 24));
+        scene.add_instance(Instance::new(ball, Vec3::new(0.0, 3.0, 0.0)));
+        let occluders = Occluders::new(&scene.instances, &scene.meshes);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        assert!(occluders.occluded(Vec3::new(0.0, 0.0, 0.0), up, f32::INFINITY));
+        // Inside the sphere's bounding box but outside the sphere itself.
+        assert!(!occluders.occluded(Vec3::new(0.9, 0.0, 0.9), up, f32::INFINITY));
+        // Nothing within reach.
+        assert!(!occluders.occluded(Vec3::new(0.0, 0.0, 0.0), up, 1.5));
+    }
+
+    #[test]
+    fn occluders_respect_scale_and_rotation() {
+        let mut scene = Scene::new();
+        let cube = scene.add_mesh(mesh::box_mesh());
+        let quarter = std::f32::consts::FRAC_1_SQRT_2;
+        // A long bar along X, turned a quarter turn to lie along Z.
+        scene.add_instance(
+            Instance::new(cube, Vec3::new(0.0, 2.0, 0.0))
+                .with_scale(Vec3::new(6.0, 0.5, 0.5))
+                .with_rotation([0.0, quarter, 0.0, quarter]),
+        );
+        let occluders = Occluders::new(&scene.instances, &scene.meshes);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        assert!(occluders.occluded(Vec3::new(0.0, 0.0, 2.5), up, f32::INFINITY));
+        assert!(!occluders.occluded(Vec3::new(2.5, 0.0, 0.0), up, f32::INFINITY));
+    }
+
+    #[test]
+    fn ambient_occlusion_darkens_contact_areas() {
+        let scene = ground_and_box();
+        let occluders = Occluders::new(&scene.instances, &scene.meshes);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let near = ambient_visibility(Vec3::new(0.6, 0.0, 0.0), up, &occluders, 16, 0.0);
+        let open = ambient_visibility(Vec3::new(5.0, 0.0, 0.0), up, &occluders, 16, 0.0);
+        assert!(near < open, "{near} should be darker than {open}");
+        assert_eq!(open, 1.0);
+    }
+
+    #[test]
+    fn metals_tint_highlights_and_stay_lit_by_the_sky() {
+        let light = Light::default();
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let eye = light.direction.scale(4.0);
+        let gold = Material::new([1.0, 0.7, 0.3]).with_metallic(1.0);
+        let lit = shade(Vec3::new(0.0, 0.0, 0.0), up, gold, &light, eye, 1.0);
+        assert!(lit[0] > lit[2], "a metal reflects in its own colour: {lit:?}");
+        let shadowed = shade(Vec3::new(0.0, 0.0, 0.0), up, gold, &light, eye, 0.0);
+        assert!(shadowed[0] > 0.05, "a shadowed metal must not be black");
+    }
+
+    #[test]
+    fn presets_spend_their_ray_budget_where_it_shows() {
+        // Captures can afford occlusion; play mode cannot, and says so.
+        assert!(Settings::high_quality(64, 36).ambient_occlusion > 0);
+        assert_eq!(Settings::realtime(64, 36).ambient_occlusion, 0);
+        assert!(Settings::default().ambient_occlusion > 0);
+        assert!(Settings::default().shadows);
     }
 
     #[test]

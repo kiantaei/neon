@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mesh;
 pub mod model;
 pub mod process;
+mod raytrace;
 pub mod project;
 pub mod render;
 pub mod scene;
