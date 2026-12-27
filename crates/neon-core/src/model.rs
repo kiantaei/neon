@@ -7,13 +7,27 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::glb;
 use crate::json::Json;
 use crate::mesh::{primitive, Mesh, PrimitiveKind};
 use crate::render::{self, Instance, Material, Scene};
 use crate::viewport::Vec3;
 
-/// One primitive in the model, with its transform and material.
+/// Size, in world units, that an imported model is fitted to.
+const IMPORT_SIZE: f32 = 3.0;
+
+/// A `.glb` file used as a node's geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Import {
+    /// Path of the file, relative to the model document.
+    pub file: String,
+    /// Loaded geometry; empty until resolved or when loading failed.
+    pub parts: Arc<Vec<glb::Part>>,
+}
+
+/// One primitive or imported file in the model, with its transform.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     /// Unique display name.
@@ -36,6 +50,9 @@ pub struct Node {
     pub detail: u32,
     /// Whether the node takes part in the render and the export.
     pub visible: bool,
+    /// Set for imported models; their materials come from the file, tinted by
+    /// `color`, and `kind`, `roughness`, `metallic` and `detail` are unused.
+    pub import: Option<Import>,
 }
 
 impl Node {
@@ -52,6 +69,7 @@ impl Node {
             metallic: 0.0,
             detail: 16,
             visible: true,
+            import: None,
         }
     }
 
@@ -81,13 +99,47 @@ impl Node {
 
     /// The generated, transformed mesh for this node.
     pub fn mesh(&self) -> Mesh {
-        let mut mesh = primitive(self.kind, self.detail);
-        mesh.name = self.name.clone();
-        mesh.transformed(
+        let mut merged = Mesh::new(self.name.clone());
+        for (mesh, _) in self.parts() {
+            let base = merged.vertices.len() as u32;
+            merged.vertices.extend(mesh.vertices);
+            merged.indices.extend(mesh.indices.iter().map(|i| i + base));
+        }
+        self.place(&merged)
+    }
+
+    /// Untransformed meshes with their materials: one for a primitive, one per
+    /// material for an import. A file that failed to load shows a magenta box.
+    pub fn parts(&self) -> Vec<(Mesh, Material)> {
+        let Some(import) = &self.import else {
+            return vec![(primitive(self.kind, self.detail), self.material())];
+        };
+        if import.parts.is_empty() {
+            let missing = Material::new([1.0, 0.0, 1.0]);
+            return vec![(primitive(PrimitiveKind::Box, 3), missing)];
+        }
+        import
+            .parts
+            .iter()
+            .map(|part| {
+                let mut material = part.material;
+                for channel in 0..3 {
+                    material.color[channel] *= self.color[channel];
+                }
+                (part.mesh.clone(), material)
+            })
+            .collect()
+    }
+
+    /// Applies this node's transform to a copy of `mesh`.
+    pub fn place(&self, mesh: &Mesh) -> Mesh {
+        let mut placed = mesh.transformed(
             Vec3::new(self.position[0], self.position[1], self.position[2]),
             self.rotation,
             Vec3::new(self.scale[0], self.scale[1], self.scale[2]),
-        )
+        );
+        placed.name = self.name.clone();
+        placed
     }
 
     /// The renderer material for this node.
@@ -99,9 +151,13 @@ impl Node {
 
     /// Serialises the node.
     pub fn to_json(&self) -> Json {
+        let source = match &self.import {
+            Some(import) => ("file", Json::from(import.file.as_str())),
+            None => ("primitive", Json::from(self.kind.as_str())),
+        };
         Json::obj([
             ("name", Json::from(self.name.as_str())),
-            ("primitive", Json::from(self.kind.as_str())),
+            source,
             ("position", numbers(&self.position)),
             ("rotation", numbers(&self.rotation)),
             ("scale", numbers(&self.scale)),
@@ -115,13 +171,24 @@ impl Node {
 
     /// Parses a node, filling defaults for anything missing.
     pub fn from_json(value: &Json) -> Option<Self> {
-        let kind = PrimitiveKind::parse(value.get("primitive")?.as_str()?)?;
+        let file = value.get("file").and_then(Json::as_str);
+        let kind = match file {
+            Some(_) => PrimitiveKind::Box,
+            None => PrimitiveKind::parse(value.get("primitive")?.as_str()?)?,
+        };
         let name = value
             .get("name")
             .and_then(Json::as_str)
             .unwrap_or(kind.as_str())
             .to_string();
         let mut node = Node::new(name, kind);
+        if let Some(file) = file {
+            node.color = [1.0; 3];
+            node.import = Some(Import {
+                file: file.to_string(),
+                parts: Arc::default(),
+            });
+        }
         if let Some(position) = value.get("position").and_then(Json::as_vec_n::<3>) {
             node.position = position;
         }
@@ -270,7 +337,12 @@ impl ModelDocument {
             return false;
         };
         for axis in 0..3 {
-            node.scale[axis] = (node.scale[axis] * factor).clamp(0.05, 64.0);
+            let (low, high) = if node.import.is_some() {
+                (1e-6, 1e6)
+            } else {
+                (0.05, 64.0)
+            };
+            node.scale[axis] = (node.scale[axis] * factor).clamp(low, high);
         }
         true
     }
@@ -325,15 +397,17 @@ impl ModelDocument {
     pub fn render_scene(&self) -> Scene {
         let mut scene = Scene::new();
         for node in self.nodes.iter().filter(|node| node.visible) {
-            let index = scene.add_mesh(primitive(node.kind, node.detail));
-            let instance = Instance::new(
-                index,
-                Vec3::new(node.position[0], node.position[1], node.position[2]),
-            )
-            .with_rotation(node.rotation)
-            .with_scale(Vec3::new(node.scale[0], node.scale[1], node.scale[2]))
-            .with_material(node.material());
-            scene.add_instance(instance);
+            for (mesh, material) in node.parts() {
+                let index = scene.add_mesh(mesh);
+                let instance = Instance::new(
+                    index,
+                    Vec3::new(node.position[0], node.position[1], node.position[2]),
+                )
+                .with_rotation(node.rotation)
+                .with_scale(Vec3::new(node.scale[0], node.scale[1], node.scale[2]))
+                .with_material(material);
+                scene.add_instance(instance);
+            }
         }
         scene
     }
@@ -379,13 +453,86 @@ impl ModelDocument {
         Ok(document)
     }
 
-    /// Reads a document from disk.
+    /// Reads a document from disk, including the files it imports.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let (document, problems) = Self::open(path)?;
+        match problems.into_iter().next() {
+            Some(problem) => Err(problem),
+            None => Ok(document),
+        }
+    }
+
+    /// Like [`load`](Self::load), but keeps a document whose imports are missing
+    /// or broken and returns what went wrong, so it can still be edited.
+    pub fn open(path: impl AsRef<Path>) -> Result<(Self, Vec<String>), String> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let json = Json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::from_json(&json)
+        let mut document = Self::from_json(&json)?;
+        let problems = document.resolve(path.parent().unwrap_or(Path::new(".")));
+        Ok((document, problems))
+    }
+
+    /// Loads imported files, relative to the directory `base`.
+    pub fn resolve(&mut self, base: &Path) -> Vec<String> {
+        let mut loaded: Vec<(String, Arc<Vec<glb::Part>>)> = Vec::new();
+        let mut problems = Vec::new();
+        for import in self.nodes.iter_mut().filter_map(|n| n.import.as_mut()) {
+            if let Some((_, parts)) = loaded.iter().find(|(file, _)| *file == import.file) {
+                import.parts = parts.clone();
+                continue;
+            }
+            let relative = Path::new(&import.file);
+            let glb_name = relative
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+            if relative.has_root() || !glb_name {
+                problems.push(format!("{}: not a relative .glb path", import.file));
+                continue;
+            }
+            match glb::load(base.join(relative)) {
+                Ok(parts) => {
+                    import.parts = Arc::new(parts);
+                    loaded.push((import.file.clone(), import.parts.clone()));
+                }
+                Err(error) => problems.push(error),
+            }
+        }
+        problems
+    }
+
+    /// Adds loaded geometry as a node, fitted to a few units and standing on
+    /// the ground, because files use anything from millimetres to kilometres.
+    pub fn add_import(&mut self, file: String, parts: Vec<glb::Part>) -> usize {
+        let stem = Path::new(&file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".to_string());
+        let mut node = Node::new(self.unique_name(&stem), PrimitiveKind::Box);
+        node.color = [1.0; 3];
+        let mut low = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut high = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
+        for (minimum, maximum) in parts.iter().filter_map(|p| p.mesh.bounds()) {
+            low = Vec3::new(low.x.min(minimum.x), low.y.min(minimum.y), low.z.min(minimum.z));
+            high = Vec3::new(high.x.max(maximum.x), high.y.max(maximum.y), high.z.max(maximum.z));
+        }
+        let size = high.sub(low);
+        let largest = size.x.max(size.y).max(size.z);
+        if largest > 0.0 && largest.is_finite() {
+            let fit = IMPORT_SIZE / largest;
+            node.scale = [fit; 3];
+            node.position = [
+                -(low.x + high.x) * 0.5 * fit,
+                -low.y * fit,
+                -(low.z + high.z) * 0.5 * fit,
+            ];
+        }
+        node.import = Some(Import {
+            file,
+            parts: Arc::new(parts),
+        });
+        self.add(node)
     }
 
     /// Writes the document atomically.
@@ -429,54 +576,51 @@ impl ModelDocument {
 
         let mut vertices: usize = 0;
         let mut triangles = 0usize;
+        let mut mtl = String::from("# NEON model materials\n");
         for (index, node) in self.nodes.iter().enumerate() {
             if !node.visible {
                 continue;
             }
-            let mesh = node.mesh();
             obj.push_str(&format!("g {}_node{}\n", sanitize(&node.name), index));
-            for vertex in &mesh.vertices {
-                obj.push_str(&format!(
-                    "v {:.4} {:.4} {:.4}\n",
-                    vertex.position.x, vertex.position.y, vertex.position.z
-                ));
-            }
-            for vertex in &mesh.vertices {
-                obj.push_str(&format!(
-                    "vn {:.4} {:.4} {:.4}\n",
-                    vertex.normal.x, vertex.normal.y, vertex.normal.z
-                ));
-            }
-            obj.push_str(&format!("usemtl {}\n", sanitize(&node.name)));
-            for face in mesh.indices.chunks(3) {
-                if face.len() < 3 {
-                    break;
+            let parts = node.parts();
+            let count = parts.len();
+            for (number, (local, material)) in parts.into_iter().enumerate() {
+                let mesh = node.place(&local);
+                let name = if count == 1 {
+                    sanitize(&node.name)
+                } else {
+                    format!("{}_{number}", sanitize(&node.name))
+                };
+                for vertex in &mesh.vertices {
+                    obj.push_str(&format!(
+                        "v {:.6} {:.6} {:.6}\n",
+                        vertex.position.x, vertex.position.y, vertex.position.z
+                    ));
                 }
-                let a = vertices + face[0] as usize + 1;
-                let b = vertices + face[1] as usize + 1;
-                let c = vertices + face[2] as usize + 1;
-                obj.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
-                triangles += 1;
-            }
-            vertices += mesh.vertices.len();
-        }
+                for vertex in &mesh.vertices {
+                    obj.push_str(&format!(
+                        "vn {:.4} {:.4} {:.4}\n",
+                        vertex.normal.x, vertex.normal.y, vertex.normal.z
+                    ));
+                }
+                obj.push_str(&format!("usemtl {name}\n"));
+                for face in mesh.indices.chunks_exact(3) {
+                    let a = vertices + face[0] as usize + 1;
+                    let b = vertices + face[1] as usize + 1;
+                    let c = vertices + face[2] as usize + 1;
+                    obj.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
+                    triangles += 1;
+                }
+                vertices += mesh.vertices.len();
 
-        let mut mtl = String::new();
-        mtl.push_str("# NEON model materials\n");
-        for node in self.nodes.iter().filter(|node| node.visible) {
-            mtl.push_str(&format!("newmtl {}\n", sanitize(&node.name)));
-            mtl.push_str(&format!(
-                "Kd {:.4} {:.4} {:.4}\n",
-                node.color[0], node.color[1], node.color[2]
-            ));
-            mtl.push_str(&format!(
-                "Ks {:.4} {:.4} {:.4}\n",
-                1.0 - node.roughness,
-                1.0 - node.roughness,
-                1.0 - node.roughness
-            ));
-            mtl.push_str(&format!("Ns {:.2}\n", (1.0 - node.roughness) * 200.0));
-            mtl.push_str("illum 2\n\n");
+                let [r, g, b] = material.color;
+                let shine = 1.0 - material.roughness;
+                mtl.push_str(&format!("newmtl {name}\n"));
+                mtl.push_str(&format!("Kd {r:.4} {g:.4} {b:.4}\n"));
+                mtl.push_str(&format!("Ks {shine:.4} {shine:.4} {shine:.4}\n"));
+                mtl.push_str(&format!("Ns {:.2}\n", shine * 200.0));
+                mtl.push_str("illum 2\n\n");
+            }
         }
 
         std::fs::write(&path, obj)?;
@@ -525,6 +669,33 @@ fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_are_fitted_saved_and_reloaded() {
+        let folder = std::env::temp_dir().join(format!("neon-import-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("tri.glb"), glb::sample_triangle()).unwrap();
+
+        let mut document = ModelDocument::new("scene");
+        let parts = glb::load(folder.join("tri.glb")).unwrap();
+        let id = document.add_import("tri.glb".into(), parts);
+        let (low, high) = document.bounds().unwrap();
+        assert!((high.sub(low).x - IMPORT_SIZE).abs() < 1e-4);
+        assert!(low.y.abs() < 1e-4 && (low.x + high.x).abs() < 1e-4);
+
+        document.save(folder.join("scene.model.json")).unwrap();
+        let loaded = ModelDocument::load(folder.join("scene.model.json")).unwrap();
+        assert_eq!(loaded, document);
+        assert_eq!(loaded.render_scene().instances.len(), 1);
+        assert_eq!(loaded.nodes[id].parts()[0].1.color, [1.0, 0.0, 0.0]);
+
+        std::fs::remove_file(folder.join("tri.glb")).unwrap();
+        assert!(ModelDocument::load(folder.join("scene.model.json")).is_err());
+        let (kept, problems) = ModelDocument::open(folder.join("scene.model.json")).unwrap();
+        assert_eq!((kept.nodes.len(), problems.len()), (1, 1));
+        assert_eq!(kept.triangles(), 12, "a placeholder box is shown");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn starter_document_has_geometry() {

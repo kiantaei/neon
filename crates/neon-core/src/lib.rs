@@ -13,6 +13,7 @@ pub mod buffer;
 pub mod commands;
 pub mod debug;
 pub mod game;
+pub mod glb;
 pub mod highlight;
 pub mod json;
 pub mod mcp;

@@ -22,6 +22,22 @@ use neon_core::render::Settings;
 use neon_core::viewport::{Camera, Vec3};
 use neon_core::Project;
 
+/// The path from the directory `base` to `file`, with `/` separators.
+fn relative_path(base: &Path, file: &Path) -> String {
+    let base: Vec<_> = base.components().collect();
+    let target: Vec<_> = file.components().collect();
+    let shared = base
+        .iter()
+        .zip(&target)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = std::iter::repeat_n("..".to_string(), base.len() - shared);
+    let down = target[shared..]
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    up.chain(down).collect::<Vec<_>>().join("/")
+}
+
 /// How many ticks a key press keeps steering (about a third of a second).
 const KEY_HOLD_TICKS: u32 = 12;
 
@@ -84,8 +100,11 @@ impl Studio {
             last_tick: Instant::now(),
         };
         match find_model(&root) {
-            Some(path) => match ModelDocument::load(&path) {
-                Ok(model) => {
+            Some(path) => match ModelDocument::open(&path) {
+                Ok((model, problems)) => {
+                    for problem in problems {
+                        studio.note(Stream::Stderr, problem);
+                    }
                     studio.model = model;
                     studio.model_path = Some(path);
                     studio.refresh_status();
@@ -275,6 +294,26 @@ impl Studio {
             .unwrap_or_default();
         self.note(Stream::Ide, format!("model: added {name}"));
         self.refresh_status();
+    }
+
+    /// Adds a `.glb` file to the model and selects it.
+    pub fn import_model(&mut self, file: &Path) -> Result<(), String> {
+        if self.game.is_some() {
+            return Err("Stop playback to edit the model".into());
+        }
+        let parts = neon_core::glb::load(file)?;
+        // Stored relative to where the document is, or will be, saved.
+        let base = self
+            .model_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.join("assets"));
+        self.selected = self.model.add_import(relative_path(&base, file), parts);
+        let name = self.model.nodes[self.selected].name.clone();
+        self.note(Stream::Ide, format!("model: imported {name}"));
+        self.refresh_status();
+        Ok(())
     }
 
     /// Selects a node.

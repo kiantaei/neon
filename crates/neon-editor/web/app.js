@@ -60,7 +60,15 @@ function tabBar() {
   }))
   $('save').disabled = !active
 }
+async function importModel(path) {
+  if (!modelTab || !tabs.has(modelTab.path)) throw Error('Open or create a model first (＋ New model), then import')
+  if (model?.session) throw Error('Stop playback to edit the model')
+  if (active !== modelTab) await open(modelTab.path)
+  switchPane('studio')
+  await studio('import', 0, 0, path)
+}
 async function open(path) {
+  if (path.toLowerCase().endsWith('.glb')) return importModel(path)
   if (!tabs.has(path)) {
     const original = await invoke('open_file', {path})
     tabs.set(path, {path, original, text: original})
@@ -195,6 +203,10 @@ function inspector() {
       return
     }
     panel.append(button('＋ New model', actions.newModel))
+    panel.append(button('＋ Import .glb', () => {
+      const path = prompt('Path of a .glb file inside your project', info.files.find(file => file.toLowerCase().endsWith('.glb')) || 'assets/model.glb')
+      if (path) return importModel(path)
+    }))
     for (const kind of info.primitives) panel.append(button('＋ ' + kind, () => studio(kind)))
     for (const action of ['duplicate','remove','export','capture']) panel.append(button(action, () => studio(action)))
     panel.append(button('Scale up', () => studio('scale',0,0,1.1)), button('Scale down', () => studio('scale',0,0,0.9)))
@@ -322,8 +334,10 @@ view.onwheel = event => {
 new ResizeObserver(() => draw()).observe(view)
 
 async function studio(action, index = 0, axis = 0, value = 0) {
-  model = JSON.parse(await invoke('studio', {action, index, axis, value}))
-  if (modelTab && ['duplicate','remove','nudge','scale',...info.primitives].includes(action)) {
+  model = JSON.parse(await (action === 'import'
+    ? invoke('import_model', {path: value})
+    : invoke('studio', {action, index, axis, value})))
+  if (modelTab && ['duplicate','remove','nudge','scale','import',...info.primitives].includes(action)) {
     modelTab.text = model.text + '\n'
     if (active === modelTab) editor.value = modelTab.text
     tabBar()
