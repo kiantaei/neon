@@ -21,9 +21,9 @@ AAA engine or a graphics/physics/audio product.
 - Scoped CPU profiling, process telemetry, JSON export, and CSV export.
 - CPU sphere/plane physics with broadphase, narrowphase contacts, impulses,
   friction, raycasts, distance constraints, plane CCD, and measured telemetry.
-- Rigid boxes with rotation (`physics::RigidWorld`): SAT collision, clipped
-  contact manifolds, friction, restitution and stable stacking. It is separate
-  from the sphere world, and the two do not yet collide with each other.
+- Rotating rigid boxes and spheres (`physics::RigidWorld`): contacts, friction,
+  restitution, stable stacking and sleeping of resting groups. It is separate
+  from the older sphere world, and the two do not interact.
 - Named ECS scenes with JSON save/load, validation, and scene management.
 - Asset inspection/import/cooking for OBJ, glTF/GLB, PNG/JPEG/HDR, WAV, NEON
   scene JSON, and basic TrueType/OpenType metadata, with dependency manifests.
@@ -181,8 +181,9 @@ and subsystem telemetry. It is a technical validation program, not a game.
   draws) so a hardware backend can replace its inner loop, but the GPU path
   itself, and the CPU/GPU overlap that would offload it, remain roadmap items.
 - The sphere physics world currently supports translated spheres, planes, distance
-  constraints, and plane CCD. Rotation is available for boxes only
-  (`RigidWorld`, no CCD). Arbitrary shapes, sphere-sphere CCD, joints, soft bodies, vehicles, fluids, and particles remain roadmap items.
+  constraints, and plane CCD. Rotation is available only in `RigidWorld`, which
+  has no CCD. Arbitrary shapes, sphere-sphere CCD, joints, soft bodies, vehicles,
+  fluids, and particles remain roadmap items.
 - Audio currently synthesizes CPU buffers and exports WAV; it does not open an
   audio device, stream compressed formats, or provide environmental acoustics
   beyond the simple feedback reverb. AI currently provides behavior trees, grid
