@@ -8,8 +8,10 @@
 //! 2. triangles are clipped against the near plane and projected,
 //! 3. screen tiles are rasterised by parallel worker bands into their own
 //!    depth-sorted colour band (no locks, no shared mutable state),
-//! 4. each visible sample is shaded with a directional light, a hemispheric
-//!    ambient term, a Blinn-Phong specular lobe and ray-cast soft shadows,
+//! 4. once a band's depth is resolved, each visible sample is shaded exactly
+//!    once with a directional light, a hemispheric ambient term, a Blinn-Phong
+//!    specular lobe and ray-cast soft shadows, so hidden surfaces cost no
+//!    lighting work,
 //! 5. bands are concatenated, supersample-resolved, tone mapped (ACES) and
 //!    gamma encoded into RGBA8 ready for the GPU canvas or a PNG capture.
 //!
@@ -375,6 +377,13 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
     let threads = resolve_threads(settings.threads, render_height);
     let light = scene.light;
     let shadows = settings.shadows && light.shadow_samples > 0;
+    // Built once per frame: mesh bounds walk every vertex, far too slow to do
+    // for every shadow ray.
+    let casters = if shadows {
+        shadow_casters(&scene.instances, &scene.meshes)
+    } else {
+        Vec::new()
+    };
     let bands = split_rows(render_height, threads);
 
     let mut band_pixels: Vec<Vec<u8>> = Vec::with_capacity(bands.len());
@@ -382,8 +391,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
         let mut handles = Vec::with_capacity(bands.len());
         for &(row_start, row_end) in &bands {
             let triangles = &prepared;
-            let instances = &scene.instances;
-            let meshes = &scene.meshes;
+            let casters = &casters;
             handles.push(scope.spawn(move || {
                 render_band(
                     Band {
@@ -400,8 +408,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         shadows,
                     },
                     triangles,
-                    instances,
-                    meshes,
+                    casters,
                 )
             }));
         }
@@ -720,16 +727,24 @@ fn edge(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-fn render_band(
-    band: Band,
-    triangles: &[Triangle],
-    instances: &[Instance],
-    meshes: &[Mesh],
-) -> Vec<u8> {
+/// Marks a sample that no triangle covers.
+const NO_TRIANGLE: usize = usize::MAX;
+
+/// Screen-space barycentric weights of `sample` inside `triangle`.
+fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3] {
+    [
+        edge(triangle.sb, triangle.sc, sample) * inv_area,
+        edge(triangle.sc, triangle.sa, sample) * inv_area,
+        edge(triangle.sa, triangle.sb, sample) * inv_area,
+    ]
+}
+
+fn render_band(band: Band, triangles: &[Triangle], casters: &[ShadowCaster]) -> Vec<u8> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
     let mut pixels = vec![0u8; rows * width * 4];
     let mut depth = vec![f32::INFINITY; rows * width];
+    let mut visible = vec![NO_TRIANGLE; rows * width];
 
     for y in band.row_start..band.row_end {
         let vertical = y as f32 / (band.height.max(2) - 1) as f32;
@@ -744,7 +759,8 @@ fn render_band(
         }
     }
 
-    for triangle in triangles {
+    // Pass 1: find the nearest triangle for every sample. No lighting here.
+    for (id, triangle) in triangles.iter().enumerate() {
         let area = edge(triangle.sa, triangle.sb, triangle.sc);
         if area.abs() < 1e-6 {
             continue;
@@ -785,9 +801,7 @@ fn render_band(
             let row = y - band.row_start;
             for x in min_x..=max_x {
                 let sample = [x as f32 + 0.5, y as f32 + 0.5];
-                let w0 = edge(triangle.sb, triangle.sc, sample) * inv_area;
-                let w1 = edge(triangle.sc, triangle.sa, sample) * inv_area;
-                let w2 = edge(triangle.sa, triangle.sb, sample) * inv_area;
+                let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
                 if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
                     continue;
                 }
@@ -804,69 +818,110 @@ fn render_band(
                     continue;
                 }
                 depth[slot] = z;
-
-                let x_view = (w0 * triangle.va.x / triangle.va.z
-                    + w1 * triangle.vb.x / triangle.vb.z
-                    + w2 * triangle.vc.x / triangle.vc.z)
-                    * z;
-                let y_view = (w0 * triangle.va.y / triangle.va.z
-                    + w1 * triangle.vb.y / triangle.vb.z
-                    + w2 * triangle.vc.y / triangle.vc.z)
-                    * z;
-                let normal = Vec3::new(
-                    (w0 * triangle.na.x / triangle.va.z
-                        + w1 * triangle.nb.x / triangle.vb.z
-                        + w2 * triangle.nc.x / triangle.vc.z)
-                        * z,
-                    (w0 * triangle.na.y / triangle.va.z
-                        + w1 * triangle.nb.y / triangle.vb.z
-                        + w2 * triangle.nc.y / triangle.vc.z)
-                        * z,
-                    (w0 * triangle.na.z / triangle.va.z
-                        + w1 * triangle.nb.z / triangle.vb.z
-                        + w2 * triangle.nc.z / triangle.vc.z)
-                        * z,
-                )
-                .normalized();
-
-                let view_point = Vec3::new(x_view, y_view, z);
-                let world = band
-                    .eye
-                    .add(band.right.scale(view_point.x))
-                    .add(band.up.scale(view_point.y))
-                    .add(band.forward.scale(view_point.z));
-
-                let visibility = if band.shadows {
-                    shadow_visibility(world, normal, instances, meshes, &band.light, triangle.instance)
-                } else {
-                    1.0
-                };
-                let linear = shade(
-                    world,
-                    normal,
-                    triangle.material,
-                    &band.light,
-                    band.eye,
-                    visibility,
-                );
-                let encoded = tonemap(linear, band.exposure);
-                let offset = slot * 4;
-                pixels[offset] = encoded[0];
-                pixels[offset + 1] = encoded[1];
-                pixels[offset + 2] = encoded[2];
-                pixels[offset + 3] = encoded[3];
+                visible[slot] = id;
             }
         }
     }
+
+    // Pass 2: light each covered sample exactly once.
+    for (slot, &id) in visible.iter().enumerate() {
+        if id == NO_TRIANGLE {
+            continue;
+        }
+        let triangle = &triangles[id];
+        let x = slot % width;
+        let y = band.row_start + slot / width;
+        let sample = [x as f32 + 0.5, y as f32 + 0.5];
+        let inv_area = 1.0 / edge(triangle.sa, triangle.sb, triangle.sc);
+        let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
+        let z = depth[slot];
+
+        let x_view = (w0 * triangle.va.x / triangle.va.z
+            + w1 * triangle.vb.x / triangle.vb.z
+            + w2 * triangle.vc.x / triangle.vc.z)
+            * z;
+        let y_view = (w0 * triangle.va.y / triangle.va.z
+            + w1 * triangle.vb.y / triangle.vb.z
+            + w2 * triangle.vc.y / triangle.vc.z)
+            * z;
+        let normal = Vec3::new(
+            (w0 * triangle.na.x / triangle.va.z
+                + w1 * triangle.nb.x / triangle.vb.z
+                + w2 * triangle.nc.x / triangle.vc.z)
+                * z,
+            (w0 * triangle.na.y / triangle.va.z
+                + w1 * triangle.nb.y / triangle.vb.z
+                + w2 * triangle.nc.y / triangle.vc.z)
+                * z,
+            (w0 * triangle.na.z / triangle.va.z
+                + w1 * triangle.nb.z / triangle.vb.z
+                + w2 * triangle.nc.z / triangle.vc.z)
+                * z,
+        )
+        .normalized();
+
+        let view_point = Vec3::new(x_view, y_view, z);
+        let world = band
+            .eye
+            .add(band.right.scale(view_point.x))
+            .add(band.up.scale(view_point.y))
+            .add(band.forward.scale(view_point.z));
+
+        let visibility = if band.shadows {
+            shadow_visibility(world, normal, casters, &band.light, triangle.instance)
+        } else {
+            1.0
+        };
+        let linear = shade(
+            world,
+            normal,
+            triangle.material,
+            &band.light,
+            band.eye,
+            visibility,
+        );
+        let encoded = tonemap(linear, band.exposure);
+        pixels[slot * 4..slot * 4 + 4].copy_from_slice(&encoded);
+    }
     pixels
+}
+
+/// An instance reduced to what a shadow ray needs, in its own object space.
+struct ShadowCaster {
+    instance: usize,
+    position: Vec3,
+    inverse_rotation: [f32; 4],
+    inverse_scale: Vec3,
+    minimum: Vec3,
+    maximum: Vec3,
+}
+
+fn shadow_casters(instances: &[Instance], meshes: &[Mesh]) -> Vec<ShadowCaster> {
+    let bounds: Vec<_> = meshes.iter().map(Mesh::bounds).collect();
+    let safe = |v: f32| if v.abs() < 1e-5 { 1e-5 } else { v };
+    instances
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instance)| {
+            let (minimum, maximum) = (*bounds.get(instance.mesh)?)?;
+            let scale = instance.scale;
+            Some(ShadowCaster {
+                instance: index,
+                position: instance.position,
+                inverse_rotation: conjugate(instance.rotation),
+                inverse_scale: invert(Vec3::new(safe(scale.x), safe(scale.y), safe(scale.z))),
+                minimum,
+                maximum,
+            })
+        })
+        .collect()
 }
 
 /// Fraction of shadow rays that reach the light from `point`.
 fn shadow_visibility(
     point: Vec3,
     normal: Vec3,
-    instances: &[Instance],
-    meshes: &[Mesh],
+    casters: &[ShadowCaster],
     light: &Light,
     skip: usize,
 ) -> f32 {
@@ -898,56 +953,31 @@ fn shadow_visibility(
             .add(side.scale(offset.0))
             .add(side_up.scale(offset.1))
             .normalized();
-        if !occluded(origin, ray, instances, meshes, skip) {
+        if !occluded(origin, ray, casters, skip) {
             lit += 1;
         }
     }
     lit as f32 / samples as f32
 }
 
-/// `true` when the ray hits any instance's object-space unit box.
-fn occluded(
-    origin: Vec3,
-    direction: Vec3,
-    instances: &[Instance],
-    meshes: &[Mesh],
-    skip: usize,
-) -> bool {
-    for (index, instance) in instances.iter().enumerate() {
-        if index == skip {
-            continue;
+/// `true` when the ray hits any other instance's object-space bounding box.
+fn occluded(origin: Vec3, direction: Vec3, casters: &[ShadowCaster], skip: usize) -> bool {
+    casters.iter().any(|caster| {
+        if caster.instance == skip {
+            return false;
         }
-        let Some(mesh) = meshes.get(instance.mesh) else {
-            continue;
-        };
-        let Some((minimum, maximum)) = mesh.bounds() else {
-            continue;
-        };
-        let inverse = conjugate(instance.rotation);
-        let scale = Vec3::new(
-            if instance.scale.x.abs() < 1e-5 {
-                1e-5
-            } else {
-                instance.scale.x
-            },
-            if instance.scale.y.abs() < 1e-5 {
-                1e-5
-            } else {
-                instance.scale.y
-            },
-            if instance.scale.z.abs() < 1e-5 {
-                1e-5
-            } else {
-                instance.scale.z
-            },
+        let local_origin = mul(
+            negate(caster.position)
+                .add(origin)
+                .rotate(caster.inverse_rotation),
+            caster.inverse_scale,
         );
-        let local_origin = mul(negate(instance.position).add(origin).rotate(inverse), invert(scale));
-        let local_direction = mul(direction.rotate(inverse), invert(scale));
-        if slab_intersection(local_origin, local_direction, minimum, maximum) {
-            return true;
-        }
-    }
-    false
+        let local_direction = mul(
+            direction.rotate(caster.inverse_rotation),
+            caster.inverse_scale,
+        );
+        slab_intersection(local_origin, local_direction, caster.minimum, caster.maximum)
+    })
 }
 
 fn invert(v: Vec3) -> Vec3 {
