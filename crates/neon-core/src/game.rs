@@ -956,6 +956,7 @@ mod tests {
                 threads: 2,
                 shadows: true,
                 exposure: 1.1,
+                ambient_occlusion: 0,
             },
         );
         assert_eq!(frame.pixels.len(), 64 * 40 * 4);

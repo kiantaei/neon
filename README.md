@@ -171,8 +171,12 @@ and subsystem telemetry. It is a technical validation program, not a game.
 - No GPU rendering backend is configured; Vulkan execution cannot be validated
   in the current CPU-only environment. The IDE viewport, the modeler preview and
   the PNG capture path all run on the multithreaded CPU renderer in
-  `neon-core::render` (supersampling, screen-space shadows, exposure and tone
-  mapping, per-material roughness/metallic/emissive). That renderer is written
+  `neon-core::render`: supersampling, physically based materials
+  (GGX distribution, Smith-Slick geometry, Schlick Fresnel, metallic workflow),
+  an analytic sky environment, ray-traced soft shadows and ambient occlusion
+  through per-mesh and per-instance bounding volume hierarchies
+  (`neon-core::raytrace`) so shadows follow each object's real silhouette, plus
+  exposure and ACES tone mapping. That renderer is written
   against the GPU's data model (triangle batches, depth-tested bands, instanced
   draws) so a hardware backend can replace its inner loop, but the GPU path
   itself, and the CPU/GPU overlap that would offload it, remain roadmap items.
