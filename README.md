@@ -214,3 +214,19 @@ Do not commit credentials or personal access tokens. Use the authorized Git
 integration for pushes and open a pull request rather than pushing directly to
 the default branch. Third-party licenses are documented in
 `third_party/README.md`.
+
+## Vulkan renderer upgrade
+
+The Vulkan renderer adds physically based GGX materials, soft sun and sphere-light shadows, contact occlusion, reflected scene lighting, and GLB base-color, normal, and emission maps. It selects Vulkan 1.1 compute devices, including AMD, NVIDIA, and Intel GPUs, when a compatible driver is installed. If Vulkan initialization or dispatch fails, rendering falls back to the CPU and reports the reason in JSON output.
+
+Build with Vulkan headers, the Vulkan loader, and glslang available. Render with `neon render scene.json --vulkan --samples 16 --json`. The JSON output reports the backend and selected GPU. The shader pipeline cache is stored in the user's local cache directory and validated against the GPU and driver.
+
+### Before and after preview
+
+The following comparison uses the same 960 × 540 material scene with 16 samples per pixel on an AMD Radeon 610M. The upgraded version shows scene reflections and stronger contact shading. Rendering the after image took longer because it traces additional lighting rays.
+
+| Before | After |
+| --- | --- |
+| ![Before rendering preview](https://github.com/kiantaei/neon/raw/main/README-previews/Materials-Before.png) | ![After rendering preview](https://github.com/kiantaei/neon/raw/main/README-previews/Materials-After.png) |
+
+Native validation passed with 713 assertions across 67 test cases. Vulkan was verified on AMD Radeon 610M. Other GPU vendors use the Vulkan standard path but have not been individually tested.
