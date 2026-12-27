@@ -15,10 +15,12 @@
     <button data-action="build" title="Build the engine (Ctrl+B)">Engine</button><button data-action="test">Test</button>
     <button id="quality" title="Switch PNG render quality">Extra High</button>
     <button data-action="render">Render PNG</button>
-    <button data-action="palette" title="Command palette (Ctrl+P)">⌘</button>
+    <button data-action="print" title="Print current document or viewport (Ctrl+P)">Print</button>
+    <button data-action="palette" title="Command palette (Ctrl+Shift+P)">⌘</button>
     <button data-action="theme" title="Switch theme">◐</button>
   </header>
   <main>
+    <div id="activity" aria-label="Activity bar"><button data-pane="code" title="Explorer">▤</button><button data-pane="scene" title="Viewport">◇</button><button data-pane="studio" title="Studio">◈</button><button data-pane="mcp" title="MCP">⚙</button></div>
     <aside>
       <h2>Explorer <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
       <button id="starter" data-action="gameCode">Create game code</button>
@@ -30,6 +32,7 @@
       <nav id="panes">
         <button data-pane="code">Code</button><button data-pane="scene">Viewport</button>
         <button data-pane="studio">Studio</button><button data-pane="mcp">MCP</button>
+        <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save image…</button>
         <button data-action="save" id="save">Save</button>
       </nav>
       <article id="code">
@@ -68,6 +71,8 @@
     <aside id="inspector"></aside>
   </main>
   <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="engine"></span></footer>
+  <div id="viewportMenu" role="menu" hidden><button role="menuitem" data-action="saveImage">Save image as…</button><button role="menuitem" data-action="copyImage">Copy image</button><button role="menuitem" data-action="print">Print viewport…</button></div>
+  <div id="printArea" aria-hidden="true"><h1 id="printTitle"></h1><pre id="printText"></pre><img id="printImage" alt="Viewport capture"></div>
   <dialog id="sourceDialog">
     <form id="sourceForm">
       <h2>New source file</h2>

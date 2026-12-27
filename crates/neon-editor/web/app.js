@@ -41,6 +41,7 @@ function tabBar() {
     row.append(button(title, () => open(tab.path)), button('×', async () => {
       if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
       tabs.delete(tab.path)
+      if (modelTab === tab) modelTab = undefined
     if (scene === tab) {
       scene = undefined
       lastText = undefined
@@ -165,6 +166,7 @@ function switchPane(id) {
   const modelViewport = id === 'scene' && (!scene || active === modelTab)
   if (modelViewport) id = 'studio'
   pane = id
+  $('saveImage').hidden = id !== 'scene' && id !== 'studio'
   $('cursor').hidden = id !== 'code'
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
   for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === (modelViewport ? 'scene' : id))
@@ -310,6 +312,7 @@ async function paint() {
 }
 let dragged
 view.onpointerdown = event => {
+  if (event.button !== 0) return
   view.setPointerCapture(event.pointerId)
   dragged = false
 }
@@ -319,7 +322,7 @@ view.onpointermove = event => {
   draw(event.shiftKey ? 'pan' : 'orbit', event.movementX, event.movementY)
 }
 view.onpointerup = event => {
-  if (dragged) return
+  if (event.button !== 0 || dragged) return
   const hit = faces.findLast(face => ctx.isPointInPath(face.path, event.offsetX * devicePixelRatio, event.offsetY * devicePixelRatio))
   if (hit) {
     selected = hit.index
@@ -472,6 +475,28 @@ const actions = {
   problems: () => $('problems').hidden = !$('problems').hidden,
   buildGame: () => buildGame(false),
   save: () => save(pane === 'studio' ? modelTab : active),
+  saveImage: async () => {
+    const blob = await viewportBlob()
+    const path = await invoke('save_viewport_png', {bytes: Array.from(new Uint8Array(await blob.arrayBuffer()))})
+    if (path) status('Saved image to ' + path)
+  },
+  copyImage: async () => {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error('Image copying is unavailable on this system')
+    await navigator.clipboard.write([new ClipboardItem({'image/png': viewportBlob()})])
+    status('Viewport image copied')
+  },
+  print: async () => {
+    const isViewport = pane === 'scene' || pane === 'studio'
+    if (!isViewport && (pane !== 'code' || !active)) throw Error('Open a document or viewport to print')
+    $('printTitle').textContent = isViewport ? 'NEON viewport' : active.path
+    $('printText').hidden = isViewport
+    $('printImage').hidden = !isViewport
+    if (isViewport) {
+      $('printImage').src = snapshotViewport().toDataURL('image/png')
+      await $('printImage').decode()
+    } else $('printText').textContent = active.text
+    window.print()
+  },
   step: () => studio('step'),
   restart: () => studio('restart'),
   end: () => studio('stop'),
@@ -507,6 +532,40 @@ const actions = {
     $('query').focus()
   }
 }
+function snapshotViewport() {
+  const source = pane === 'scene' ? view : pane === 'studio' ? $('preview') : null
+  if (!source || !source.width || !source.height) throw Error('Open a viewport first')
+  const copy = document.createElement('canvas')
+  copy.width = source.width
+  copy.height = source.height
+  const context = copy.getContext('2d')
+  context.fillStyle = getComputedStyle(source.parentElement).backgroundColor
+  context.fillRect(0, 0, copy.width, copy.height)
+  context.drawImage(source, 0, 0)
+  return copy
+}
+async function viewportBlob() {
+  const blob = await new Promise(resolve => snapshotViewport().toBlob(resolve, 'image/png'))
+  if (!blob) throw Error('Could not create viewport image')
+  return blob
+}
+const viewportMenu = $('viewportMenu')
+for (const canvas of [view, $('preview')]) canvas.addEventListener('contextmenu', event => {
+  event.preventDefault()
+  viewportMenu.hidden = false
+  viewportMenu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - viewportMenu.offsetWidth - 4)) + 'px'
+  viewportMenu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - viewportMenu.offsetHeight - 4)) + 'px'
+  viewportMenu.querySelector('button').focus()
+})
+document.addEventListener('pointerdown', event => { if (!viewportMenu.contains(event.target)) viewportMenu.hidden = true })
+viewportMenu.addEventListener('click', () => { viewportMenu.hidden = true })
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !viewportMenu.hidden) {
+    viewportMenu.hidden = true
+    event.preventDefault()
+    event.stopImmediatePropagation()
+  }
+})
 for (const name of ['build','test','validate','render','doctor','stop']) actions[name] = () => task(name)
 for (const name of ['code','scene','studio','mcp']) actions[name] = () => switchPane(name)
 function commands() {
@@ -539,8 +598,8 @@ $('execute').onclick = run(async () => {
 for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclick = run(actions[b.dataset.action || b.dataset.pane])
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
-  const shortcuts = {s:'save',p:'palette',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
-  const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {r:'render',v:'validate'}[key] : shortcuts[key])
+  const shortcuts = {s:'save',p:'print',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
+  const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
   if (pane === 'studio' && model?.session && !playing && key === 'f10') {
     event.preventDefault()
     if (!event.repeat) run(actions.step)()

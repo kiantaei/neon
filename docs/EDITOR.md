@@ -28,7 +28,7 @@ Use the Explorer to open a file and Ctrl+S to save. The editor checks the origin
 - **MCP** lists the engine tools. Select a tool, enter its JSON arguments and choose Run tool.
 - **Console** displays builds, tests and engine output. Ctrl+J toggles the console. Ctrl+. stops the current task.
 
-Ctrl+P opens the command palette. Ctrl+1 through Ctrl+4 switch between Code, Viewport, Studio and MCP.
+Ctrl+Shift+P opens the command palette. Ctrl+P prints the current document or viewport. Ctrl+1 through Ctrl+4 switch between Code, Viewport, Studio and MCP. In a viewport, use **Save image…** or right-click and choose **Save image as…** to save the displayed frame as a PNG.
 
 ## C and C++ game code
 

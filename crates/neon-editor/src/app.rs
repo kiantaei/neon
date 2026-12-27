@@ -127,6 +127,22 @@ fn save_file(state: Editor, path: String, text: String, original: String) -> Res
 }
 
 #[tauri::command]
+async fn save_viewport_png(bytes: Vec<u8>) -> Result<Option<String>, String> {
+    if bytes.len() > 32 * 1024 * 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Invalid or oversized PNG image".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save viewport image")
+            .set_file_name("neon-viewport.png")
+            .add_filter("PNG image", &["png"])
+            .save_file() else { return Ok(None) };
+        fs::write(&path, bytes).map_err(|error| format!("Could not save image: {error}"))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn new_scene(state: Editor) -> Result<String, String> {
     let ws = state.lock().unwrap();
     let path = ws.project.default_scene_path();
@@ -555,6 +571,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             open_file,
             reload_scene,
             save_file,
+            save_viewport_png,
             new_scene,
             highlight,
             edit_scene,

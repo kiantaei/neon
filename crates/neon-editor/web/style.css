@@ -70,3 +70,39 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outl
 #files button { display:block; line-height:1.55 }
 #inspector>button { flex-shrink:0 }
 @media(max-width:1050px) { header { gap:2px } header button { padding:6px } }
+
+/* Familiar workbench chrome with NEON's viewport and tools intact. */
+:root { --bg:#1e1e1e; --panel:#252526; --line:#363636; --fg:#d4d4d4; --muted:#a5a5a5; --accent:#4daafc; --hover:#37373d }
+:root.light { --bg:#fff; --panel:#f3f3f3; --line:#d4d4d4; --fg:#242424; --muted:#616161; --accent:#006ab1; --hover:#e8e8e8 }
+body { grid-template-rows:40px minmax(0,1fr) 24px; font-family:'Segoe UI',system-ui,sans-serif }
+header { background:var(--panel); gap:4px }
+header strong { letter-spacing:1px; font-size:14px }
+header button { font-size:12px; padding:5px 8px }
+main { grid-template-columns:48px clamp(195px,18vw,290px) minmax(0,1fr) clamp(205px,19vw,300px) }
+#activity { display:flex; flex-direction:column; align-items:stretch; background:#333; border-right:1px solid var(--line) }
+#activity button { height:48px; border-radius:0; color:#b6b6b6; font-size:21px; padding:0 }
+#activity button.active { color:#fff; border-left:2px solid var(--accent) }
+aside h2 { text-transform:uppercase; font-size:11px; letter-spacing:.8px }
+#tabs,#panes { min-height:35px }
+#tabs { background:var(--panel) }
+:root.light #activity { background:#e8e8e8 }
+:root.light #activity button { color:#555 }
+:root.light #activity button.active { color:#111 }
+.tab.active { box-shadow:inset 0 1px var(--accent) }
+button,input,textarea,select { border-radius:2px }
+#files button { padding:3px 8px }
+#scene,#studio { background:#1e1e1e }
+footer { background:#007acc; color:#fff; border:0; padding:0 6px }
+footer button:hover { color:#fff; background:#ffffff22 }
+#viewportMenu { position:fixed; z-index:20; min-width:190px; padding:4px; background:var(--panel); border:1px solid var(--line); box-shadow:0 4px 18px #0008 }
+#viewportMenu button { display:block; width:100%; text-align:left }
+#printArea { display:none }
+@media print {
+  body { display:block; height:auto; background:white; color:black }
+  body > * { display:none !important }
+  body > #printArea { display:block !important }
+  #printArea h1 { font:600 16pt 'Segoe UI',sans-serif; margin:0 0 12pt }
+  #printArea pre { display:block; white-space:pre-wrap; overflow-wrap:anywhere; font:9pt/1.35 Consolas,monospace }
+  #printArea img { max-width:100%; height:auto }
+  #printArea [hidden] { display:none !important }
+}

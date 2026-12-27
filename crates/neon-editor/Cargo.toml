@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 neon-core.workspace = true
 tauri.workspace = true
+rfd = "0.15"
 
 [build-dependencies]
 tauri-build = "2"

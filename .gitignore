@@ -3,6 +3,9 @@ build/
 out/
 dist/
 cmake-build-*/
+/target/
+/Cargo.lock
+/crates/neon-editor/gen/
 *.o
 *.obj
 !tests/data/*.obj
