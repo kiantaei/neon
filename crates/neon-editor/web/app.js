@@ -28,7 +28,11 @@ function files() {
   $('buildGame').disabled = building || !hasGame()
   const query = $('filter').value.toLowerCase()
   $('files').replaceChildren(...info.files.filter(path => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(path) && path.toLowerCase().includes(query)).map(path => {
-    const b = button(path, () => open(path), active?.path === path)
+    const parts = path.split('/')
+    const b = button(parts.pop(), () => open(path), active?.path === path)
+    const folder = document.createElement('small')
+    folder.textContent = parts.join('/')
+    b.append(folder)
     b.title = path
     return b
   }))
@@ -37,6 +41,9 @@ function tabBar() {
   $('tabs').replaceChildren(...Array.from(tabs.values(), tab => {
     const row = document.createElement('div')
     row.className = 'tab' + (tab === active ? ' active' : '')
+    const extension = tab.path.split('.').pop().toLowerCase()
+    row.dataset.kind = ({c:'C',cpp:'C++',h:'H',hpp:'H',json:'{}',rs:'Rs'})[extension] || '◇'
+    row.title = tab.path
     const title = tab.path.split('/').pop() + (tab.text !== tab.original ? ' •' : '')
     row.append(button(title, () => open(tab.path)), button('×', async () => {
       if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
@@ -60,6 +67,11 @@ function tabBar() {
     return row
   }))
   $('save').disabled = !active
+  const ext = active?.path.split('.').pop().toLowerCase()
+  const language = ({cpp:'C++',hpp:'C++',cc:'C++',h:'C/C++',c:'C',json:'JSON',rs:'Rust'})[ext]
+  $('fileInfo').textContent = active ? 'Spaces: 4    UTF-8    ' + (language || ext.toUpperCase()) : ''
+  $('breadcrumb').textContent = active?.path.split('/').join('   ›   ') || 'Explorer'
+  $('tabs').querySelector('.active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
 async function importModel(path) {
   if (!modelTab || !tabs.has(modelTab.path)) throw Error('Open or create a model first (＋ New model), then import')
@@ -69,6 +81,7 @@ async function importModel(path) {
   await studio('import', 0, 0, path)
 }
 async function open(path) {
+  dismiss()
   if (path.toLowerCase().endsWith('.glb')) return importModel(path)
   if (!tabs.has(path)) {
     const original = await invoke('open_file', {path})
@@ -104,6 +117,7 @@ function scroll() {
   $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
   $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
   $('syntax').scrollLeft = editor.scrollLeft
+  positionOverview()
 }
 let gutterKey
 function annotate() {
@@ -122,9 +136,20 @@ function annotate() {
   $('numbers').replaceChildren(numbers)
   scroll()
 }
+function setPlayLabel(pausedAvailable) {
+  $('playLabel').textContent = pausedAvailable ? 'Pause' : 'Play'
+  $('play').querySelector('path').setAttribute('d', pausedAvailable ? 'M8 5v14M16 5v14' : 'M6 4v16l13-8z')
+}
+
+let minimapTab
 function highlight() {
   clearTimeout(highlightTimer)
   const version = ++highlightVersion
+  $('overview').hidden = !active || editor.value.length > 300000
+  if (minimapTab !== active) {
+    $('mini').hidden = true
+    minimapTab = active
+  }
   const text = editor.value
   $('syntax').textContent = text + '\n'
   annotate()
@@ -145,8 +170,9 @@ function highlight() {
       fragment.append('\n')
     }
     $('syntax').replaceChildren(fragment)
+    drawOverview(rows)
     scroll()
-  }), 100)
+  }), text.length < 20000 ? 45 : 100)
 }
 let scrollFrame
 editor.onscroll = () => {
@@ -172,7 +198,89 @@ editor.oninput = () => {
   if (wasDirty !== (active.text !== active.original)) tabBar()
   highlight()
 }
+
+const popup = $('suggestions')
+const frameFields = 'x y z elapsed forward strafe grounded jump_pressed pickups speed jump gravity pickup_radius points_per_pickup'.split(' ')
+const keywords = 'NeonFrame neon_tick pickup_value auto bool break case char class const constexpr continue default double else enum extern false float for if include inline int namespace nullptr private public return sizeof static struct switch true typedef unsigned void while std string string_view vector array size_t uint32_t'.split(' ')
+const measure = document.createElement('canvas').getContext('2d')
+let completion, selectedOption = 0
+function dismiss() {
+  popup.hidden = true
+  completion = null
+  editor.removeAttribute('aria-activedescendant')
+}
+function selectOption(index) {
+  selectedOption = index
+  for (const item of popup.children) item.setAttribute('aria-selected', item === popup.children[index])
+  editor.setAttribute('aria-activedescendant', popup.children[index].id)
+}
+function acceptOption(index) {
+  const current = completion
+  dismiss()
+  if (!current || active !== current.tab || editor.selectionStart !== current.end ||
+      editor.selectionEnd !== current.end || editor.readOnly) return
+  const suffix = current.items[index].slice(current.prefix.length)
+  if (!document.execCommand('insertText', false, suffix)) {
+    editor.setRangeText(suffix, current.end, current.end, 'end')
+    editor.oninput()
+  }
+  dismiss()
+}
+function suggest(force = false) {
+  dismiss()
+  if (!active || !/\.(c|cc|cpp|cxx|h|hpp|hxx|inl)$/i.test(active.path) || editor.readOnly ||
+      editor.selectionStart !== editor.selectionEnd || editor.value.length > 300000) return
+  const end = editor.selectionStart
+  const before = editor.value.slice(0,end)
+  const line = before.slice(before.lastIndexOf('\n')+1)
+  const prefix = line.match(/[a-zA-Z_]\w*$/)?.[0] || ''
+  const member = /(?:->|\.)\w*$/.test(line)
+  if (!force && !member && prefix.length < 2) return
+  const words = editor.value.match(/[a-zA-Z_]\w*/g) || []
+  const candidates = member ? [...frameFields,...words] : [...keywords,...words]
+  const items = [...new Set(candidates)].filter(word => word.startsWith(prefix) && word !== prefix).slice(0,6)
+  if (!items.length) return
+  completion = {tab:active,end,prefix,items}
+  popup.replaceChildren(...items.map((word,i) => {
+    const item = document.createElement('div')
+    item.id = 'option-' + i
+    item.setAttribute('role','option')
+    item.textContent = word
+    item.onmousedown = e => { e.preventDefault(); acceptOption(i) }
+    return item
+  }))
+  popup.hidden = false
+  selectOption(0)
+  measure.font = getComputedStyle(editor).font
+  const x = 62 + measure.measureText(line.replaceAll('\t','    ')).width - editor.scrollLeft
+  const y = 14 + (before.split('\n').length-1)*22 - editor.scrollTop
+  popup.style.left = Math.max(0, Math.min(x, $('code').clientWidth-popup.offsetWidth-8)) + 'px'
+  popup.style.top = Math.max(0, y+24+popup.offsetHeight > editor.clientHeight ? y-popup.offsetHeight : y+24) + 'px'
+}
+editor.addEventListener('input', e => {
+  if (!e.isComposing && e.inputType === 'insertText') suggest()
+  else dismiss()
+})
+for (const name of ['blur','pointerdown','scroll']) editor.addEventListener(name,dismiss)
 editor.onkeydown = event => {
+  if (event.isComposing) return
+  if (event.ctrlKey && event.code === 'Space') {
+    event.preventDefault()
+    suggest(true)
+    return
+  }
+  if (completion && !event.shiftKey && !event.ctrlKey && !event.altKey &&
+      ['Tab','ArrowUp','ArrowDown','Escape'].includes(event.key)) {
+    event.preventDefault()
+    if (event.key === 'Tab') acceptOption(selectedOption)
+    else if (event.key === 'Escape') dismiss()
+    else {
+      const count = completion.items.length
+      selectOption((selectedOption + count + (event.key === 'ArrowDown' ? 1 : -1)) % count)
+    }
+    return
+  }
+  dismiss()
   if (event.ctrlKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     $('findBar').hidden = false
@@ -228,6 +336,8 @@ function switchPane(id) {
   const modelViewport = id === 'scene' && (!scene || active === modelTab)
   if (modelViewport) id = 'studio'
   pane = id
+  document.querySelector('main').classList.toggle('coding',id === 'code')
+  $('fileInfo').hidden = id !== 'code'
   $('saveImage').hidden = id !== 'scene' && id !== 'studio'
   $('cursor').hidden = id !== 'code'
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
@@ -412,7 +522,7 @@ async function studio(action, index = 0, axis = 0, value = 0) {
   $('step').disabled = model.playing
   status(model.status)
   playing = model.playing
-  $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
+  setPlayLabel(playing)
   inspector()
   const version = ++renderVersion
   async function render() {
@@ -427,7 +537,7 @@ async function studio(action, index = 0, axis = 0, value = 0) {
       if (!debug.startsWith('running') && playing) {
         playing = false
         $('step').disabled = !debug.startsWith('paused')
-        $('play').textContent = '▶ Play'
+        setPlayLabel(false)
       }
     }
     if (playing && version === renderVersion) requestAnimationFrame(run(render))
@@ -642,6 +752,14 @@ $('query').onkeydown = event => {
   if (event.key === 'Enter') $('commands').firstElementChild?.click()
 }
 $('filter').oninput = files
+$('filter').onkeydown = event => {
+  if (event.key === 'Enter') $('files').querySelector('button')?.click()
+  if (event.key === 'Escape') {
+    $('filter').value = ''
+    files()
+    if (pane === 'code') editor.focus()
+  }
+}
 $('cancelSource').onclick = () => $('sourceDialog').close()
 $('sourceForm').onsubmit = event => {
   event.preventDefault()
@@ -660,7 +778,14 @@ $('execute').onclick = run(async () => {
 for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclick = run(actions[b.dataset.action || b.dataset.pane])
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
-  const shortcuts = {s:'save',p:'print',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
+  if (event.ctrlKey && !event.shiftKey && key === 'p') {
+    event.preventDefault()
+    document.querySelector('main').classList.remove('compact')
+    $('filter').focus()
+    $('filter').select()
+    return
+  }
+  const shortcuts = {s:'save',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
   const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
   if (pane === 'studio' && model?.session && !playing && key === 'f10') {
     event.preventDefault()
@@ -701,7 +826,7 @@ window.onbeforeunload = event => {
 run(async () => {
   info = JSON.parse(await invoke('project'))
   document.documentElement.classList.toggle('light',info.light)
-  $('project').textContent = info.name
+
   $('engine').textContent = info.cli ? 'Engine connected' : 'Engine CLI unavailable'
   for (const tool of info.tools) $('tool').add(new Option(tool.name,tool.name))
   files()
@@ -724,3 +849,84 @@ run(async () => {
     status('Reloaded ' + tab.path)
   }), 1500)
 })()
+
+const menus = [...document.querySelectorAll('#menuBar details')]
+function closeMenus(except) {
+  for (const menu of menus) if (menu !== except) menu.open = false
+}
+document.addEventListener('click', event => closeMenus(event.target.closest('summary')?.parentElement))
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeMenus()
+})
+$('sidebarToggle').onclick = () => document.querySelector('main').classList.toggle('compact')
+for (const item of document.querySelectorAll('[data-edit]')) {
+  item.onclick = run(async () => {
+    const action = item.dataset.edit
+    if (action === 'files') {
+      document.querySelector('main').classList.remove('compact')
+      $('filter').focus()
+      $('filter').select()
+      return
+    }
+    if (action === 'next' || action === 'previous') {
+      const paths = [...tabs.keys()]
+      const index = paths.indexOf(active?.path)
+      if (paths.length) await open(paths[(index + (action === 'next' ? 1 : -1) + paths.length) % paths.length])
+      return
+    }
+    if (!active) return
+    if (pane !== 'code') switchPane('code')
+    editor.focus()
+    if (action === 'all') editor.select()
+    else if (action === 'line') {
+      const pos = editor.selectionStart
+      const start = editor.value.slice(0,pos).lastIndexOf('\n')+1
+      const end = editor.value.indexOf('\n',pos)
+      editor.setSelectionRange(start,end < 0 ? editor.value.length : end)
+    } else if (action === 'find') {
+      $('findBar').hidden = false
+      $('findText').focus()
+      $('findText').select()
+    } else document.execCommand(action)
+  })
+}
+
+$('explore').onclick = $('sidebarToggle').onclick
+$('toggleInspector').onclick = () => document.querySelector('main').classList.toggle('showInspector')
+function positionOverview() {
+  const height = $('mini').clientHeight
+  if (!height || !editor.scrollHeight) return
+  const visible = Math.min(height, Math.max(5, height * editor.clientHeight / editor.scrollHeight))
+  $('visibleLines').style.height = visible + 'px'
+  $('visibleLines').style.top = (height-visible)*editor.scrollTop/Math.max(1,editor.scrollHeight-editor.clientHeight) + 'px'
+}
+function drawOverview(rows) {
+  const canvas = $('mini')
+  canvas.hidden = false
+  canvas.width = 120
+  canvas.height = Math.max(1, Math.min(2000,rows.length*3))
+  const ctx = canvas.getContext('2d')
+  for (let y=0; y<canvas.height; y+=rows.length*3 > 2000 ? 1 : 3) {
+    const row = rows[Math.floor(y*rows.length/canvas.height)]
+    let x=0
+    for (const [word,color] of row) {
+      ctx.fillStyle = '#' + color.toString(16).padStart(6,'0')
+      for (const part of word.matchAll(/\S+/g)) ctx.fillRect(x+part.index,y,part[0].length,1)
+      x+=word.length
+      if (x>=canvas.width) break
+    }
+  }
+  positionOverview()
+}
+function seekOverview(event) {
+  const box = $('mini').getBoundingClientRect()
+  if (box.height) editor.scrollTop = (event.clientY-box.top)/box.height*editor.scrollHeight-editor.clientHeight/2
+}
+$('overview').onpointerdown = event => {
+  $('overview').setPointerCapture(event.pointerId)
+  seekOverview(event)
+}
+$('overview').onpointermove = event => {
+  if ($('overview').hasPointerCapture(event.pointerId)) seekOverview(event)
+}
+new ResizeObserver(positionOverview).observe(editor)
