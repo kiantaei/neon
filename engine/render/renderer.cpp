@@ -653,23 +653,29 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         append(node.hi, std::bit_cast<float>(node.count));
     }
     // Store each embedded image once, followed by its packed RGBA8 pixels.
-    std::vector<u32> textures;
-    for (const auto& material : im.materials) {
-        const auto& map = material.base_map;
-        if (!map || !map->valid()) {
-            textures.push_back(0);
-            continue;
-        }
-        textures.push_back(static_cast<u32>(data.size()));
+    const auto pack_texture = [&](const auto& map) -> u32 {
+        if (!map || !map->valid()) return 0;
+        const auto offset = static_cast<u32>(data.size());
         data.emplace_back(static_cast<float>(map->width), static_cast<float>(map->height), 0.f, 0.f);
         const usize first = data.size();
         data.resize(first + (map->rgba.size() + 15) / 16);
         std::memcpy(data.data() + first, map->rgba.data(), map->rgba.size());
+        return offset;
+    };
+    struct TextureOffsets { u32 base, normal, emission; };
+    std::vector<TextureOffsets> textures;
+    for (const auto& material : im.materials) {
+        textures.push_back({pack_texture(material.base_map), pack_texture(material.normal_map),
+                            pack_texture(material.emission_map)});
     }
+    // Environment record immediately before the two-vector light records.
+    append(s.ground_color, s.max_bounces > 0 ? 1.f : 0.f);
     for (const auto& light : im.lights) {
         const bool point = light.type != LightType::Directional;
         append(point ? light.position : -light.direction, point ? 1.f : 0.f);
-        append(light.color * light.intensity);
+        const float spread = point ? std::max(0.f, light.radius) :
+            std::tan(std::clamp(light.sun_angular_radius_deg, 0.f, 85.f)*kPi/180.f);
+        append(light.color * light.intensity, s.soft_shadows_enabled ? spread : 0.f);
     }
     const auto offset = static_cast<u32>(data.size());
     for (const auto id : im.order) {
@@ -682,7 +688,10 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         append(vmul(mat.albedo,(tri.tint[0]+tri.tint[1]+tri.tint[2])/3.f), mat.roughness);
         append(mat.emission, mat.metallic);
         data.emplace_back(tri.uv[0].x, tri.uv[0].y, tri.uv[1].x, tri.uv[1].y);
-        data.emplace_back(tri.uv[2].x, tri.uv[2].y, std::bit_cast<float>(textures[tri.material]), 0.f);
+        const auto maps = textures[tri.material];
+        data.emplace_back(tri.uv[2].x, tri.uv[2].y, std::bit_cast<float>(maps.base),
+                          std::bit_cast<float>(maps.normal));
+        data.emplace_back(std::bit_cast<float>(maps.emission), 0.f, 0.f, 0.f);
     }
     Vec3 forward, right, up;
     im.camera.compute_basis(forward, right, up);
@@ -696,7 +705,13 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         vector(s.sky_zenith, im.camera.orthographic_size),
         vector(s.sky_horizon, static_cast<float>(std::clamp(s.samples_per_pixel, 1u, 16u))),
         vector(s.fog_color,s.fog_density)};
-    dispatch_vulkan(data, camera, frame, telemetry_.gpu_backend_status);
+    try {
+        dispatch_vulkan(data, camera, frame, telemetry_.gpu_backend_status);
+    } catch (const std::runtime_error& error) {
+        auto fallback = render(scene);
+        telemetry_.gpu_backend_status = std::string("CPU fallback: ") + error.what();
+        return fallback;
+    }
     telemetry_.backend = "vulkan-compute";
     telemetry_.primary_rays = static_cast<usize>(s.width)*s.height*std::clamp(s.samples_per_pixel, 1u, 16u);
     telemetry_.render_time_ms = std::chrono::duration<double,std::milli>(

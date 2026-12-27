@@ -200,8 +200,11 @@ Renderer details to know (`engine/render/model_io.cpp`, `transform_from_json`, `
   to half the visible height. Set `near_clip` and `far_clip` in world units.
 - The CLI checks for GLB and OBJ files beside the scene before trying the working
   directory. Build with Vulkan headers, the loader and glslang to use `--vulkan`.
-  This backend supports embedded GLB base color, direct illumination, hard shadows
-  and up to 16 samples per pixel. Its pipeline cache is stored in the user's
+  The renderer prefers discrete Vulkan 1.1 compute GPUs and falls back to CPU
+  rendering if Vulkan is unavailable or dispatch fails. Use `--json` to check
+  the backend and GPU status. Vulkan supports embedded GLB color, normal and
+  emission maps, soft shadows, reflections and up to 16 samples per pixel.
+  Its pipeline cache is stored in the user's
   local cache directory and checked against the GPU and driver before reuse.
 - Auto framing: in a `neon.render` document, if `"camera"` or `"lights"` are omitted, no
   auto-light/auto-frame is added by `load_render_scene` (only `render_scene_from_document`

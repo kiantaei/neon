@@ -138,16 +138,21 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
     VkPhysicalDevice selected{};
     VkPhysicalDeviceProperties properties{};
     u32 family = 0;
+    const VkDeviceSize sizes[] = {scene.size()*sizeof(math::Vec4), frame.pixels.size()};
     for (auto gpu : devices) {
         VkPhysicalDeviceProperties candidate{};
         vkGetPhysicalDeviceProperties(gpu, &candidate);
         if (candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || candidate.apiVersion < VK_API_VERSION_1_1) continue;
+        const auto& limits = candidate.limits;
+        if (sizes[0] > limits.maxStorageBufferRange || sizes[1] > limits.maxStorageBufferRange ||
+            (frame.width+7)/8 > limits.maxComputeWorkGroupCount[0] ||
+            (frame.height+7)/8 > limits.maxComputeWorkGroupCount[1]) continue;
         u32 queues = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &queues, nullptr);
         std::vector<VkQueueFamilyProperties> families(queues);
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &queues, families.data());
         for (u32 i = 0; i < queues; ++i) {
-            if (!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            if (!families[i].queueCount || !(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
             selected = gpu;
             properties = candidate;
             family = i;
@@ -170,7 +175,6 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
     vkGetDeviceQueue(ctx.device, family, 0, &queue);
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(selected, &memory);
-    const VkDeviceSize sizes[] = {scene.size()*sizeof(math::Vec4), frame.pixels.size()};
     VkDescriptorSetLayoutBinding bindings[2]{};
     for (u32 i = 0; i < 2; ++i) {
         if (sizes[i] > properties.limits.maxStorageBufferRange) throw std::runtime_error("Vulkan buffer too large");

@@ -1084,7 +1084,7 @@ int render_command(const std::vector<std::string>& args) {
         root["lights"] = json::Value(static_cast<double>(t.lights));
         root["primary_rays"] = json::Value(static_cast<double>(t.primary_rays));
         root["ray_triangle_tests"] = json::Value(static_cast<double>(t.ray_triangle_tests));
-        root["indirect_diffuse"] = json::Value(!vulkan && scene.settings.indirect_diffuse);
+        root["indirect_diffuse"] = json::Value(t.backend == "cpu-raytracer" && scene.settings.indirect_diffuse);
         root["bounce_rays"] = json::Value(static_cast<double>(t.bounce_rays));
         root["bvh_nodes"] = json::Value(static_cast<double>(t.bvh_nodes));
         root["shadow_rays"] = json::Value(static_cast<double>(t.shadow_rays));
