@@ -1,0 +1,126 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430,binding=0) readonly buffer Scene { vec4 data[]; };
+layout(std430,binding=1) writeonly buffer Image { uint pixels[]; };
+layout(push_constant) uniform Camera {
+    vec4 eye, forward, right, up;
+    uvec4 dimensions; // width, height, triangle offset, light count
+    vec4 sky, horizon, fog;
+} camera;
+
+bool hitBox(vec3 origin, vec3 inverseDir, vec3 low, vec3 high, float limit) {
+    vec3 a = (low-origin)*inverseDir;
+    vec3 b = (high-origin)*inverseDir;
+    vec3 nearSide = min(a,b), farSide = max(a,b);
+    return max(0.0,max(nearSide.x,max(nearSide.y,nearSide.z))) <=
+           min(limit,min(farSide.x,min(farSide.y,farSide.z)));
+}
+
+int intersect(vec3 origin, vec3 direction, inout float limit, out vec2 bary, bool shadow) {
+    vec3 inverseDir = 1.0 / mix(direction,vec3(1e-12),lessThan(abs(direction),vec3(1e-12)));
+    uint stack[64];
+    int count = 1, result = -1;
+    stack[0] = 0;
+    while(count > 0) {
+        uint node = stack[--count]*2;
+        vec4 low = data[node], high = data[node+1];
+        if(!hitBox(origin,inverseDir,low.xyz,high.xyz,limit)) continue;
+        uint first = floatBitsToUint(low.w), size = floatBitsToUint(high.w);
+        if(size == 0) {
+            stack[count++] = first+1;
+            stack[count++] = first;
+            continue;
+        }
+        for(uint i = first; i < first+size; ++i) {
+            uint base = camera.dimensions.z + i*10;
+            vec3 e1 = data[base+1].xyz, e2 = data[base+2].xyz;
+            vec3 p = cross(direction,e2);
+            float det = dot(e1,p);
+            if(abs(det)<1e-8) continue;
+            vec3 offset = origin-data[base].xyz;
+            float u = dot(offset,p)/det;
+            if(u<0 || u>1) continue;
+            vec3 q = cross(offset,e1);
+            float v = dot(direction,q)/det;
+            if(v<0 || u+v>1) continue;
+            float t = dot(e2,q)/det;
+            if(t>0.0001 && t<limit) {
+                if(shadow) return int(base);
+                limit = t;
+                bary = vec2(u,v);
+                result = int(base);
+            }
+        }
+    }
+    return result;
+}
+
+vec3 texelAt(uint offset, ivec2 size, ivec2 cell) {
+    ivec2 wrapped = (cell + size) % size;
+    uint index = uint(wrapped.y * size.x + wrapped.x);
+    uint packed = floatBitsToUint(data[offset+1+index/4][index%4]);
+    return pow(unpackUnorm4x8(packed).rgb,vec3(2.2));
+}
+
+vec3 textureColor(int triangle, vec2 bary) {
+    vec4 corners = data[triangle+8], tail = data[triangle+9];
+    uint offset = floatBitsToUint(tail.z);
+    if(offset==0) return vec3(1);
+    ivec2 size = ivec2(data[offset].xy);
+    vec2 uv = corners.xy*(1-bary.x-bary.y)+corners.zw*bary.x+tail.xy*bary.y;
+    vec2 p = fract(uv)*vec2(size)-0.5;
+    ivec2 cell = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(mix(texelAt(offset,size,cell),texelAt(offset,size,cell+ivec2(1,0)),f.x),
+               mix(texelAt(offset,size,cell+ivec2(0,1)),texelAt(offset,size,cell+ivec2(1,1)),f.x),f.y);
+}
+
+vec3 shade(vec3 origin, vec3 ray) {
+    float cosine = max(0.001,dot(ray,camera.forward.xyz));
+    float distance = (camera.up.w-camera.right.w)/cosine;
+    origin += ray*camera.right.w/cosine;
+    vec2 uv;
+    int triangle = intersect(origin,ray,distance,uv,false);
+    if(triangle<0) return mix(camera.horizon.xyz,camera.sky.xyz,clamp(ray.y,0,1));
+    vec3 point = origin + ray*distance;
+    vec3 n = normalize(data[triangle+3].xyz*(1-uv.x-uv.y) +
+                       data[triangle+4].xyz*uv.x + data[triangle+5].xyz*uv.y);
+    if(dot(n,ray)>0) n = -n;
+    vec4 material = data[triangle+6], emission = data[triangle+7];
+    material.xyz *= textureColor(triangle,uv);
+    vec3 color = emission.xyz + material.xyz*mix(vec3(0.06),camera.sky.xyz*0.4,n.y*0.5+0.5);
+    for(uint i=0; i<camera.dimensions.w; ++i) {
+        vec4 light = data[camera.dimensions.z-2*i-2];
+        vec3 radiance = data[camera.dimensions.z-2*i-1].xyz;
+        vec3 delta = light.w>0 ? light.xyz-point : light.xyz;
+        float range = light.w>0 ? length(delta) : 1e30;
+        vec3 direction = normalize(delta);
+        float diffuse = dot(n,direction);
+        if(diffuse<=0) continue;
+        if(light.w>0) radiance /= max(0.04,range*range);
+        if(camera.eye.w>0 && intersect(point+n*0.001,direction,range,uv,true)>=0) continue;
+        float gloss = mix(128.0,4.0,material.w);
+        float specular = pow(max(0,dot(n,normalize(direction-ray))),gloss);
+        color += radiance*diffuse*(material.xyz*(1-emission.w)/3.14159+
+                  mix(vec3(0.04),material.xyz,emission.w)*specular*(gloss+2)/8);
+    }
+    return mix(camera.fog.xyz,color,exp(-camera.fog.w*distance));
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(pixel,camera.dimensions.xy))) return;
+    int samples = int(camera.horizon.w);
+    vec3 color = vec3(0);
+    for(int i=0; i<samples; ++i) {
+        vec2 jitter = samples==1 ? vec2(0.5) : vec2((i+0.5)/samples,fract((i+0.5)*0.618034));
+        vec2 screen = (vec2(pixel)+jitter)/vec2(camera.dimensions.xy)*2-1;
+        vec3 offset = camera.right.xyz*screen.x-camera.up.xyz*screen.y;
+        bool ortho = camera.sky.w>0;
+        vec3 ray = ortho ? camera.forward.xyz : normalize(camera.forward.xyz+offset);
+        color += shade(camera.eye.xyz+(ortho ? offset : vec3(0)),ray);
+    }
+    color *= camera.forward.w / samples;
+    color = clamp((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14),0,1);
+    pixels[pixel.y*camera.dimensions.x+pixel.x] = packUnorm4x8(vec4(pow(color,vec3(1/2.2)),1));
+}

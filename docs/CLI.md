@@ -77,7 +77,7 @@ neon --help
   `.glb`, it writes a single mesh with default material (baseColor textures and
   per-submesh materials are not preserved). Prefer keeping the original `.glb` for
   textured rendering; use `model import` for geometry conversion/OBJ export.
-- `render <scene.json> [--out f.png] [--width N] [--height N] [--samples N] [--json]`
+- `render <scene.json> [--vulkan] [--out f.png] [--width N] [--height N] [--samples N] [--json]`
   ray-traces a `neon.render` or `neon.scene` JSON file on the CPU and writes a PNG.
   `--width`, `--height`, and `--samples` override the document's `settings`.
 - `audio test [--output path] [--seconds seconds] [--json]` synthesizes a real
@@ -193,6 +193,16 @@ Renderer details to know (`engine/render/model_io.cpp`, `transform_from_json`, `
   to true in settings to enable one diffuse bounce and emissive mesh lighting.
   Extra High enables both automatically. Multi-sample renders filter indirect light
   using depth, surface normals and albedo. The CLI reports bounce ray counts.
+- Camera settings work in both renderers. Set `position`, `target` and `up` to aim
+  the camera, or use `rotation_deg` for pitch, yaw and roll in degrees. Rotation
+  takes precedence over target and up. Perspective uses `fov_y_deg`. For an
+  orthographic view, set `"projection": "orthographic"` and `orthographic_size`
+  to half the visible height. Set `near_clip` and `far_clip` in world units.
+- The CLI checks for GLB and OBJ files beside the scene before trying the working
+  directory. Build with Vulkan headers, the loader and glslang to use `--vulkan`.
+  This backend supports embedded GLB base color, direct illumination, hard shadows
+  and up to 16 samples per pixel. Its pipeline cache is stored in the user's
+  local cache directory and checked against the GPU and driver before reuse.
 - Auto framing: in a `neon.render` document, if `"camera"` or `"lights"` are omitted, no
   auto-light/auto-frame is added by `load_render_scene` (only `render_scene_from_document`
   adds a default sun and auto-frames the camera), so specify camera and lights in

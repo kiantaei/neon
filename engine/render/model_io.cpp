@@ -200,8 +200,33 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
         const json::Value& camera = root["camera"];
         scene.camera.position = vec3_from_json(camera["position"], scene.camera.position);
         scene.camera.target = vec3_from_json(camera["target"], scene.camera.target);
+        scene.camera.up = vec3_from_json(camera["up"], scene.camera.up);
+        if (camera.contains("rotation_deg")) {
+            const auto angles = vec3_from_json(camera["rotation_deg"], {});
+            const auto rotation = math::Mat4::rotation_euler(angles.x * 0.017453293f,
+                                                             angles.y * 0.017453293f,
+                                                             angles.z * 0.017453293f);
+            scene.camera.target = scene.camera.position + rotation.transform_dir({0,0,-1});
+            scene.camera.up = rotation.transform_dir({0,1,0});
+        }
+        const auto projection = camera["projection"].as_string("perspective");
+        if (projection == "orthographic")
+            scene.camera.orthographic_size = static_cast<f32>(camera["orthographic_size"].as_number(5));
+        scene.camera.near_clip = static_cast<f32>(camera["near_clip"].as_number(0.001));
+        scene.camera.far_clip = static_cast<f32>(camera["far_clip"].as_number(1000000));
+        if ((projection != "perspective" && projection != "orthographic") ||
+            (projection == "orthographic" && !(scene.camera.orthographic_size > 0)) ||
+            !(scene.camera.near_clip >= 0 && scene.camera.far_clip > scene.camera.near_clip) ||
+            math::cross(scene.camera.target - scene.camera.position, scene.camera.up).length_sq() < 1e-12f) {
+            if (error) *error = "Invalid camera projection, clip planes or orientation";
+            return false;
+        }
         scene.camera.fov_y_deg = static_cast<f32>(camera["fov_y_deg"].as_number(
             scene.camera.fov_y_deg));
+        if (!(scene.camera.fov_y_deg > 0 && scene.camera.fov_y_deg < 179)) {
+            if (error) *error = "Camera FOV must be between 0 and 179 degrees";
+            return false;
+        }
     }
 
     if (root.contains("lights")) {

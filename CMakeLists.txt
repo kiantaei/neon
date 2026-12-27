@@ -50,6 +50,19 @@ add_library(neon_engine STATIC
 target_include_directories(neon_engine PUBLIC "${CMAKE_SOURCE_DIR}/engine")
 target_include_directories(neon_engine PRIVATE "${CMAKE_SOURCE_DIR}/third_party/stb")
 target_compile_features(neon_engine PUBLIC cxx_std_20)
+find_package(Vulkan QUIET)
+find_program(NEON_GLSLANG NAMES glslang glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin")
+if(Vulkan_FOUND AND NEON_GLSLANG)
+    set(NEON_SHADER "${CMAKE_CURRENT_BINARY_DIR}/neon_shader.h")
+    add_custom_command(OUTPUT "${NEON_SHADER}"
+        COMMAND "${NEON_GLSLANG}" -V "${CMAKE_SOURCE_DIR}/engine/render/vulkan.comp"
+                --vn neon_shader -o "${NEON_SHADER}"
+        DEPENDS engine/render/vulkan.comp VERBATIM)
+    target_sources(neon_engine PRIVATE "${NEON_SHADER}")
+    target_include_directories(neon_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(neon_engine PRIVATE NEON_VULKAN)
+    target_link_libraries(neon_engine PRIVATE Vulkan::Vulkan)
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(neon_engine PUBLIC Threads::Threads)

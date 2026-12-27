@@ -25,6 +25,11 @@ struct Camera {
     math::Vec3 up{0.0f, 1.0f, 0.0f};
     f32 fov_y_deg = 55.0f;
 
+    // Orthographic size is the vertical half extent in world units.
+    f32 orthographic_size = 0;
+    f32 near_clip = 0.001f;
+    f32 far_clip = 1000000.f;
+
     // Basis computed from look direction; right-handed view like look_at().
     void compute_basis(math::Vec3& forward, math::Vec3& right, math::Vec3& up_out) const {
         forward = (target - position).normalized();

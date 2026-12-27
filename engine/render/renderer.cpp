@@ -10,6 +10,9 @@
 // No GPU is used; the telemetry reports the GPU probe status honestly.
 // =============================================================================
 #include "render/renderer.h"
+#include "render/vulkan_backend.h"
+#include <bit>
+#include <cstring>
 #include "render/glb_io.h"
 
 #include "render/png_writer.h"
@@ -454,8 +457,9 @@ struct Renderer::Impl {
     };
 
     Vec3 trace(const Vec3& o, const Vec3& d, u32 depth, Rng& rng, usize& bounces,
-               usize& shadow_rays, usize& tests, bool diffuse = false, Lighting* layer = nullptr) const {
+               usize& shadow_rays, usize& tests, bool diffuse = false, Lighting* layer = nullptr, f32 limit = kInf) const {
         Hit hit;
+        hit.t = limit;
         if (!closest_hit(o, d, hit, tests)) {
             return sky(d, !diffuse);
         }
@@ -633,6 +637,73 @@ void Renderer::prepare(const RenderScene& scene) {
     im.prepared = true;
 }
 
+Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
+    const auto start = std::chrono::steady_clock::now();
+    prepare(scene);
+    const auto& im = *impl_;
+    const auto& s = im.settings;
+    if (!s.width || !s.height || s.width > 8192 || s.height > 8192 || im.nodes.empty())
+        throw std::invalid_argument("Vulkan requires geometry and dimensions from 1 to 8192");
+    Framebuffer frame{s.width, s.height};
+    frame.pixels.resize(static_cast<usize>(s.width)*s.height*4);
+    std::vector<math::Vec4> data;
+    const auto append = [&](Vec3 v, float w = 0) { data.emplace_back(v.x,v.y,v.z,w); };
+    for (const auto& node : im.nodes) {
+        append(node.lo, std::bit_cast<float>(node.first));
+        append(node.hi, std::bit_cast<float>(node.count));
+    }
+    // Store each embedded image once, followed by its packed RGBA8 pixels.
+    std::vector<u32> textures;
+    for (const auto& material : im.materials) {
+        const auto& map = material.base_map;
+        if (!map || !map->valid()) {
+            textures.push_back(0);
+            continue;
+        }
+        textures.push_back(static_cast<u32>(data.size()));
+        data.emplace_back(static_cast<float>(map->width), static_cast<float>(map->height), 0.f, 0.f);
+        const usize first = data.size();
+        data.resize(first + (map->rgba.size() + 15) / 16);
+        std::memcpy(data.data() + first, map->rgba.data(), map->rgba.size());
+    }
+    for (const auto& light : im.lights) {
+        const bool point = light.type != LightType::Directional;
+        append(point ? light.position : -light.direction, point ? 1.f : 0.f);
+        append(light.color * light.intensity);
+    }
+    const auto offset = static_cast<u32>(data.size());
+    for (const auto id : im.order) {
+        const auto& tri = im.tris[id];
+        const auto& mat = im.materials[tri.material];
+        append(tri.p[0]);
+        append(tri.p[1]-tri.p[0]);
+        append(tri.p[2]-tri.p[0]);
+        for (auto normal : tri.n) append(normal);
+        append(vmul(mat.albedo,(tri.tint[0]+tri.tint[1]+tri.tint[2])/3.f), mat.roughness);
+        append(mat.emission, mat.metallic);
+        data.emplace_back(tri.uv[0].x, tri.uv[0].y, tri.uv[1].x, tri.uv[1].y);
+        data.emplace_back(tri.uv[2].x, tri.uv[2].y, std::bit_cast<float>(textures[tri.material]), 0.f);
+    }
+    Vec3 forward, right, up;
+    im.camera.compute_basis(forward, right, up);
+    const float scale = im.camera.orthographic_size > 0 ? im.camera.orthographic_size :
+                        std::tan(im.camera.fov_y_deg*kPi/360.f);
+    const auto vector = [](Vec3 v, float w = 0) { return math::Vec4{v.x,v.y,v.z,w}; };
+    VulkanCamera camera{
+        vector(im.camera.position, s.ray_traced_shadows ? 1.f : 0.f), vector(forward,s.exposure),
+        vector(right*(scale*s.width/s.height), im.camera.near_clip), vector(up*scale, im.camera.far_clip),
+        {s.width,s.height,offset,static_cast<u32>(im.lights.size())},
+        vector(s.sky_zenith, im.camera.orthographic_size),
+        vector(s.sky_horizon, static_cast<float>(std::clamp(s.samples_per_pixel, 1u, 16u))),
+        vector(s.fog_color,s.fog_density)};
+    dispatch_vulkan(data, camera, frame, telemetry_.gpu_backend_status);
+    telemetry_.backend = "vulkan-compute";
+    telemetry_.primary_rays = static_cast<usize>(s.width)*s.height*std::clamp(s.samples_per_pixel, 1u, 16u);
+    telemetry_.render_time_ms = std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-start).count();
+    return frame;
+}
+
 Framebuffer Renderer::render(const RenderScene& scene) {
     if (!impl_->prepared) prepare(scene);
     Impl& im = *impl_;
@@ -649,7 +720,8 @@ Framebuffer Renderer::render(const RenderScene& scene) {
 
     Vec3 forward, right, up;
     im.camera.compute_basis(forward, right, up);
-    const f32 tan_half = std::tan(im.camera.fov_y_deg * 0.5f * kPi / 180.0f);
+    const bool ortho = im.camera.orthographic_size > 0;
+    const f32 tan_half = ortho ? im.camera.orthographic_size : std::tan(im.camera.fov_y_deg * 0.5f * kPi / 180.0f);
     const f32 aspect = static_cast<f32>(fb.width) / static_cast<f32>(fb.height);
     const u32 spp = std::max<u32>(1, s.samples_per_pixel);
 
@@ -691,10 +763,15 @@ Framebuffer Renderer::render(const RenderScene& scene) {
                     const f32 py = (static_cast<f32>(y) + 0.5f + jy) / static_cast<f32>(fb.height);
                     const f32 u = (2.0f * px - 1.0f) * aspect * tan_half;
                     const f32 v = (1.0f - 2.0f * py) * tan_half;
-                    const Vec3 dir = (forward + right * u + up * v).normalized();
+                    const Vec3 offset = right * u + up * v;
+                    const Vec3 dir = ortho ? forward : (forward + offset).normalized();
+                    const f32 cosine = std::max(0.001f, math::dot(dir, forward));
+                    const Vec3 origin = im.camera.position + (ortho ? offset : Vec3{}) +
+                                        dir * (im.camera.near_clip / cosine);
+                    const f32 limit = (im.camera.far_clip - im.camera.near_clip) / cosine;
                     ++primary;
-                    accum += im.trace(im.camera.position, dir, 0, rng, bounces, shadows, tests, false,
-                                      filter ? &layers[idx] : nullptr);
+                    accum += im.trace(origin, dir, 0, rng, bounces, shadows, tests, false,
+                                      filter ? &layers[idx] : nullptr, limit);
                 }
                 Vec3 c = accum * (1.0f / static_cast<f32>(spp));
                 if (filter) {

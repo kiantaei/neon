@@ -48,6 +48,7 @@ public:
 
     // Ray-trace the scene. Returns an RGBA8 framebuffer; telemetry is updated.
     Framebuffer render(const RenderScene& scene);
+    Framebuffer render_vulkan(const RenderScene& scene);
 
     // Encode the framebuffer as a PNG file (self-contained PNG encoder with
     // zlib stored-deflate blocks; verified by the vendored stb_image decoder

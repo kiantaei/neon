@@ -3,8 +3,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
-#include <filesystem>
 #endif
+#include <filesystem>
 #include "dashboard.h"
 
 #include "ai/behavior_tree.h"
@@ -110,7 +110,7 @@ void print_help() {
               << "  audio profile [--json]      Benchmark CPU spatial mixing\n"
               << "  ai test [--json]            Check behavior trees and A* navigation\n"
               << "  ai profile [--json]         Benchmark A* queries and crowd steering\n"
-              << "  render <scene.json> [--quality extra_high|preview] [--out f.png] [--width N] [--height N] [--samples N] [--json]\n"
+              << "  render <scene.json> [--vulkan] [--quality extra_high|preview] [--out f.png] [--width N] [--height N] [--samples N] [--json]\n"
               << "                            Ray-trace a render scene or neon.scene (CPU)\n"
               << "  model create|info|import|city-pack  Create/import models or export city GLB pack\n"
               << "  dashboard [--json]        Open the interactive editor-style dashboard\n"
@@ -965,7 +965,7 @@ bool read_json_file(const std::string& path, json::Value& out, std::string& erro
 
 int render_command(const std::vector<std::string>& args) {
     const std::string usage =
-        "usage: neon render <scene.json> [--out file.png] [--width N] [--height N] "
+        "usage: neon render <scene.json> [--vulkan] [--out file.png] [--width N] [--height N] "
         "[--quality extra_high|preview] [--samples N] [--shadow-rays N] [--json]";
     if (args.size() < 2) return option_error(usage);
     std::string input;
@@ -973,6 +973,7 @@ int render_command(const std::vector<std::string>& args) {
     bool json_output = false;
     int width = -1, height = -1, samples = -1, shadow_rays = -1;
     std::string quality;
+    bool vulkan = false;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto next_int = [&](int& target) -> bool {
@@ -981,6 +982,7 @@ int render_command(const std::vector<std::string>& args) {
             return target > 0;
         };
         if (a == "--json") json_output = true;
+        else if (a == "--vulkan") vulkan = true;
         else if (a == "--out" && i + 1 < args.size()) out_path = args[++i];
         else if (a == "--width" && next_int(width)) {}
         else if (a == "--height" && next_int(height)) {}
@@ -1014,6 +1016,19 @@ int render_command(const std::vector<std::string>& args) {
         std::cerr << "neon: " << error << '\n';
         return 1;
     }
+    // Resolve local assets beside the scene, retaining project-root paths for older files.
+    auto& entries = document[document["format"].as_string() == "neon.scene" ? "entities" : "meshes"];
+    const auto directory = std::filesystem::path(input).parent_path();
+    for (usize i = 0; i < entries.size(); ++i) {
+        auto& mesh = entries[i].contains("mesh") ? entries[i]["mesh"] : entries[i];
+        for (const char* key : {"glb", "obj"}) {
+            if (!mesh.contains(key)) continue;
+            const auto path = directory / mesh[key].as_string();
+            std::error_code error_code;
+            if (std::filesystem::is_regular_file(path, error_code))
+                mesh[key] = json::Value(path.string());
+        }
+    }
     render::RenderScene scene;
     if (document["format"].as_string() == "neon.scene") {
         if (!render::render_scene_from_document(document, scene, &error)) {
@@ -1044,8 +1059,13 @@ int render_command(const std::vector<std::string>& args) {
     if (shadow_rays > 0) scene.settings.shadow_rays_per_light = static_cast<u32>(shadow_rays);
 
     render::Renderer renderer;
-    renderer.prepare(scene);
-    const render::Framebuffer frame = renderer.render(scene);
+    render::Framebuffer frame;
+    try {
+        frame = vulkan ? renderer.render_vulkan(scene) : renderer.render(scene);
+    } catch (const std::exception& ex) {
+        std::cerr << "neon: " << ex.what() << '\n';
+        return 1;
+    }
     if (!renderer.write_png(frame, out_path, &error)) {
         std::cerr << "neon: " << error << '\n';
         return 1;
@@ -1064,7 +1084,7 @@ int render_command(const std::vector<std::string>& args) {
         root["lights"] = json::Value(static_cast<double>(t.lights));
         root["primary_rays"] = json::Value(static_cast<double>(t.primary_rays));
         root["ray_triangle_tests"] = json::Value(static_cast<double>(t.ray_triangle_tests));
-        root["indirect_diffuse"] = json::Value(scene.settings.indirect_diffuse);
+        root["indirect_diffuse"] = json::Value(!vulkan && scene.settings.indirect_diffuse);
         root["bounce_rays"] = json::Value(static_cast<double>(t.bounce_rays));
         root["bvh_nodes"] = json::Value(static_cast<double>(t.bvh_nodes));
         root["shadow_rays"] = json::Value(static_cast<double>(t.shadow_rays));
@@ -1075,7 +1095,7 @@ int render_command(const std::vector<std::string>& args) {
     } else {
         std::cout << "Rendered " << out_path << " (" << scene.settings.width << "x"
                   << scene.settings.height << ", " << t.triangles << " triangles, "
-                  << t.render_time_ms << " ms, CPU ray tracer)\n";
+                  << t.render_time_ms << " ms, " << t.backend << ")\n";
     }
     return 0;
 }
