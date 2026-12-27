@@ -9,33 +9,61 @@
 </head>
 <body>
   <header>
-    <strong>NEON</strong><span id="project"></span>
-    <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build game</button>
-    <button data-action="play" id="play" class="primary" title="Play or pause (F5)">▶ Play</button>
-    <button data-action="build" title="Build the engine (Ctrl+B)">Engine</button><button data-action="test">Test</button>
-    <button id="quality" title="Switch PNG render quality">Extra High</button>
-    <button data-action="render">Render PNG</button>
-    <button data-action="print" title="Print current document or viewport (Ctrl+P)">Print</button>
-    <button data-action="palette" title="Command palette (Ctrl+Shift+P)">⌘</button>
-    <button data-action="theme" title="Switch theme">◐</button>
+    <strong title="Neon IDE">N</strong>
+    <nav id="menuBar" aria-label="Application menus">
+      <details><summary>File</summary><div>
+        <button data-action="newSource">New source file…</button><button data-action="new">New scene</button>
+        <button data-action="newModel">New model</button><button data-action="save">Save · Ctrl+S</button>
+        <button data-action="print">Print…</button></div></details>
+      <details><summary>Edit</summary><div>
+        <button data-edit="undo">Undo</button><button data-edit="redo">Redo</button>
+        <button data-edit="find">Find · Ctrl+F</button></div></details>
+      <details><summary>Selection</summary><div><button data-edit="all">Select all</button><button data-edit="line">Select line</button></div></details>
+      <details><summary>View</summary><div>
+        <button data-action="code">Code</button><button data-action="scene">Viewport</button>
+        <button data-action="studio">Studio</button><button data-action="theme">Switch theme</button>
+        <button id="quality" title="Switch PNG render quality">Extra High</button><button data-action="render">Render PNG</button></div></details>
+      <details><summary>Go</summary><div><button data-edit="files">Go to file · Ctrl+P</button>
+        <button data-edit="next">Next tab</button><button data-edit="previous">Previous tab</button></div></details>
+      <details><summary>Run</summary><div><button data-action="buildGame" id="buildGame">Build game · F7</button>
+        <button data-action="build">Build engine · Ctrl+B</button><button data-action="test">Run tests</button>
+        <button data-action="stop">Stop task</button></div></details>
+      <details><summary>Console</summary><div><button data-action="console">Toggle console · Ctrl+J</button><button data-action="problems">Problems</button></div></details>
+    </nav>
+    <button data-edit="previous" title="Previous tab"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><button data-edit="next" title="Next tab"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    <button id="project" data-action="palette" title="Search commands · Ctrl+Shift+P"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6"/></svg> Search</button>
+    <button id="sidebarToggle" title="Toggle Explorer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
+    <button data-action="console" title="Toggle console"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 15h18"/></svg></button><button id="toggleInspector" title="Toggle inspector" aria-label="Toggle inspector"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM15 4v16"/></svg></button>
+    <button data-action="play" id="play" title="Play or pause (F5)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span id="playLabel">Play</span></button>
   </header>
-  <main>
-    <div id="activity" aria-label="Activity bar"><button data-pane="code" title="Explorer">▤</button><button data-pane="scene" title="Viewport">◇</button><button data-pane="studio" title="Studio">◈</button><button data-pane="mcp" title="MCP">⚙</button></div>
+  <nav id="tabs" aria-label="Open files"></nav>
+  <main class="compact coding">
+    <div id="activity" aria-label="Activity bar">
+      <button id="explore" title="Explorer" aria-label="Explorer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3h8l5 5v10H8z M16 3v6h5 M4 7v14h12"/></svg></button>
+      <button data-edit="files" title="Find files (Ctrl+P)" aria-label="Find files (Ctrl+P)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6"/></svg></button>
+      <button data-pane="code" title="Code" aria-label="Code"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 6l-5 6 5 6M17 6l5 6-5 6M14 3l-4 18"/></svg></button>
+      <button data-pane="scene" title="Viewport" aria-label="Viewport"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg></button>
+      <button data-pane="studio" title="Model studio" aria-label="Model studio"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h7v7H3zM3 14h7v7H3zM13 14h7v7h-7zM17 2l5 5-5 5-5-5z"/></svg></button>
+      <button data-action="play" title="Build and play (F5)" aria-label="Build and play (F5)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3v18l15-9z"/></svg></button>
+      <button data-pane="mcp" title="MCP tools" aria-label="MCP tools"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9l3 3-3 3M13 15h4"/></svg></button>
+      <button data-action="theme" title="Switch theme" aria-label="Switch theme"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9A9 9 0 0 1 12 3z"/></svg></button>
+    </div>
     <aside>
       <h2>Explorer <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
       <button id="starter" data-action="gameCode">Create game code</button>
-      <input id="filter" type="search" placeholder="Find files" aria-label="Find files">
+      <input id="filter" type="search" placeholder="Find files   Ctrl+P" aria-label="Find files">
       <nav id="files"></nav>
     </aside>
     <section>
-      <nav id="tabs"></nav>
       <nav id="panes">
         <button data-pane="code">Code</button><button data-pane="scene">Viewport</button>
         <button data-pane="studio">Studio</button><button data-pane="mcp">MCP</button>
         <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save image…</button>
         <button data-action="save" id="save">Save</button>
       </nav>
+      <div id="breadcrumb"></div>
       <article id="code">
+        <div id="suggestions" role="listbox" aria-label="Completions" hidden></div>
         <div id="findBar" role="search" hidden>
           <input id="findText" aria-label="Find in file" placeholder="Find in file">
           <span id="findResult" role="status"></span>
@@ -43,7 +71,7 @@
           <button id="findNext" title="Next match (Enter)">↓</button>
           <button id="findClose" title="Close (Esc)">×</button>
         </div>
-        <pre id="numbers"></pre><pre id="syntax"></pre>
+        <div id="overview" title="Scroll through file"><canvas id="mini"></canvas><div id="visibleLines"></div></div><pre id="numbers"></pre><pre id="syntax"></pre>
         <textarea id="editor" spellcheck="false" wrap="off" aria-label="Source editor"></textarea>
       </article>
       <article id="scene" hidden>
@@ -77,7 +105,7 @@
     </section>
     <aside id="inspector"></aside>
   </main>
-  <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="engine"></span></footer>
+  <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="fileInfo"></span><span id="engine"></span></footer>
   <div id="viewportMenu" role="menu" hidden><button role="menuitem" data-action="saveImage">Save image as…</button><button role="menuitem" data-action="copyImage">Copy image</button><button role="menuitem" data-action="print">Print viewport…</button></div>
   <div id="printArea" aria-hidden="true"><h1 id="printTitle"></h1><pre id="printText"></pre><img id="printImage" alt="Viewport capture"></div>
   <dialog id="sourceDialog">
