@@ -223,10 +223,10 @@ Build with Vulkan headers, the Vulkan loader, and glslang available. Render with
 
 ### Before and after preview
 
-The following comparison uses the same 960 × 540 material scene with 16 samples per pixel on an AMD Radeon 610M. The upgraded version shows scene reflections and stronger contact shading. Rendering the after image took longer because it traces additional lighting rays.
+The following comparison uses the same 960 × 540 material scene on an AMD Radeon 610M. The before image used 16 samples per pixel and the latest image used 32 samples per pixel with additional reflection bounces. The latest render took 4.44 seconds.
 
 | Before | After |
 | --- | --- |
-| ![Before rendering preview](https://github.com/kiantaei/neon/raw/main/README-previews/Materials-Before.png) | ![After rendering preview](https://github.com/kiantaei/neon/raw/main/README-previews/Materials-After.png) |
+| ![Before rendering preview](README-previews/Materials-Before.png) | ![After rendering preview with additional reflection bounces](README-previews/Materials-Multibounce.png) |
 
 Native validation passed with 713 assertions across 67 test cases. Vulkan was verified on AMD Radeon 610M. Other GPU vendors use the Vulkan standard path but have not been individually tested.
