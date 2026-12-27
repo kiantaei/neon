@@ -250,31 +250,40 @@ bool make_dirs(const std::string& path) {
     return true;
 }
 
-bool remove(const std::string& path) {
-    if (!exists(path)) return true;
-    if (is_dir(path)) {
+// Inspect the final path component without following links. Directory reparse
+// points on Windows (including junctions) must never be traversed either.
+static bool remove_entry(const std::string& path, bool recursive) {
+    std::string p = clean_sep(path);
+    while (p.size() > 1 && p.back() == '/' && !(p.size() == 3 && has_drive_prefix(p)))
+        p.pop_back();
 #ifdef _WIN32
-        return RemoveDirectoryA(path.c_str()) != 0;
+    const DWORD attributes = GetFileAttributesA(p.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 #else
-        return ::rmdir(path.c_str()) == 0;
+    struct stat info;
+    if (::lstat(p.c_str(), &info) != 0) return errno == ENOENT || errno == ENOTDIR;
+    const bool directory = S_ISDIR(info.st_mode);
+    const bool link = S_ISLNK(info.st_mode);
 #endif
+    if (recursive && directory && !link) {
+        for (const auto& entry : list_dir(p, true)) {
+            if (!remove_entry(join(p, entry), true)) return false;
+        }
     }
 #ifdef _WIN32
-    return DeleteFileA(path.c_str()) != 0;
+    return directory ? RemoveDirectoryA(p.c_str()) != 0 : DeleteFileA(p.c_str()) != 0;
 #else
-    return ::remove(path.c_str()) == 0;
+    return directory ? ::rmdir(p.c_str()) == 0 : ::unlink(p.c_str()) == 0;
 #endif
 }
 
-bool remove_all(const std::string& path) {
-    if (!exists(path)) return true;
-    if (!is_dir(path)) return remove(path);
-    for (auto& f : list_dir(path, true)) {
-        if (f == "." || f == "..") continue;
-        if (!remove_all(join(path, f))) return false;
-    }
-    return remove(path);
-}
+bool remove(const std::string& path) { return remove_entry(path, false); }
+bool remove_all(const std::string& path) { return remove_entry(path, true); }
 
 bool copy_file(const std::string& src, const std::string& dst, bool overwrite) {
     if (!overwrite && exists(dst)) return false;

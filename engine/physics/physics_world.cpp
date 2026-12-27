@@ -106,7 +106,9 @@ usize PhysicsWorld::add_plane(const Plane& plane) {
         !std::isfinite(plane.offset))
         throw std::invalid_argument("plane normal must be finite and nonzero");
     Plane normalized = plane;
-    normalized.normal.normalize();
+    const f32 length = plane.normal.length();
+    normalized.normal = plane.normal / length;
+    normalized.offset = plane.offset / length;
     planes_.push_back(normalized);
     return planes_.size() - 1;
 }
@@ -178,8 +180,9 @@ void PhysicsWorld::apply_plane_ccd(BodySlot& slot, const math::Vec3& old_positio
         f32 time_of_impact = (old_distance - radius) / (-normal_speed);
         time_of_impact = std::clamp(time_of_impact, 0.0f, dt);
         body.position = old_position + velocity * time_of_impact;
-        body.velocity = velocity - plane.normal * normal_speed;
-        body.position = body.position + body.velocity * (dt - time_of_impact);
+        // Advance tangentially while preserving impact velocity for the solver.
+        const math::Vec3 tangent_velocity = velocity - plane.normal * normal_speed;
+        body.position = body.position + tangent_velocity * (dt - time_of_impact);
         ++telemetry_.ccd_hits;
         return;
     }

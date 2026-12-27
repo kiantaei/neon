@@ -5,6 +5,44 @@
 
 #include <cmath>
 
+TEST_CASE("plane CCD preserves impact velocity for restitution", "[physics]") {
+    for (float restitution : {0.0f, 0.5f, 1.0f}) {
+        neon::physics::PhysicsWorld world;
+        world.set_gravity(neon::math::Vec3(0, 0, 0));
+        world.add_plane(neon::physics::Plane{});
+        neon::physics::SphereBody body;
+        body.position = neon::math::Vec3(0, 2, 0);
+        body.velocity = neon::math::Vec3(2, -10, 0);
+        body.radius = 0.5f;
+        body.restitution = restitution;
+        body.friction = 0;
+        auto handle = world.add_body(body);
+        world.step(0.2f);
+        REQUIRE(world.telemetry().ccd_hits == 1);
+        REQUIRE(std::abs(world.get_body(handle)->velocity.y - 10 * restitution) < 1e-4f);
+        REQUIRE(std::abs(world.get_body(handle)->velocity.x - 2) < 1e-4f);
+        REQUIRE(world.get_body(handle)->position.y >= 0.499f);
+    }
+}
+
+TEST_CASE("plane normalization preserves its equation", "[physics]") {
+    neon::physics::PhysicsWorld world;
+    world.set_gravity(neon::math::Vec3(0, 0, 0));
+    neon::physics::Plane plane;
+    plane.normal = neon::math::Vec3(0, 2, 0);
+    plane.offset = -4;
+    world.add_plane(plane);
+    neon::physics::SphereBody body;
+    body.position = neon::math::Vec3(0, 5, 0);
+    body.velocity = neon::math::Vec3(0, -10, 0);
+    body.radius = 0.5f;
+    body.restitution = 0;
+    auto handle = world.add_body(body);
+    world.step(0.4f);
+    REQUIRE(world.telemetry().ccd_hits == 1);
+    REQUIRE(std::abs(world.get_body(handle)->position.y - 2.5f) < 1e-4f);
+}
+
 TEST_CASE("physics sphere settles on a real plane contact", "[physics]") {
     neon::physics::PhysicsWorld world(12);
     neon::physics::Plane ground;
