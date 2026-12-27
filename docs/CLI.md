@@ -203,7 +203,7 @@ Renderer details to know (`engine/render/model_io.cpp`, `transform_from_json`, `
   The renderer prefers discrete Vulkan 1.1 compute GPUs and falls back to CPU
   rendering if Vulkan is unavailable or dispatch fails. Use `--json` to check
   the backend and GPU status. Vulkan supports embedded GLB color, normal and
-  emission maps, soft shadows, reflections and up to 16 samples per pixel.
+  emission maps, soft shadows, reflections and up to 256 samples per pixel.
   Its pipeline cache is stored in the user's
   local cache directory and checked against the GPU and driver before reuse.
 - Auto framing: in a `neon.render` document, if `"camera"` or `"lights"` are omitted, no

@@ -669,7 +669,7 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
                             pack_texture(material.emission_map)});
     }
     // Environment record immediately before the two-vector light records.
-    append(s.ground_color, s.max_bounces > 0 ? 1.f : 0.f);
+    append(s.ground_color, static_cast<float>(std::min(s.max_bounces, 8u)));
     for (const auto& light : im.lights) {
         const bool point = light.type != LightType::Directional;
         append(point ? light.position : -light.direction, point ? 1.f : 0.f);
@@ -703,7 +703,7 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         vector(right*(scale*s.width/s.height), im.camera.near_clip), vector(up*scale, im.camera.far_clip),
         {s.width,s.height,offset,static_cast<u32>(im.lights.size())},
         vector(s.sky_zenith, im.camera.orthographic_size),
-        vector(s.sky_horizon, static_cast<float>(std::clamp(s.samples_per_pixel, 1u, 16u))),
+        vector(s.sky_horizon, static_cast<float>(std::clamp(s.samples_per_pixel, 1u, 256u))),
         vector(s.fog_color,s.fog_density)};
     try {
         dispatch_vulkan(data, camera, frame, telemetry_.gpu_backend_status);
@@ -713,7 +713,7 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         return fallback;
     }
     telemetry_.backend = "vulkan-compute";
-    telemetry_.primary_rays = static_cast<usize>(s.width)*s.height*std::clamp(s.samples_per_pixel, 1u, 16u);
+    telemetry_.primary_rays = static_cast<usize>(s.width)*s.height*std::clamp(s.samples_per_pixel, 1u, 256u);
     telemetry_.render_time_ms = std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
     return frame;
