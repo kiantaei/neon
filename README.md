@@ -231,3 +231,13 @@ The following comparison uses the same 960 × 540 material scene on an AMD Radeo
 | ![Before rendering preview](README-previews/Materials-Before.png) | ![After rendering preview with additional reflection bounces](README-previews/Materials-Multibounce.png) |
 
 Native validation passed with 713 assertions across 67 test cases. Vulkan was verified on AMD Radeon 610M. Other GPU vendors use the Vulkan standard path but have not been individually tested.
+
+### Latest renders
+
+These renders use the current engine at 960 × 540 with 32 samples per pixel on an AMD Radeon 610M.
+
+![Material spheres](README-previews/Materials-Latest.png)
+
+![Perspective camera](README-previews/Perspective-Latest.png)
+
+![Orthographic camera](README-previews/Orthographic-Latest.png)
