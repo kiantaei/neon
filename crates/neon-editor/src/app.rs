@@ -373,8 +373,12 @@ fn select_model(state: Editor, path: String, text: String) -> Result<(), String>
     if !path.ends_with(".model.json") {
         return Err("Choose a NEON model".into());
     }
-    let document = neon_core::ModelDocument::from_json(&Json::parse(&text).map_err(|e| e.to_string())?)?;
+    let mut document = neon_core::ModelDocument::from_json(&Json::parse(&text).map_err(|e| e.to_string())?)?;
+    let problems = document.resolve(file.parent().ok_or("Model has no directory")?);
     ws.studio.stop();
+    for problem in problems {
+        ws.studio.log.push(neon_core::debug::Stream::Stderr, problem);
+    }
     ws.studio.model = document;
     ws.studio.model_path = Some(file);
     ws.studio.select(0);
@@ -470,13 +474,26 @@ fn studio(
             }
         }
     }
+    Ok(studio_state(studio))
+}
+
+#[tauri::command]
+fn import_model(state: Editor, path: String) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    let file = ws.path(&path)?;
+    ws.studio.import_model(&file)?;
+    Ok(studio_state(&ws.studio))
+}
+
+/// What the studio pane needs to redraw itself.
+fn studio_state(studio: &Studio) -> String {
     let nodes = studio
         .model
         .nodes
         .iter()
         .map(|node| Json::from(node.name.clone()))
         .collect();
-    Ok(Json::obj([
+    Json::obj([
         ("nodes", Json::Array(nodes)),
         ("selected", Json::number(studio.selected as f64)),
         ("status", studio.status.clone().into()),
@@ -485,7 +502,7 @@ fn studio(
         ("session", Json::Bool(studio.game.is_some())),
         ("text", studio.model.to_json().to_pretty_string().into()),
     ])
-    .to_compact_string())
+    .to_compact_string()
 }
 
 #[tauri::command]
@@ -550,6 +567,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             build_game,
             select_model,
             create_model,
+            import_model,
             game_input,
             studio_frame
         ])
