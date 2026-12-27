@@ -9,7 +9,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NEON
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "NEON Engine - a modular next-generation C++ game engine"
     LANGUAGES CXX)
 
