@@ -327,7 +327,15 @@ mod tests {
             OK
         );
         assert!(path.is_file());
-        assert_eq!(render_showcase_c("/proc/definitely/not/a/path.png", 96, 54), ERR_RENDER);
+        // Writing a PNG onto a directory path fails on every platform, unlike a
+        // made-up absolute path, which Windows will happily create.
+        let directory = scratch("abi-directory");
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        assert_eq!(
+            render_showcase_c(&directory.display().to_string(), 96, 54),
+            ERR_RENDER
+        );
+        let _ = std::fs::remove_dir_all(&directory);
         let message = neon_render_message(ERR_NULL_PATH);
         assert!(!message.is_null());
         // SAFETY: the message is a static, NUL-terminated string.
