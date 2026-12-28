@@ -62,6 +62,11 @@ if(Vulkan_FOUND AND NEON_GLSLANG)
     target_include_directories(neon_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(neon_engine PRIVATE NEON_VULKAN)
     target_link_libraries(neon_engine PRIVATE Vulkan::Vulkan)
+    if(MSVC)
+        # A Vulkan-enabled CLI should still launch on Windows without a GPU driver.
+        target_link_options(neon_engine INTERFACE /DELAYLOAD:vulkan-1.dll)
+        target_link_libraries(neon_engine PRIVATE delayimp)
+    endif()
 endif()
 
 find_package(Threads REQUIRED)

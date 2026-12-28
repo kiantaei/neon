@@ -2,6 +2,11 @@
 #include <stdexcept>
 
 #ifdef NEON_VULKAN
+#ifdef _MSC_VER
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <vulkan/vulkan.h>
 #include "neon_shader.h"
 #include <cstring>
@@ -150,6 +155,13 @@ struct Adapter {
 };
 
 std::vector<Adapter> adapters(Instance& ctx, const VkDeviceSize* sizes, const Framebuffer& frame) {
+#ifdef _MSC_VER
+    // The delay import is first touched by vkCreateInstance. Check the system
+    // loader before then so a missing or 1.0-only loader can use CPU fallback.
+    static const HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!loader || !GetProcAddress(loader, "vkCmdDispatchBase"))
+        throw std::runtime_error("Vulkan 1.1 system loader unavailable");
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "NEON";
     app.apiVersion = VK_API_VERSION_1_1;
