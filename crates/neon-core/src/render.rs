@@ -1641,12 +1641,14 @@ mod tests {
             }
         }
         let glow = bloom(&linear, width, height, 0.6);
-        // Far from the highlight nothing changes.
-        let corner = 0;
-        assert!((glow[corner] - linear[corner]).abs() < 1e-6);
-        // Next to it, energy arrives.
+        // Next to the highlight, real energy arrives.
         let beside = (8 * width + 8) * 3;
-        assert!(glow[beside] > linear[beside], "{:?} vs {:?}", glow[beside], linear[beside]);
+        assert!(glow[beside] > linear[beside] * 1.05, "{:?} vs {:?}", glow[beside], linear[beside]);
+        // The glow concentrates: a far corner gets far less than a near pixel, even
+        // though the widest octave does reach it.
+        let corner = 0;
+        assert!(glow[corner] > 0.0);
+        assert!(glow[corner] < glow[beside] * 0.5, "{:?} vs {:?}", glow[corner], glow[beside]);
         // And the highlight itself only grows.
         let centre = (8 * width + 16) * 3;
         assert!(glow[centre] >= linear[centre]);
