@@ -32,15 +32,17 @@ use neon_core::viewport::{Camera, Vec3};
 /// glow orbs.
 pub fn showcase_scene() -> Scene {
     let mut scene = Scene::new();
+    // Late-afternoon studio light: a warm low sun, a deep blue sky and a floor
+    // dark enough that the lit spheres carry the frame.
     scene.light = Light {
-        direction: Vec3::new(-0.55, 0.72, 0.42).normalized(),
-        color: [1.0, 0.94, 0.86],
-        intensity: 2.4,
-        ambient: [0.10, 0.14, 0.22],
-        sky_top: [0.06, 0.13, 0.30],
-        sky_bottom: [0.30, 0.40, 0.55],
-        fog: [0.26, 0.33, 0.44],
-        fog_density: 0.0025,
+        direction: Vec3::new(-0.48, 0.60, 0.40).normalized(),
+        color: [1.0, 0.90, 0.76],
+        intensity: 3.1,
+        ambient: [0.05, 0.07, 0.11],
+        sky_top: [0.03, 0.07, 0.16],
+        sky_bottom: [0.13, 0.19, 0.29],
+        fog: [0.06, 0.08, 0.12],
+        fog_density: 0.0045,
         shadow_samples: 6,
     };
 
@@ -55,19 +57,19 @@ pub fn showcase_scene() -> Scene {
     // Floor: matte, slightly cool, so the coloured spheres read against it.
     scene.add_instance(
         Instance::new(floor, Vec3::new(0.0, 0.0, 0.0))
-            .with_material(Material::new([0.42, 0.45, 0.50]).with_roughness(0.92)),
+            .with_material(Material::new([0.14, 0.15, 0.18]).with_roughness(0.50)),
     );
 
     // Stepped plinths under the two front rows.
     scene.add_instance(
         Instance::new(plinth, Vec3::new(0.0, 0.15, -0.2))
             .with_scale(Vec3::new(9.0, 0.3, 5.2))
-            .with_material(Material::new([0.55, 0.58, 0.63]).with_roughness(0.75)),
+            .with_material(Material::new([0.26, 0.28, 0.32]).with_roughness(0.55)),
     );
     scene.add_instance(
         Instance::new(plinth, Vec3::new(0.0, 0.45, -2.6))
             .with_scale(Vec3::new(7.0, 0.3, 2.4))
-            .with_material(Material::new([0.50, 0.53, 0.58]).with_roughness(0.7)),
+            .with_material(Material::new([0.20, 0.22, 0.27]).with_roughness(0.50)),
     );
 
     // A roughness ladder of painted spheres: the highlight narrows to a point.
@@ -118,12 +120,18 @@ pub fn showcase_scene() -> Scene {
             ),
     );
 
-    // Neon bars: emissive above the bloom threshold, so they glare.
-    for (x, color) in [(-3.0, [0.15, 0.95, 1.0]), (3.0, [1.0, 0.25, 0.75])] {
+    // Neon strips: emissive far above the bloom threshold, so they glare and
+    // light the haze behind the plinth.
+    for (x, color) in [(-2.6, [0.15, 0.95, 1.0]), (2.6, [1.0, 0.25, 0.75])] {
         scene.add_instance(
-            Instance::new(cube, Vec3::new(x, 0.42, -4.6))
-                .with_scale(Vec3::new(2.6, 0.12, 0.12))
-                .with_material(Material::new(color).with_roughness(0.25).with_emissive(6.0)),
+            Instance::new(cube, Vec3::new(x, 1.05, -5.3))
+                .with_scale(Vec3::new(4.4, 0.16, 0.10))
+                .with_material(Material::new(color).with_roughness(0.25).with_emissive(14.0)),
+        );
+        scene.add_instance(
+            Instance::new(cube, Vec3::new(x * 1.28, 0.34, -5.3))
+                .with_scale(Vec3::new(0.10, 0.68, 0.10))
+                .with_material(Material::new(color).with_roughness(0.25).with_emissive(9.0)),
         );
     }
 
@@ -139,7 +147,7 @@ pub fn showcase_scene() -> Scene {
         let color = if index == 1 { [1.0, 0.62, 0.22] } else { [0.25, 0.9, 1.0] };
         scene.add_instance(
             Instance::new(small_sphere, Vec3::new(*x, *y, *z))
-                .with_material(Material::new(color).with_roughness(0.2).with_emissive(5.0)),
+                .with_material(Material::new(color).with_roughness(0.2).with_emissive(11.0)),
         );
     }
 
@@ -151,8 +159,8 @@ pub fn showcase_camera() -> Camera {
     let mut camera = Camera::default();
     camera.target = Vec3::new(0.0, 0.95, -1.4);
     camera.yaw = 0.36;
-    camera.pitch = 0.30;
-    camera.distance = 11.5;
+    camera.pitch = 0.26;
+    camera.distance = 11.0;
     camera
 }
 
@@ -160,7 +168,8 @@ pub fn showcase_camera() -> Camera {
 pub fn showcase_settings(width: usize, height: usize) -> Settings {
     let mut settings = Settings::high_quality(width, height);
     settings.ambient_occlusion = 6;
-    settings.bloom = 0.7;
+    settings.bloom = 0.85;
+    settings.exposure = 0.85;
     settings
 }
 
