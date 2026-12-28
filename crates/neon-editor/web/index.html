@@ -34,7 +34,12 @@
     <button id="project" data-action="palette" title="Search commands · Ctrl+Shift+P"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6"/></svg> Search</button>
     <button id="sidebarToggle" title="Toggle Explorer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
     <button data-action="console" title="Toggle console"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 15h18"/></svg></button><button id="toggleInspector" title="Toggle inspector" aria-label="Toggle inspector"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM15 4v16"/></svg></button>
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+    <button data-action="testPlay" id="testPlay" title="Play immediately without building (Shift+F5)">Test</button>
+    <button data-action="play" id="play" title="Build and play or pause (F5)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span id="playLabel">Play</span></button>
+=======
     <button data-action="play" id="play" title="Play or pause (F5)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span id="playLabel">Play</span></button>
+>>>>>>> main
   </header>
   <nav id="tabs" aria-label="Open files"></nav>
   <main class="compact coding">
@@ -58,6 +63,12 @@
       <nav id="panes">
         <button data-pane="code">Code</button><button data-pane="scene">Viewport</button>
         <button data-pane="studio">Studio</button><button data-pane="mcp">MCP</button>
+        <select id="viewportQuality" aria-label="Viewport graphics quality" title="Viewport and Play graphics preset" hidden>
+          <option value="extra_high" selected>Extra High</option>
+          <option value="high">High</option>
+          <option value="preview">Preview</option>
+          <option value="realtime">Smooth (60 FPS)</option>
+        </select>
         <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save image…</button>
         <button data-action="save" id="save">Save</button>
       </nav>
@@ -76,10 +87,17 @@
       </article>
       <article id="scene" hidden>
         <canvas id="view"></canvas>
-        <div class="overlay"><button data-action="frame">Frame all</button> Orbit · Shift + drag to pan · Scroll to zoom</div>
+        <img id="sceneRender" alt="Extra High scene render" hidden>
+        <div class="overlay">
+          <button data-action="frame">Frame all</button>
+          <button data-action="playScene" id="playScene" title="Play this scene in Studio immediately without building">Play (no build)</button>
+          <button data-action="renderInViewport" id="renderInViewport" title="Render current scene with Vulkan/CPU Extra High right here">Render Extra High</button>
+          <button data-action="editView" id="editView" hidden>Interactive view</button>
+          <span id="sceneHint">Orbit · Shift + drag to pan · Scroll to zoom</span>
+        </div>
       </article>
       <article id="studio" hidden>
-        <canvas id="preview" width="640" height="360"></canvas>
+        <canvas id="preview" width="960" height="540"></canvas>
         <div class="overlay" id="debug" hidden>
           <button data-action="play">Play / Pause</button>
           <button id="step" data-action="step" title="Pause then advance one frame">Step F10</button>
