@@ -57,14 +57,14 @@ pub fn showcase_scene() -> Scene {
     // Floor: dark, faintly glossy, so the spheres sit in a pool of light.
     scene.add_instance(
         Instance::new(floor, Vec3::new(0.0, 0.0, 0.0))
-            .with_material(Material::new([0.09, 0.10, 0.12]).with_roughness(0.34)),
+            .with_material(Material::new([0.075, 0.085, 0.105]).with_roughness(0.28)),
     );
 
     // Back wall: a dark canvas for the neon backdrop.
     scene.add_instance(
-        Instance::new(plinth, Vec3::new(0.0, 4.0, -7.2))
-            .with_scale(Vec3::new(26.0, 8.0, 0.3))
-            .with_material(Material::new([0.05, 0.06, 0.08]).with_roughness(0.7)),
+        Instance::new(plinth, Vec3::new(0.0, 6.0, -9.0))
+            .with_scale(Vec3::new(64.0, 26.0, 0.4))
+            .with_material(Material::new([0.035, 0.040, 0.055]).with_roughness(0.8)),
     );
 
     // Stepped stage: a wide lower slab and a narrower upper one.
@@ -82,7 +82,7 @@ pub fn showcase_scene() -> Scene {
     // Two vertical neon tubes on the wall, and a thin strip along the stage edge.
     for (x, color) in [(-4.6, [0.15, 0.95, 1.0]), (4.6, [1.0, 0.25, 0.75])] {
         scene.add_instance(
-            Instance::new(cube, Vec3::new(x, 2.6, -6.9))
+            Instance::new(cube, Vec3::new(x, 2.6, -8.6))
                 .with_scale(Vec3::new(0.12, 4.2, 0.12))
                 .with_material(Material::new(color).with_roughness(0.25).with_emissive(16.0)),
         );
@@ -93,7 +93,7 @@ pub fn showcase_scene() -> Scene {
             .with_material(
                 Material::new([0.35, 0.85, 1.0])
                     .with_roughness(0.3)
-                    .with_emissive(10.0),
+                    .with_emissive(6.5),
             ),
     );
 
@@ -128,15 +128,17 @@ pub fn showcase_scene() -> Scene {
 
     // Chrome cylinder on the left, teal metal torus standing on the right.
     scene.add_instance(
-        Instance::new(cylinder, Vec3::new(-4.1, 1.0, -1.5)).with_material(
-            Material::new([0.92, 0.94, 0.97])
-                .with_roughness(0.08)
-                .with_metallic(1.0),
-        ),
+        Instance::new(cylinder, Vec3::new(-4.0, 1.05, -0.6))
+            .with_scale(Vec3::new(1.5, 1.15, 1.5))
+            .with_material(
+                Material::new([0.92, 0.94, 0.97])
+                    .with_roughness(0.08)
+                    .with_metallic(1.0),
+            ),
     );
     scene.add_instance(
-        Instance::new(torus, Vec3::new(3.3, 1.75, -2.4))
-            .with_rotation([0.0, 0.42, 0.0, 0.9])
+        Instance::new(torus, Vec3::new(3.5, 1.45, -2.1))
+            .with_rotation([0.7071, 0.0, 0.0, 0.7071])
             .with_material(
                 Material::new([0.10, 0.82, 0.78])
                     .with_roughness(0.16)
