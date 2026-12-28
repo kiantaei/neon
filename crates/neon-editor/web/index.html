@@ -22,7 +22,7 @@
       <details><summary>View</summary><div>
         <button data-action="code">Code</button><button data-action="scene">Viewport</button>
         <button data-action="studio">Studio</button><button data-action="theme">Switch theme</button>
-        <button id="quality" title="Switch PNG render quality">Extra High</button><button data-action="render">Render PNG</button></div></details>
+        <button data-action="renderSettings">Render settings…</button><button data-action="render">Render PNG</button></div></details>
       <details><summary>Go</summary><div><button data-edit="files">Go to file · Ctrl+P</button>
         <button data-edit="next">Next tab</button><button data-edit="previous">Previous tab</button></div></details>
       <details><summary>Run</summary><div><button data-action="buildGame" id="buildGame">Build game · F7</button>
@@ -108,6 +108,29 @@
   <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="fileInfo"></span><span id="engine"></span></footer>
   <div id="viewportMenu" role="menu" hidden><button role="menuitem" data-action="saveImage">Save image as…</button><button role="menuitem" data-action="copyImage">Copy image</button><button role="menuitem" data-action="print">Print viewport…</button></div>
   <div id="printArea" aria-hidden="true"><h1 id="printTitle"></h1><pre id="printText"></pre><img id="printImage" alt="Viewport capture"></div>
+  <dialog id="renderOptions">
+    <form method="dialog">
+      <h2>Scene render</h2>
+      <label>Quality<select id="quality">
+        <option value="preview">Preview · 720p · 4 samples</option>
+        <option value="extra_high" selected>Extra High · 1080p · 16 samples</option>
+        <option value="ultra">Ultra · 1080p · 32 samples</option>
+      </select></label>
+      <label>Lighting<select id="hour">
+        <option value="">Use scene lighting</option><option value="6">Dawn</option>
+        <option value="12">Noon</option><option value="17">Golden hour</option>
+        <option value="18">Sunset</option><option value="0">Moonlight</option>
+      </select></label>
+      <label>Device<select id="device">
+        <option value="auto">Vulkan · CPU fallback</option><option value="cpu">CPU</option>
+      </select></label>
+      <div><button>Done</button><button class="primary" data-action="render">Render PNG</button></div>
+    </form>
+  </dialog>
+  <dialog id="renderPreview">
+    <form method="dialog"><h2 id="renderTitle"></h2><button>Close</button></form>
+    <img id="rendered" alt="Rendered scene">
+  </dialog>
   <dialog id="sourceDialog">
     <form id="sourceForm">
       <h2>New source file</h2>

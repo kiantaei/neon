@@ -309,7 +309,8 @@ fn viewport_frame(
 }
 
 #[tauri::command]
-fn task(state: Editor, action: String, path: String, extra: bool) -> Result<String, String> {
+fn task(state: Editor, action: String, path: String, quality: String, hour: Option<u8>,
+        use_gpu: bool) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     if action == "stop" {
         ws.build_pending = false;
@@ -336,12 +337,40 @@ fn task(state: Editor, action: String, path: String, extra: bool) -> Result<Stri
             if action == "validate" {
                 ws.start(cli, &["scene", "validate", input, "--json"])
             } else {
-                let quality = if extra { "extra_high" } else { "preview" };
-                ws.start(cli, &["render", input, "--quality", quality, "--json"])
+                if !matches!(quality.as_str(), "preview" | "extra_high" | "ultra") {
+                    return Err("Invalid render quality".into());
+                }
+                let mut args = vec!["render", input, "--quality", quality.as_str(), "--json"];
+                if use_gpu {
+                    args.push("--vulkan");
+                }
+                let time;
+                if let Some(value) = hour {
+                    if value > 23 {
+                        return Err("Hour must be between 0 and 23".into());
+                    }
+                    time = value.to_string();
+                    args.extend(["--time", time.as_str()]);
+                }
+                ws.start(cli, &args)
             }
         }
         _ => Err("Unknown task".into()),
     }
+}
+
+#[tauri::command]
+fn render_image(state: Editor, path: String) -> Result<tauri::ipc::Response, String> {
+    let output = PathBuf::from(path).with_extension("png");
+    let file = state.lock().unwrap().path(output.to_str().ok_or("Invalid image path")?)?;
+    if fs::metadata(&file).map_err(|e| e.to_string())?.len() > 40 * 1024 * 1024 {
+        return Err("Open the full resolution PNG in the project folder".into());
+    }
+    let bytes = fs::read(file).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Invalid rendered PNG".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -572,6 +601,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             reload_scene,
             save_file,
             save_viewport_png,
+            render_image,
             new_scene,
             highlight,
             edit_scene,

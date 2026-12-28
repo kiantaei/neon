@@ -4,7 +4,7 @@ const editor = $('editor')
 const tabs = new Map()
 const view = $('view')
 const ctx = view.getContext('2d')
-let info, active, scene, pane, selected = 0, extra = true, playing = false
+let info, active, scene, pane, selected = 0, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
 const keys = new Set()
@@ -550,11 +550,16 @@ function log(lines) {
   output.scrollTop = output.scrollHeight
 }
 async function task(action) {
+  const input = scene
   if (['validate','render'].includes(action)) {
-    if (!scene) throw Error('Open a scene first')
-    await save(scene)
+    if (!input) throw Error('Open a scene first')
+    await save(input)
   }
-  const command = await invoke('task', {action, path:scene?.path || '', extra})
+  const path = input?.path || ''
+  const quality = $('quality').value
+  const hour = $('hour').value === '' ? null : Number($('hour').value)
+  const useGpu = $('device').value === 'auto'
+  const command = await invoke('task', {action, path, quality, hour, useGpu})
   $('console').hidden = false
   log([command])
   if (action === 'stop') return
@@ -563,7 +568,16 @@ async function task(action) {
     const [running, lines] = await invoke('poll')
     if (lines.length) log(lines)
     if (running) setTimeout(run(poll),150)
-    else status(lines.at(-1) || 'Task complete')
+    else if (action === 'render' && lines.at(-1) === 'Exit code 0') {
+      const bytes = await invoke('render_image', {path})
+      const url = URL.createObjectURL(new Blob([bytes], {type:'image/png'}))
+      const preview = $('renderPreview')
+      preview.onclose = () => URL.revokeObjectURL(url)
+      $('rendered').src = url
+      $('renderTitle').textContent = path.split('/').pop() + ' · ' + quality.replace('_',' ')
+      status('Rendered ' + path)
+      preview.showModal()
+    } else status(lines.at(-1) || 'Task complete')
   }
   await poll()
 }
@@ -639,6 +653,7 @@ async function createSource(name) {
   await open(name ? paths[0] : 'src/game.cpp')
 }
 const actions = {
+  renderSettings: () => $('renderOptions').showModal(),
   gameCode: () => createSource(''),
   newSource: () => {
     $('sourceDialog').showModal()
@@ -766,11 +781,6 @@ $('sourceForm').onsubmit = event => {
   const name = $('sourceName').value
   $('sourceDialog').close()
   run(() => createSource(name))()
-}
-$('quality').onclick = () => {
-  extra = !extra
-  $('quality').textContent = extra ? 'Extra High' : 'Preview'
-  status(extra ? '1920 × 1080 · 16 samples · 4 shadow rays' : '1280 × 720 · 4 samples')
 }
 $('execute').onclick = run(async () => {
   $('output').textContent = await invoke('mcp', {name:$('tool').value, args:$('args').value})
