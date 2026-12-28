@@ -1,0 +1,22 @@
+[package]
+name = "neon-render"
+description = "The NEON showcase renderer: a shared library (cdylib) and a sample-image CLI over neon-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+name = "neon_render"
+# `rlib` for Rust callers (the CLI below, tests), `cdylib` so the same renderer
+# ships as one shared library the engine, tools and plugins can load instead of
+# each linking a private copy.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+neon-core = { workspace = true }
+
+[[bin]]
+name = "neon-showcase"
+path = "src/bin/showcase.rs"

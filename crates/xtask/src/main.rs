@@ -195,6 +195,19 @@ fn discover(options: &Options) -> Result<Vec<Artifact>, String> {
         }
     }
 
+    // The shared renderer library. Optional: a partial package may omit it, but a
+    // real release ships it so the engine, tools and plugins can load one copy of
+    // the renderer instead of linking their own.
+    let library = if options.target.starts_with("windows") {
+        "neon_render.dll"
+    } else {
+        "libneon_render.so"
+    };
+    let candidate = options.tools_dir.join(library);
+    if candidate.is_file() {
+        artifacts.push(artifact(library, &candidate));
+    }
+
     // Engine binaries built by CMake (multi-config generators nest them).
     let engine_candidates = [
         options.engine_dir.clone(),
