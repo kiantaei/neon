@@ -338,6 +338,10 @@ function switchPane(id) {
   pane = id
   document.querySelector('main').classList.toggle('coding',id === 'code')
   $('fileInfo').hidden = id !== 'code'
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+  $('viewportQuality').hidden = id !== 'scene' && id !== 'studio'
+=======
+>>>>>>> main
   $('saveImage').hidden = id !== 'scene' && id !== 'studio'
   $('cursor').hidden = id !== 'code'
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
@@ -369,13 +373,112 @@ function inspector() {
   }
   if (pane === 'studio') {
     if (!model) return
+    const addHeading = text => {
+      const h = document.createElement('h2')
+      h.textContent = text
+      panel.append(h)
+    }
+    const worldAct = async (action, extra = {}) => {
+      model = JSON.parse(await invoke('studio_world', {
+        action,
+        seed: Number(extra.seed ?? model.seed ?? 1337),
+        biome: extra.biome ?? model.biome ?? 'solstice',
+        character: extra.character ?? model.character ?? 'runner',
+        role: extra.role ?? 'patrol',
+        hour: Number(extra.hour ?? 12),
+      }))
+      $('debug').hidden = !model.session
+      playing = model.playing
+      setPlayLabel(playing)
+      status(model.status)
+      inspector()
+      await studio('refresh')
+    }
     if (model.session) {
+      addHeading('Character')
+      const charRow = document.createElement('div')
+      charRow.className = 'row'
+      for (const [id, label] of [['runner','Runner'],['knight','Knight'],['bot','Bot'],['wisp','Wisp'],['custom','Custom']]) {
+        charRow.append(button(label, () => worldAct('character', {character: id}), (model.character || 'runner') === id))
+      }
+      panel.append(charRow)
+
+      addHeading('AI Squad')
+      const aiRow = document.createElement('div')
+      aiRow.className = 'row'
+      for (const [role, label] of [['patrol','＋ Patrol'],['chaser','＋ Chaser'],['companion','＋ Ally'],['collector','＋ Scout']]) {
+        aiRow.append(button(label, () => worldAct('add_ai', {role})))
+      }
+      panel.append(aiRow)
+      if ((model.aiCount || 0) > 0) {
+        const aiHint = document.createElement('small')
+        aiHint.className = 'hint'
+        aiHint.textContent = model.aiSummary || ''
+        panel.append(aiHint)
+        panel.append(button('Remove last AI', () => worldAct('remove_ai')))
+      }
+
+      addHeading('Seeded World')
+      const seedRow = document.createElement('div')
+      seedRow.className = 'row'
+      const seedInput = document.createElement('input')
+      seedInput.type = 'number'
+      seedInput.value = String(model.seed ?? 1337)
+      seedInput.setAttribute('aria-label', 'World seed')
+      const biomeSelect = document.createElement('select')
+      for (const [id, label] of [['solstice','Solstice'],['neon_city','Neon City'],['canyon','Canyon'],['citadel','Citadel']]) {
+        const opt = new Option(label, id)
+        opt.selected = (model.biome || 'solstice') === id
+        biomeSelect.add(opt)
+      }
+      seedRow.append(seedInput, biomeSelect)
+      panel.append(seedRow)
+      const genRow = document.createElement('div')
+      genRow.className = 'row'
+      genRow.append(
+        button('Generate', () => worldAct('generate', {seed: Number(seedInput.value) || 0, biome: biomeSelect.value})),
+        button('Random', () => worldAct('generate', {seed: Math.floor(Math.random() * 999999), biome: biomeSelect.value})),
+        button('Save', () => worldAct('save_level'))
+      )
+      panel.append(genRow)
+
+      addHeading('Lighting')
+      const lightRow = document.createElement('div')
+      lightRow.className = 'row'
+      for (const [hour, label] of [[6,'Dawn'],[12,'Noon'],[17,'Golden'],[0,'Moon']]) {
+        lightRow.append(button(label, () => worldAct('lighting', {hour})))
+      }
+      panel.append(lightRow)
+
+      addHeading('Playback & Graphics')
+      const rateRow = document.createElement('div')
+      rateRow.className = 'row'
       for (const rate of [0.25, 0.5, 1]) {
-        panel.append(button('Playback  ' + rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate))
+        rateRow.append(button(rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate))
+      }
+      panel.append(rateRow)
+      panel.append(button(
+        (model.autoSmooth !== false ? '✓ ' : '') + 'Smooth play / Auto Extra High',
+        () => worldAct('auto_smooth'),
+        model.autoSmooth !== false
+      ))
+      const qRow = document.createElement('div')
+      qRow.className = 'row'
+      for (const [id, label] of [['realtime','Smooth'],['preview','Preview'],['high','High'],['extra_high','Extra High']]) {
+        qRow.append(button(label, () => setViewportQuality(id), (model.quality || 'extra_high') === id))
+      }
+      panel.append(qRow)
+      if (hasGame() && !model.scripted) {
+        panel.append(button('Build & attach C/C++ (F5)', () => buildGame(true)))
       }
       panel.append(button('Restart', actions.restart), button('Stop and edit', actions.end))
       return
     }
+    panel.append(button('▶ Test play (no build)', actions.testPlay))
+    if (info.files.includes('assets/Solstice.scene.json')) {
+      panel.append(button('▶ Play Solstice (no build)', () => playWorld('assets/Solstice.scene.json')))
+    }
+    if (hasGame()) panel.append(button('Build & play C/C++ (F5)', () => buildGame(true)))
     panel.append(button('＋ New model', actions.newModel))
     panel.append(button('＋ Import .glb', () => {
       const path = prompt('Path of a .glb file inside your project', info.files.find(file => file.toLowerCase().endsWith('.glb')) || 'assets/model.glb')
@@ -508,10 +611,41 @@ view.onwheel = event => {
 }
 new ResizeObserver(() => draw()).observe(view)
 
+const QUALITY_LEVELS = ['realtime', 'preview', 'high', 'extra_high']
+async function setViewportQuality(value) {
+  const index = QUALITY_LEVELS.indexOf(value)
+  if (index < 0) return
+  $('viewportQuality').value = value
+  if (value === 'preview' || value === 'extra_high') $('quality').value = value
+  if (pane === 'studio') await studio('quality', index)
+  else {
+    model = JSON.parse(await invoke('studio', {action: 'quality', index, axis: 0, value: 0}))
+    status('Graphics quality: ' + $('viewportQuality').selectedOptions[0].textContent)
+  }
+}
+$('viewportQuality').onchange = run(() => setViewportQuality($('viewportQuality').value))
+let sceneRenderUrl
+function showSceneRender(url, label) {
+  if (sceneRenderUrl) URL.revokeObjectURL(sceneRenderUrl)
+  sceneRenderUrl = url
+  $('sceneRender').src = url
+  $('sceneRender').hidden = false
+  $('editView').hidden = false
+  $('sceneHint').textContent = label
+}
+function hideSceneRender() {
+  $('sceneRender').hidden = true
+  $('editView').hidden = true
+  $('sceneHint').textContent = 'Orbit · Shift + drag to pan · Scroll to zoom'
+  draw()
+}
 async function studio(action, index = 0, axis = 0, value = 0) {
   model = JSON.parse(await (action === 'import'
     ? invoke('import_model', {path: value})
     : invoke('studio', {action, index, axis, value})))
+  if (model.quality && $('viewportQuality').value !== model.quality) {
+    $('viewportQuality').value = model.quality
+  }
   if (modelTab && ['duplicate','remove','nudge','scale','import',...info.primitives].includes(action)) {
     modelTab.text = model.text + '\n'
     if (active === modelTab) editor.value = modelTab.text
@@ -525,14 +659,28 @@ async function studio(action, index = 0, axis = 0, value = 0) {
   setPlayLabel(playing)
   inspector()
   const version = ++renderVersion
+  let studioCtx = null
+  let frameImage = null
   async function render() {
     if (pane !== 'studio' || version !== renderVersion) return
     const bytes = new Uint8Array(await invoke('studio_frame'))
-    if (version !== renderVersion) return
-    const size = 640 * 360 * 4
-    $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer,0,size),640,360),0,0)
-    if (bytes.length > size) {
-      const debug = new TextDecoder().decode(bytes.subarray(size))
+    if (version !== renderVersion || bytes.length < 8) return
+    const header = new DataView(bytes.buffer, bytes.byteOffset, 8)
+    const width = header.getUint32(0, true)
+    const height = header.getUint32(4, true)
+    const size = width * height * 4
+    if (bytes.length < 8 + size) return
+    const canvas = $('preview')
+    if (canvas.width !== width || canvas.height !== height || !frameImage) {
+      canvas.width = width
+      canvas.height = height
+      studioCtx = canvas.getContext('2d')
+      frameImage = studioCtx.createImageData(width, height)
+    }
+    frameImage.data.set(new Uint8Array(bytes.buffer, bytes.byteOffset + 8, size))
+    studioCtx.putImageData(frameImage, 0, 0)
+    if (bytes.length > 8 + size) {
+      const debug = new TextDecoder().decode(bytes.subarray(8 + size))
       $('telemetry').textContent = debug
       if (!debug.startsWith('running') && playing) {
         playing = false
@@ -549,7 +697,11 @@ function log(lines) {
   output.textContent = (output.textContent + lines.join('\n') + '\n').slice(-100000)
   output.scrollTop = output.scrollHeight
 }
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+async function task(action, showInViewport = false) {
+=======
 async function task(action) {
+>>>>>>> main
   const input = scene
   if (['validate','render'].includes(action)) {
     if (!input) throw Error('Open a scene first')
@@ -571,12 +723,26 @@ async function task(action) {
     else if (action === 'render' && lines.at(-1) === 'Exit code 0') {
       const bytes = await invoke('render_image', {path})
       const url = URL.createObjectURL(new Blob([bytes], {type:'image/png'}))
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+      const label = path.split('/').pop() + ' · ' + quality.replace('_',' ')
+      if (showInViewport && pane === 'scene') {
+        showSceneRender(url, label + ' · ' + (useGpu ? 'Vulkan/CPU' : 'CPU'))
+      } else {
+        const preview = $('renderPreview')
+        preview.onclose = () => URL.revokeObjectURL(url)
+        $('rendered').src = url
+        $('renderTitle').textContent = label
+        preview.showModal()
+      }
+      status('Rendered ' + path)
+=======
       const preview = $('renderPreview')
       preview.onclose = () => URL.revokeObjectURL(url)
       $('rendered').src = url
       $('renderTitle').textContent = path.split('/').pop() + ' · ' + quality.replace('_',' ')
       status('Rendered ' + path)
       preview.showModal()
+>>>>>>> main
     } else status(lines.at(-1) || 'Task complete')
   }
   await poll()
@@ -652,8 +818,37 @@ async function createSource(name) {
   info.files.unshift(...paths)
   await open(name ? paths[0] : 'src/game.cpp')
 }
+async function playWorld(path) {
+  switchPane('studio')
+  model = JSON.parse(await invoke('play_world', {path}))
+  if (model.quality && $('viewportQuality').value !== model.quality) {
+    $('viewportQuality').value = model.quality
+  }
+  $('debug').hidden = !model.session
+  $('step').disabled = model.playing
+  status(model.status)
+  playing = model.playing
+  setPlayLabel(playing)
+  inspector()
+  await studio('refresh')
+}
 const actions = {
   renderSettings: () => $('renderOptions').showModal(),
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+  renderInViewport: () => task('render', true),
+  editView: () => hideSceneRender(),
+  playScene: () => {
+    if (!scene) throw Error('Open a scene first')
+    return playWorld(scene.path)
+  },
+  testPlay: () => {
+    const target = scene?.path || (info.files.includes('assets/Solstice.scene.json') ? 'assets/Solstice.scene.json' : '')
+    if (target) return playWorld(target)
+    if (pane !== 'studio') switchPane('studio')
+    return studio(playing ? 'pause' : 'play')
+  },
+=======
+>>>>>>> main
   gameCode: () => createSource(''),
   newSource: () => {
     $('sourceDialog').showModal()
@@ -796,7 +991,11 @@ document.onkeydown = event => {
     return
   }
   const shortcuts = {s:'save',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
+<<<<<<< feat/extra-high-characters-ai-seeded-worlds
+  const name = key === 'f5' ? (event.shiftKey ? 'testPlay' : 'play') : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
+=======
   const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
+>>>>>>> main
   if (pane === 'studio' && model?.session && !playing && key === 'f10') {
     event.preventDefault()
     if (!event.repeat) run(actions.step)()
@@ -843,6 +1042,9 @@ run(async () => {
   const first = hasGame() && info.files.includes('src/game.cpp') ? 'src/game.cpp' : info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => path.endsWith('.model.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
   if (first) await open(first)
   else switchPane('code')
+  if (info.playWorld) {
+    await playWorld(info.playWorld)
+  }
   setInterval(run(async () => {
     const tab = scene
     if (!tab || tab.original !== tab.text) return
