@@ -9,13 +9,16 @@
 //!
 //! and unit-tested anywhere, including a machine with no network access.
 
+pub mod ai;
 pub mod buffer;
+pub mod character;
 pub mod commands;
 pub mod debug;
 pub mod game;
 pub mod glb;
 pub mod highlight;
 pub mod json;
+pub mod level_gen;
 pub mod mcp;
 pub mod mesh;
 pub mod model;

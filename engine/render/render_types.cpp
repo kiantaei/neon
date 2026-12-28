@@ -69,6 +69,9 @@ json::Value RenderSettings::to_json() const {
     root["sky_horizon"] = vec3_json(sky_horizon);
     root["ground_color"] = vec3_json(ground_color);
     root["sun_disk_enabled"] = json::Value(sun_disk_enabled);
+    if (time_of_day >= 0) root["time_of_day"] = json::Value(static_cast<double>(time_of_day));
+    root["sky_rotation_deg"] = json::Value(static_cast<double>(sky_rotation_deg));
+    root["cloud_cover"] = json::Value(static_cast<double>(cloud_cover));
     root["sun_disk_intensity"] = json::Value(static_cast<double>(sun_disk_intensity));
     root["fog_density"] = json::Value(static_cast<double>(fog_density));
     root["fog_color"] = vec3_json(fog_color);
@@ -79,18 +82,18 @@ json::Value RenderSettings::to_json() const {
 RenderSettings RenderSettings::from_json(const json::Value& value, std::string* error) {
     RenderSettings settings;
     if (value.is_object()) {
-        if (value.contains("width")) settings.width = std::clamp(value["width"].as_int(640), 1, 8192);
-        if (value.contains("height")) settings.height = std::clamp(value["height"].as_int(360), 1, 8192);
+        if (value.contains("width")) settings.width = std::clamp(value["width"].as_int(static_cast<int>(settings.width)), 1, 8192);
+        if (value.contains("height")) settings.height = std::clamp(value["height"].as_int(static_cast<int>(settings.height)), 1, 8192);
         if (value.contains("samples_per_pixel"))
-            settings.samples_per_pixel = std::clamp(value["samples_per_pixel"].as_int(1), 1, 256);
+            settings.samples_per_pixel = std::clamp(value["samples_per_pixel"].as_int(static_cast<int>(settings.samples_per_pixel)), 1, 256);
         if (value.contains("shadow_rays_per_light"))
-            settings.shadow_rays_per_light = std::clamp(value["shadow_rays_per_light"].as_int(1), 1, 64);
+            settings.shadow_rays_per_light = std::clamp(value["shadow_rays_per_light"].as_int(static_cast<int>(settings.shadow_rays_per_light)), 1, 64);
         if (value.contains("max_bounces"))
-            settings.max_bounces = std::clamp(value["max_bounces"].as_int(3), 0, 16);
+            settings.max_bounces = std::clamp(value["max_bounces"].as_int(static_cast<int>(settings.max_bounces)), 0, 16);
         if (value.contains("ray_traced_shadows"))
             settings.ray_traced_shadows = value["ray_traced_shadows"].as_bool(true);
         if (value.contains("indirect_diffuse"))
-            settings.indirect_diffuse = value["indirect_diffuse"].as_bool(false);
+            settings.indirect_diffuse = value["indirect_diffuse"].as_bool(settings.indirect_diffuse);
         if (value.contains("soft_shadows_enabled"))
             settings.soft_shadows_enabled = value["soft_shadows_enabled"].as_bool(true);
         if (value.contains("tonemap")) {
@@ -103,6 +106,13 @@ RenderSettings RenderSettings::from_json(const json::Value& value, std::string* 
         if (value.contains("sky_horizon")) settings.sky_horizon = vec3_from_json(value["sky_horizon"], settings.sky_horizon);
         if (value.contains("ground_color")) settings.ground_color = vec3_from_json(value["ground_color"], settings.ground_color);
         if (value.contains("sun_disk_enabled")) settings.sun_disk_enabled = value["sun_disk_enabled"].as_bool(true);
+        if (value.contains("time_of_day")) {
+            const double hour = value["time_of_day"].as_number(-1);
+            if (hour >= 0 && hour <= 24) settings.time_of_day = static_cast<f32>(hour);
+            else if (error) *error = "time_of_day must be a number from 0 to 24";
+        }
+        settings.sky_rotation_deg = static_cast<f32>(value["sky_rotation_deg"].as_number(0));
+        settings.cloud_cover = static_cast<f32>(std::clamp(value["cloud_cover"].as_number(0.38), 0.0, 1.0));
         if (value.contains("sun_disk_intensity")) settings.sun_disk_intensity = static_cast<f32>(value["sun_disk_intensity"].as_number(4.0));
         if (value.contains("fog_density")) settings.fog_density = static_cast<f32>(value["fog_density"].as_number(0.0));
         if (value.contains("fog_color")) settings.fog_color = vec3_from_json(value["fog_color"], settings.fog_color);

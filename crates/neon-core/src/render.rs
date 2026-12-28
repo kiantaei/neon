@@ -215,6 +215,66 @@ impl Scene {
     }
 }
 
+/// Quality presets shared across the IDE Viewport, Studio Play mode, and captures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    /// Zero-lag interactive playback (640×360, 1×, fast PBR + grounded contact shadows).
+    Realtime,
+    /// Fast ray-traced preview (640×360, 1× sampling, BVH shadows on, no AO).
+    Preview,
+    /// Balanced real-time quality (800×450, 1× sampling, shadows + 2 AO rays).
+    High,
+    /// Extra High default (960×540, 2× supersampling, shadows + 3 AO rays).
+    #[default]
+    ExtraHigh,
+}
+
+impl Quality {
+    /// Every preset in ascending order.
+    pub const ALL: [Quality; 4] = [
+        Quality::Realtime,
+        Quality::Preview,
+        Quality::High,
+        Quality::ExtraHigh,
+    ];
+
+    /// Stable identifier used by the IDE and CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quality::Realtime => "realtime",
+            Quality::Preview => "preview",
+            Quality::High => "high",
+            Quality::ExtraHigh => "extra_high",
+        }
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Realtime => "Smooth",
+            Quality::Preview => "Preview",
+            Quality::High => "High",
+            Quality::ExtraHigh => "Extra High",
+        }
+    }
+
+    /// Parses a preset name (case/separator insensitive).
+    pub fn parse(name: &str) -> Option<Self> {
+        let normalized: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "realtime" | "smooth" | "60fps" | "interactive" => Some(Quality::Realtime),
+            "preview" | "low" | "fast" => Some(Quality::Preview),
+            "high" => Some(Quality::High),
+            "extrahigh" | "extra" => Some(Quality::ExtraHigh),
+            _ => None,
+        }
+    }
+}
+
 /// Quality and threading knobs for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -236,19 +296,62 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            width: 480,
-            height: 270,
-            sampling: 2,
-            threads: 0,
-            shadows: true,
-            exposure: 0.7,
-            ambient_occlusion: 4,
-        }
+        Self::for_viewport(Quality::ExtraHigh)
     }
 }
 
 impl Settings {
+    /// Settings for the interactive IDE Viewport and Studio Play mode.
+    pub fn for_viewport(quality: Quality) -> Self {
+        match quality {
+            Quality::Realtime => Self {
+                width: 640,
+                height: 360,
+                sampling: 1,
+                threads: 0,
+                shadows: false,
+                exposure: 0.72,
+                ambient_occlusion: 0,
+            },
+            Quality::Preview => Self::realtime(640, 360),
+            Quality::High => Self {
+                width: 800,
+                height: 450,
+                sampling: 1,
+                threads: 0,
+                shadows: true,
+                exposure: 0.7,
+                ambient_occlusion: 2,
+            },
+            Quality::ExtraHigh => Self {
+                width: 960,
+                height: 540,
+                sampling: 2,
+                threads: 0,
+                shadows: true,
+                exposure: 0.7,
+                ambient_occlusion: 3,
+            },
+        }
+    }
+
+    /// Settings for PNG captures of the Studio viewport.
+    pub fn for_capture(quality: Quality) -> Self {
+        match quality {
+            Quality::Realtime | Quality::Preview => Self::realtime(1280, 720),
+            Quality::High => Self {
+                width: 1280,
+                height: 720,
+                sampling: 2,
+                threads: 0,
+                shadows: true,
+                exposure: 0.7,
+                ambient_occlusion: 2,
+            },
+            Quality::ExtraHigh => Self::high_quality(1280, 720),
+        }
+    }
+
     /// High sample counts, used for captures and thumbnails.
     pub fn high_quality(width: usize, height: usize) -> Self {
         Self {
@@ -591,6 +694,11 @@ struct Triangle {
     sa: [f32; 2],
     sb: [f32; 2],
     sc: [f32; 2],
+    // precomputed reciprocals to keep inner loops branch- and div-light
+    inv_area: f32,
+    inv_za: f32,
+    inv_zb: f32,
+    inv_zc: f32,
     material: Material,
 }
 
@@ -724,6 +832,18 @@ fn prepare_triangles(
                 ) else {
                     continue;
                 };
+                let area = edge(sa, sb, sc);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                // Early off-screen rejection before rasterising any band.
+                let min_x = sa[0].min(sb[0]).min(sc[0]);
+                let max_x = sa[0].max(sb[0]).max(sc[0]);
+                let min_y = sa[1].min(sb[1]).min(sc[1]);
+                let max_y = sa[1].max(sb[1]).max(sc[1]);
+                if max_x < 0.0 || min_x >= width as f32 || max_y < 0.0 || min_y >= height as f32 {
+                    continue;
+                }
                 triangles.push(Triangle {
                     va: a.0,
                     vb: b.0,
@@ -734,6 +854,10 @@ fn prepare_triangles(
                     sa,
                     sb,
                     sc,
+                    inv_area: 1.0 / area,
+                    inv_za: 1.0 / a.0.z,
+                    inv_zb: 1.0 / b.0.z,
+                    inv_zc: 1.0 / c.0.z,
                     material: instance.material,
                 });
             }
@@ -808,67 +932,64 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
         }
     }
 
-    // Pass 1: find the nearest triangle for every sample. No lighting here.
+    // Pass 1: find the nearest triangle for every sample using incremental edge stepping.
+    let band_y0 = band.row_start as f32;
+    let band_y1 = band.row_end as f32 - 1.0;
     for (id, triangle) in triangles.iter().enumerate() {
-        let area = edge(triangle.sa, triangle.sb, triangle.sc);
-        if area.abs() < 1e-6 {
+        let f_min_y = triangle.sa[1].min(triangle.sb[1]).min(triangle.sc[1]).floor();
+        let f_max_y = triangle.sa[1].max(triangle.sb[1]).max(triangle.sc[1]).ceil();
+        if f_max_y < band_y0 || f_min_y > band_y1 {
             continue;
         }
-        let min_x = triangle
-            .sa[0]
-            .min(triangle.sb[0])
-            .min(triangle.sc[0])
-            .floor()
-            .clamp(0.0, width as f32 - 1.0) as usize;
-        let max_x = triangle
-            .sa[0]
-            .max(triangle.sb[0])
-            .max(triangle.sc[0])
-            .ceil()
-            .clamp(0.0, width as f32 - 1.0) as usize;
-        let min_y = triangle
-            .sa[1]
-            .min(triangle.sb[1])
-            .min(triangle.sc[1])
-            .floor()
-            .max(band.row_start as f32)
-            .min(band.row_end as f32 - 1.0);
-        let max_y = triangle
-            .sa[1]
-            .max(triangle.sb[1])
-            .max(triangle.sc[1])
-            .ceil()
-            .min(band.row_end as f32 - 1.0);
-        if max_y < 0.0 || min_y > max_y {
+        let f_min_x = triangle.sa[0].min(triangle.sb[0]).min(triangle.sc[0]).floor();
+        let f_max_x = triangle.sa[0].max(triangle.sb[0]).max(triangle.sc[0]).ceil();
+        if f_max_x < 0.0 || f_min_x >= width as f32 {
             continue;
         }
-        let min_y = min_y as usize;
-        let max_y = max_y as usize;
+        let min_x = f_min_x.max(0.0) as usize;
+        let max_x = f_max_x.min(width as f32 - 1.0) as usize;
+        let min_y = f_min_y.max(band_y0) as usize;
+        let max_y = f_max_y.min(band_y1) as usize;
+        if min_y > max_y || min_x > max_x {
+            continue;
+        }
 
-        let inv_area = 1.0 / area;
+        let inv_area = triangle.inv_area;
+        let dw0_dx = (triangle.sb[1] - triangle.sc[1]) * inv_area;
+        let dw0_dy = (triangle.sc[0] - triangle.sb[0]) * inv_area;
+        let dw1_dx = (triangle.sc[1] - triangle.sa[1]) * inv_area;
+        let dw1_dy = (triangle.sa[0] - triangle.sc[0]) * inv_area;
+        let dw2_dx = (triangle.sa[1] - triangle.sb[1]) * inv_area;
+        let dw2_dy = (triangle.sb[0] - triangle.sa[0]) * inv_area;
+        let start = [min_x as f32 + 0.5, min_y as f32 + 0.5];
+        let mut w0_row = edge(triangle.sb, triangle.sc, start) * inv_area;
+        let mut w1_row = edge(triangle.sc, triangle.sa, start) * inv_area;
+        let mut w2_row = edge(triangle.sa, triangle.sb, start) * inv_area;
+
         for y in min_y..=max_y {
-            let row = y - band.row_start;
+            let row_offset = (y - band.row_start) * width;
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            let mut w2 = w2_row;
             for x in min_x..=max_x {
-                let sample = [x as f32 + 0.5, y as f32 + 0.5];
-                let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let iz = w0 * triangle.inv_za + w1 * triangle.inv_zb + w2 * triangle.inv_zc;
+                    if iz > 0.0 {
+                        let z = 1.0 / iz;
+                        let slot = row_offset + x;
+                        if z < depth[slot] {
+                            depth[slot] = z;
+                            visible[slot] = id;
+                        }
+                    }
                 }
-                if !(w0.is_finite() && w1.is_finite() && w2.is_finite()) {
-                    continue;
-                }
-                let iz = w0 / triangle.va.z + w1 / triangle.vb.z + w2 / triangle.vc.z;
-                if iz <= 0.0 {
-                    continue;
-                }
-                let z = 1.0 / iz;
-                let slot = row * width + x;
-                if z >= depth[slot] {
-                    continue;
-                }
-                depth[slot] = z;
-                visible[slot] = id;
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+                w2 += dw2_dx;
             }
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+            w2_row += dw2_dy;
         }
     }
 
@@ -881,31 +1002,18 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
         let x = slot % width;
         let y = band.row_start + slot / width;
         let sample = [x as f32 + 0.5, y as f32 + 0.5];
-        let inv_area = 1.0 / edge(triangle.sa, triangle.sb, triangle.sc);
-        let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
+        let [w0, w1, w2] = barycentric(triangle, triangle.inv_area, sample);
         let z = depth[slot];
+        let p0 = w0 * triangle.inv_za;
+        let p1 = w1 * triangle.inv_zb;
+        let p2 = w2 * triangle.inv_zc;
 
-        let x_view = (w0 * triangle.va.x / triangle.va.z
-            + w1 * triangle.vb.x / triangle.vb.z
-            + w2 * triangle.vc.x / triangle.vc.z)
-            * z;
-        let y_view = (w0 * triangle.va.y / triangle.va.z
-            + w1 * triangle.vb.y / triangle.vb.z
-            + w2 * triangle.vc.y / triangle.vc.z)
-            * z;
+        let x_view = (p0 * triangle.va.x + p1 * triangle.vb.x + p2 * triangle.vc.x) * z;
+        let y_view = (p0 * triangle.va.y + p1 * triangle.vb.y + p2 * triangle.vc.y) * z;
         let normal = Vec3::new(
-            (w0 * triangle.na.x / triangle.va.z
-                + w1 * triangle.nb.x / triangle.vb.z
-                + w2 * triangle.nc.x / triangle.vc.z)
-                * z,
-            (w0 * triangle.na.y / triangle.va.z
-                + w1 * triangle.nb.y / triangle.vb.z
-                + w2 * triangle.nc.y / triangle.vc.z)
-                * z,
-            (w0 * triangle.na.z / triangle.va.z
-                + w1 * triangle.nb.z / triangle.vb.z
-                + w2 * triangle.nc.z / triangle.vc.z)
-                * z,
+            (p0 * triangle.na.x + p1 * triangle.nb.x + p2 * triangle.nc.x) * z,
+            (p0 * triangle.na.y + p1 * triangle.nb.y + p2 * triangle.nc.y) * z,
+            (p0 * triangle.na.z + p1 * triangle.nb.z + p2 * triangle.nc.z) * z,
         )
         .normalized();
 

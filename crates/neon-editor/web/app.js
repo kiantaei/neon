@@ -4,7 +4,7 @@ const editor = $('editor')
 const tabs = new Map()
 const view = $('view')
 const ctx = view.getContext('2d')
-let info, active, scene, pane, selected = 0, extra = true, playing = false
+let info, active, scene, pane, selected = 0, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
 const keys = new Set()
@@ -28,7 +28,11 @@ function files() {
   $('buildGame').disabled = building || !hasGame()
   const query = $('filter').value.toLowerCase()
   $('files').replaceChildren(...info.files.filter(path => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(path) && path.toLowerCase().includes(query)).map(path => {
-    const b = button(path, () => open(path), active?.path === path)
+    const parts = path.split('/')
+    const b = button(parts.pop(), () => open(path), active?.path === path)
+    const folder = document.createElement('small')
+    folder.textContent = parts.join('/')
+    b.append(folder)
     b.title = path
     return b
   }))
@@ -37,6 +41,9 @@ function tabBar() {
   $('tabs').replaceChildren(...Array.from(tabs.values(), tab => {
     const row = document.createElement('div')
     row.className = 'tab' + (tab === active ? ' active' : '')
+    const extension = tab.path.split('.').pop().toLowerCase()
+    row.dataset.kind = ({c:'C',cpp:'C++',h:'H',hpp:'H',json:'{}',rs:'Rs'})[extension] || '◇'
+    row.title = tab.path
     const title = tab.path.split('/').pop() + (tab.text !== tab.original ? ' •' : '')
     row.append(button(title, () => open(tab.path)), button('×', async () => {
       if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
@@ -60,6 +67,11 @@ function tabBar() {
     return row
   }))
   $('save').disabled = !active
+  const ext = active?.path.split('.').pop().toLowerCase()
+  const language = ({cpp:'C++',hpp:'C++',cc:'C++',h:'C/C++',c:'C',json:'JSON',rs:'Rust'})[ext]
+  $('fileInfo').textContent = active ? 'Spaces: 4    UTF-8    ' + (language || ext.toUpperCase()) : ''
+  $('breadcrumb').textContent = active?.path.split('/').join('   ›   ') || 'Explorer'
+  $('tabs').querySelector('.active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
 async function importModel(path) {
   if (!modelTab || !tabs.has(modelTab.path)) throw Error('Open or create a model first (＋ New model), then import')
@@ -69,6 +81,7 @@ async function importModel(path) {
   await studio('import', 0, 0, path)
 }
 async function open(path) {
+  dismiss()
   if (path.toLowerCase().endsWith('.glb')) return importModel(path)
   if (!tabs.has(path)) {
     const original = await invoke('open_file', {path})
@@ -104,6 +117,7 @@ function scroll() {
   $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
   $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
   $('syntax').scrollLeft = editor.scrollLeft
+  positionOverview()
 }
 let gutterKey
 function annotate() {
@@ -122,9 +136,20 @@ function annotate() {
   $('numbers').replaceChildren(numbers)
   scroll()
 }
+function setPlayLabel(pausedAvailable) {
+  $('playLabel').textContent = pausedAvailable ? 'Pause' : 'Play'
+  $('play').querySelector('path').setAttribute('d', pausedAvailable ? 'M8 5v14M16 5v14' : 'M6 4v16l13-8z')
+}
+
+let minimapTab
 function highlight() {
   clearTimeout(highlightTimer)
   const version = ++highlightVersion
+  $('overview').hidden = !active || editor.value.length > 300000
+  if (minimapTab !== active) {
+    $('mini').hidden = true
+    minimapTab = active
+  }
   const text = editor.value
   $('syntax').textContent = text + '\n'
   annotate()
@@ -145,8 +170,9 @@ function highlight() {
       fragment.append('\n')
     }
     $('syntax').replaceChildren(fragment)
+    drawOverview(rows)
     scroll()
-  }), 100)
+  }), text.length < 20000 ? 45 : 100)
 }
 let scrollFrame
 editor.onscroll = () => {
@@ -172,7 +198,89 @@ editor.oninput = () => {
   if (wasDirty !== (active.text !== active.original)) tabBar()
   highlight()
 }
+
+const popup = $('suggestions')
+const frameFields = 'x y z elapsed forward strafe grounded jump_pressed pickups speed jump gravity pickup_radius points_per_pickup'.split(' ')
+const keywords = 'NeonFrame neon_tick pickup_value auto bool break case char class const constexpr continue default double else enum extern false float for if include inline int namespace nullptr private public return sizeof static struct switch true typedef unsigned void while std string string_view vector array size_t uint32_t'.split(' ')
+const measure = document.createElement('canvas').getContext('2d')
+let completion, selectedOption = 0
+function dismiss() {
+  popup.hidden = true
+  completion = null
+  editor.removeAttribute('aria-activedescendant')
+}
+function selectOption(index) {
+  selectedOption = index
+  for (const item of popup.children) item.setAttribute('aria-selected', item === popup.children[index])
+  editor.setAttribute('aria-activedescendant', popup.children[index].id)
+}
+function acceptOption(index) {
+  const current = completion
+  dismiss()
+  if (!current || active !== current.tab || editor.selectionStart !== current.end ||
+      editor.selectionEnd !== current.end || editor.readOnly) return
+  const suffix = current.items[index].slice(current.prefix.length)
+  if (!document.execCommand('insertText', false, suffix)) {
+    editor.setRangeText(suffix, current.end, current.end, 'end')
+    editor.oninput()
+  }
+  dismiss()
+}
+function suggest(force = false) {
+  dismiss()
+  if (!active || !/\.(c|cc|cpp|cxx|h|hpp|hxx|inl)$/i.test(active.path) || editor.readOnly ||
+      editor.selectionStart !== editor.selectionEnd || editor.value.length > 300000) return
+  const end = editor.selectionStart
+  const before = editor.value.slice(0,end)
+  const line = before.slice(before.lastIndexOf('\n')+1)
+  const prefix = line.match(/[a-zA-Z_]\w*$/)?.[0] || ''
+  const member = /(?:->|\.)\w*$/.test(line)
+  if (!force && !member && prefix.length < 2) return
+  const words = editor.value.match(/[a-zA-Z_]\w*/g) || []
+  const candidates = member ? [...frameFields,...words] : [...keywords,...words]
+  const items = [...new Set(candidates)].filter(word => word.startsWith(prefix) && word !== prefix).slice(0,6)
+  if (!items.length) return
+  completion = {tab:active,end,prefix,items}
+  popup.replaceChildren(...items.map((word,i) => {
+    const item = document.createElement('div')
+    item.id = 'option-' + i
+    item.setAttribute('role','option')
+    item.textContent = word
+    item.onmousedown = e => { e.preventDefault(); acceptOption(i) }
+    return item
+  }))
+  popup.hidden = false
+  selectOption(0)
+  measure.font = getComputedStyle(editor).font
+  const x = 62 + measure.measureText(line.replaceAll('\t','    ')).width - editor.scrollLeft
+  const y = 14 + (before.split('\n').length-1)*22 - editor.scrollTop
+  popup.style.left = Math.max(0, Math.min(x, $('code').clientWidth-popup.offsetWidth-8)) + 'px'
+  popup.style.top = Math.max(0, y+24+popup.offsetHeight > editor.clientHeight ? y-popup.offsetHeight : y+24) + 'px'
+}
+editor.addEventListener('input', e => {
+  if (!e.isComposing && e.inputType === 'insertText') suggest()
+  else dismiss()
+})
+for (const name of ['blur','pointerdown','scroll']) editor.addEventListener(name,dismiss)
 editor.onkeydown = event => {
+  if (event.isComposing) return
+  if (event.ctrlKey && event.code === 'Space') {
+    event.preventDefault()
+    suggest(true)
+    return
+  }
+  if (completion && !event.shiftKey && !event.ctrlKey && !event.altKey &&
+      ['Tab','ArrowUp','ArrowDown','Escape'].includes(event.key)) {
+    event.preventDefault()
+    if (event.key === 'Tab') acceptOption(selectedOption)
+    else if (event.key === 'Escape') dismiss()
+    else {
+      const count = completion.items.length
+      selectOption((selectedOption + count + (event.key === 'ArrowDown' ? 1 : -1)) % count)
+    }
+    return
+  }
+  dismiss()
   if (event.ctrlKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     $('findBar').hidden = false
@@ -228,6 +336,9 @@ function switchPane(id) {
   const modelViewport = id === 'scene' && (!scene || active === modelTab)
   if (modelViewport) id = 'studio'
   pane = id
+  document.querySelector('main').classList.toggle('coding',id === 'code')
+  $('fileInfo').hidden = id !== 'code'
+  $('viewportQuality').hidden = id !== 'scene' && id !== 'studio'
   $('saveImage').hidden = id !== 'scene' && id !== 'studio'
   $('cursor').hidden = id !== 'code'
   for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
@@ -259,13 +370,112 @@ function inspector() {
   }
   if (pane === 'studio') {
     if (!model) return
+    const addHeading = text => {
+      const h = document.createElement('h2')
+      h.textContent = text
+      panel.append(h)
+    }
+    const worldAct = async (action, extra = {}) => {
+      model = JSON.parse(await invoke('studio_world', {
+        action,
+        seed: Number(extra.seed ?? model.seed ?? 1337),
+        biome: extra.biome ?? model.biome ?? 'solstice',
+        character: extra.character ?? model.character ?? 'runner',
+        role: extra.role ?? 'patrol',
+        hour: Number(extra.hour ?? 12),
+      }))
+      $('debug').hidden = !model.session
+      playing = model.playing
+      setPlayLabel(playing)
+      status(model.status)
+      inspector()
+      await studio('refresh')
+    }
     if (model.session) {
+      addHeading('Character')
+      const charRow = document.createElement('div')
+      charRow.className = 'row'
+      for (const [id, label] of [['runner','Runner'],['knight','Knight'],['bot','Bot'],['wisp','Wisp'],['custom','Custom']]) {
+        charRow.append(button(label, () => worldAct('character', {character: id}), (model.character || 'runner') === id))
+      }
+      panel.append(charRow)
+
+      addHeading('AI Squad')
+      const aiRow = document.createElement('div')
+      aiRow.className = 'row'
+      for (const [role, label] of [['patrol','＋ Patrol'],['chaser','＋ Chaser'],['companion','＋ Ally'],['collector','＋ Scout']]) {
+        aiRow.append(button(label, () => worldAct('add_ai', {role})))
+      }
+      panel.append(aiRow)
+      if ((model.aiCount || 0) > 0) {
+        const aiHint = document.createElement('small')
+        aiHint.className = 'hint'
+        aiHint.textContent = model.aiSummary || ''
+        panel.append(aiHint)
+        panel.append(button('Remove last AI', () => worldAct('remove_ai')))
+      }
+
+      addHeading('Seeded World')
+      const seedRow = document.createElement('div')
+      seedRow.className = 'row'
+      const seedInput = document.createElement('input')
+      seedInput.type = 'number'
+      seedInput.value = String(model.seed ?? 1337)
+      seedInput.setAttribute('aria-label', 'World seed')
+      const biomeSelect = document.createElement('select')
+      for (const [id, label] of [['solstice','Solstice'],['neon_city','Neon City'],['canyon','Canyon'],['citadel','Citadel']]) {
+        const opt = new Option(label, id)
+        opt.selected = (model.biome || 'solstice') === id
+        biomeSelect.add(opt)
+      }
+      seedRow.append(seedInput, biomeSelect)
+      panel.append(seedRow)
+      const genRow = document.createElement('div')
+      genRow.className = 'row'
+      genRow.append(
+        button('Generate', () => worldAct('generate', {seed: Number(seedInput.value) || 0, biome: biomeSelect.value})),
+        button('Random', () => worldAct('generate', {seed: Math.floor(Math.random() * 999999), biome: biomeSelect.value})),
+        button('Save', () => worldAct('save_level'))
+      )
+      panel.append(genRow)
+
+      addHeading('Lighting')
+      const lightRow = document.createElement('div')
+      lightRow.className = 'row'
+      for (const [hour, label] of [[6,'Dawn'],[12,'Noon'],[17,'Golden'],[0,'Moon']]) {
+        lightRow.append(button(label, () => worldAct('lighting', {hour})))
+      }
+      panel.append(lightRow)
+
+      addHeading('Playback & Graphics')
+      const rateRow = document.createElement('div')
+      rateRow.className = 'row'
       for (const rate of [0.25, 0.5, 1]) {
-        panel.append(button('Playback  ' + rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate))
+        rateRow.append(button(rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate))
+      }
+      panel.append(rateRow)
+      panel.append(button(
+        (model.autoSmooth !== false ? '✓ ' : '') + 'Smooth play / Auto Extra High',
+        () => worldAct('auto_smooth'),
+        model.autoSmooth !== false
+      ))
+      const qRow = document.createElement('div')
+      qRow.className = 'row'
+      for (const [id, label] of [['realtime','Smooth'],['preview','Preview'],['high','High'],['extra_high','Extra High']]) {
+        qRow.append(button(label, () => setViewportQuality(id), (model.quality || 'extra_high') === id))
+      }
+      panel.append(qRow)
+      if (hasGame() && !model.scripted) {
+        panel.append(button('Build & attach C/C++ (F5)', () => buildGame(true)))
       }
       panel.append(button('Restart', actions.restart), button('Stop and edit', actions.end))
       return
     }
+    panel.append(button('▶ Test play (no build)', actions.testPlay))
+    if (info.files.includes('assets/Solstice.scene.json')) {
+      panel.append(button('▶ Play Solstice (no build)', () => playWorld('assets/Solstice.scene.json')))
+    }
+    if (hasGame()) panel.append(button('Build & play C/C++ (F5)', () => buildGame(true)))
     panel.append(button('＋ New model', actions.newModel))
     panel.append(button('＋ Import .glb', () => {
       const path = prompt('Path of a .glb file inside your project', info.files.find(file => file.toLowerCase().endsWith('.glb')) || 'assets/model.glb')
@@ -398,10 +608,41 @@ view.onwheel = event => {
 }
 new ResizeObserver(() => draw()).observe(view)
 
+const QUALITY_LEVELS = ['realtime', 'preview', 'high', 'extra_high']
+async function setViewportQuality(value) {
+  const index = QUALITY_LEVELS.indexOf(value)
+  if (index < 0) return
+  $('viewportQuality').value = value
+  if (value === 'preview' || value === 'extra_high') $('quality').value = value
+  if (pane === 'studio') await studio('quality', index)
+  else {
+    model = JSON.parse(await invoke('studio', {action: 'quality', index, axis: 0, value: 0}))
+    status('Graphics quality: ' + $('viewportQuality').selectedOptions[0].textContent)
+  }
+}
+$('viewportQuality').onchange = run(() => setViewportQuality($('viewportQuality').value))
+let sceneRenderUrl
+function showSceneRender(url, label) {
+  if (sceneRenderUrl) URL.revokeObjectURL(sceneRenderUrl)
+  sceneRenderUrl = url
+  $('sceneRender').src = url
+  $('sceneRender').hidden = false
+  $('editView').hidden = false
+  $('sceneHint').textContent = label
+}
+function hideSceneRender() {
+  $('sceneRender').hidden = true
+  $('editView').hidden = true
+  $('sceneHint').textContent = 'Orbit · Shift + drag to pan · Scroll to zoom'
+  draw()
+}
 async function studio(action, index = 0, axis = 0, value = 0) {
   model = JSON.parse(await (action === 'import'
     ? invoke('import_model', {path: value})
     : invoke('studio', {action, index, axis, value})))
+  if (model.quality && $('viewportQuality').value !== model.quality) {
+    $('viewportQuality').value = model.quality
+  }
   if (modelTab && ['duplicate','remove','nudge','scale','import',...info.primitives].includes(action)) {
     modelTab.text = model.text + '\n'
     if (active === modelTab) editor.value = modelTab.text
@@ -412,22 +653,36 @@ async function studio(action, index = 0, axis = 0, value = 0) {
   $('step').disabled = model.playing
   status(model.status)
   playing = model.playing
-  $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
+  setPlayLabel(playing)
   inspector()
   const version = ++renderVersion
+  let studioCtx = null
+  let frameImage = null
   async function render() {
     if (pane !== 'studio' || version !== renderVersion) return
     const bytes = new Uint8Array(await invoke('studio_frame'))
-    if (version !== renderVersion) return
-    const size = 640 * 360 * 4
-    $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer,0,size),640,360),0,0)
-    if (bytes.length > size) {
-      const debug = new TextDecoder().decode(bytes.subarray(size))
+    if (version !== renderVersion || bytes.length < 8) return
+    const header = new DataView(bytes.buffer, bytes.byteOffset, 8)
+    const width = header.getUint32(0, true)
+    const height = header.getUint32(4, true)
+    const size = width * height * 4
+    if (bytes.length < 8 + size) return
+    const canvas = $('preview')
+    if (canvas.width !== width || canvas.height !== height || !frameImage) {
+      canvas.width = width
+      canvas.height = height
+      studioCtx = canvas.getContext('2d')
+      frameImage = studioCtx.createImageData(width, height)
+    }
+    frameImage.data.set(new Uint8Array(bytes.buffer, bytes.byteOffset + 8, size))
+    studioCtx.putImageData(frameImage, 0, 0)
+    if (bytes.length > 8 + size) {
+      const debug = new TextDecoder().decode(bytes.subarray(8 + size))
       $('telemetry').textContent = debug
       if (!debug.startsWith('running') && playing) {
         playing = false
         $('step').disabled = !debug.startsWith('paused')
-        $('play').textContent = '▶ Play'
+        setPlayLabel(false)
       }
     }
     if (playing && version === renderVersion) requestAnimationFrame(run(render))
@@ -439,12 +694,17 @@ function log(lines) {
   output.textContent = (output.textContent + lines.join('\n') + '\n').slice(-100000)
   output.scrollTop = output.scrollHeight
 }
-async function task(action) {
+async function task(action, showInViewport = false) {
+  const input = scene
   if (['validate','render'].includes(action)) {
-    if (!scene) throw Error('Open a scene first')
-    await save(scene)
+    if (!input) throw Error('Open a scene first')
+    await save(input)
   }
-  const command = await invoke('task', {action, path:scene?.path || '', extra})
+  const path = input?.path || ''
+  const quality = $('quality').value
+  const hour = $('hour').value === '' ? null : Number($('hour').value)
+  const useGpu = $('device').value === 'auto'
+  const command = await invoke('task', {action, path, quality, hour, useGpu})
   $('console').hidden = false
   log([command])
   if (action === 'stop') return
@@ -453,7 +713,21 @@ async function task(action) {
     const [running, lines] = await invoke('poll')
     if (lines.length) log(lines)
     if (running) setTimeout(run(poll),150)
-    else status(lines.at(-1) || 'Task complete')
+    else if (action === 'render' && lines.at(-1) === 'Exit code 0') {
+      const bytes = await invoke('render_image', {path})
+      const url = URL.createObjectURL(new Blob([bytes], {type:'image/png'}))
+      const label = path.split('/').pop() + ' · ' + quality.replace('_',' ')
+      if (showInViewport && pane === 'scene') {
+        showSceneRender(url, label + ' · ' + (useGpu ? 'Vulkan/CPU' : 'CPU'))
+      } else {
+        const preview = $('renderPreview')
+        preview.onclose = () => URL.revokeObjectURL(url)
+        $('rendered').src = url
+        $('renderTitle').textContent = label
+        preview.showModal()
+      }
+      status('Rendered ' + path)
+    } else status(lines.at(-1) || 'Task complete')
   }
   await poll()
 }
@@ -528,7 +802,34 @@ async function createSource(name) {
   info.files.unshift(...paths)
   await open(name ? paths[0] : 'src/game.cpp')
 }
+async function playWorld(path) {
+  switchPane('studio')
+  model = JSON.parse(await invoke('play_world', {path}))
+  if (model.quality && $('viewportQuality').value !== model.quality) {
+    $('viewportQuality').value = model.quality
+  }
+  $('debug').hidden = !model.session
+  $('step').disabled = model.playing
+  status(model.status)
+  playing = model.playing
+  setPlayLabel(playing)
+  inspector()
+  await studio('refresh')
+}
 const actions = {
+  renderSettings: () => $('renderOptions').showModal(),
+  renderInViewport: () => task('render', true),
+  editView: () => hideSceneRender(),
+  playScene: () => {
+    if (!scene) throw Error('Open a scene first')
+    return playWorld(scene.path)
+  },
+  testPlay: () => {
+    const target = scene?.path || (info.files.includes('assets/Solstice.scene.json') ? 'assets/Solstice.scene.json' : '')
+    if (target) return playWorld(target)
+    if (pane !== 'studio') switchPane('studio')
+    return studio(playing ? 'pause' : 'play')
+  },
   gameCode: () => createSource(''),
   newSource: () => {
     $('sourceDialog').showModal()
@@ -642,6 +943,14 @@ $('query').onkeydown = event => {
   if (event.key === 'Enter') $('commands').firstElementChild?.click()
 }
 $('filter').oninput = files
+$('filter').onkeydown = event => {
+  if (event.key === 'Enter') $('files').querySelector('button')?.click()
+  if (event.key === 'Escape') {
+    $('filter').value = ''
+    files()
+    if (pane === 'code') editor.focus()
+  }
+}
 $('cancelSource').onclick = () => $('sourceDialog').close()
 $('sourceForm').onsubmit = event => {
   event.preventDefault()
@@ -649,19 +958,21 @@ $('sourceForm').onsubmit = event => {
   $('sourceDialog').close()
   run(() => createSource(name))()
 }
-$('quality').onclick = () => {
-  extra = !extra
-  $('quality').textContent = extra ? 'Extra High' : 'Preview'
-  status(extra ? '1920 × 1080 · 16 samples · 4 shadow rays' : '1280 × 720 · 4 samples')
-}
 $('execute').onclick = run(async () => {
   $('output').textContent = await invoke('mcp', {name:$('tool').value, args:$('args').value})
 })
 for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclick = run(actions[b.dataset.action || b.dataset.pane])
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
-  const shortcuts = {s:'save',p:'print',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
-  const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
+  if (event.ctrlKey && !event.shiftKey && key === 'p') {
+    event.preventDefault()
+    document.querySelector('main').classList.remove('compact')
+    $('filter').focus()
+    $('filter').select()
+    return
+  }
+  const shortcuts = {s:'save',b:'build',t:'test',j:'console',n:'new',1:'code',2:'scene',3:'studio',4:'mcp','.':'stop'}
+  const name = key === 'f5' ? (event.shiftKey ? 'testPlay' : 'play') : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? {p:'palette',r:'render',v:'validate'}[key] : shortcuts[key])
   if (pane === 'studio' && model?.session && !playing && key === 'f10') {
     event.preventDefault()
     if (!event.repeat) run(actions.step)()
@@ -701,13 +1012,16 @@ window.onbeforeunload = event => {
 run(async () => {
   info = JSON.parse(await invoke('project'))
   document.documentElement.classList.toggle('light',info.light)
-  $('project').textContent = info.name
+
   $('engine').textContent = info.cli ? 'Engine connected' : 'Engine CLI unavailable'
   for (const tool of info.tools) $('tool').add(new Option(tool.name,tool.name))
   files()
   const first = hasGame() && info.files.includes('src/game.cpp') ? 'src/game.cpp' : info.files.find(path => path.endsWith('.scene.json')) || info.files.find(path => path.endsWith('.model.json')) || info.files.find(path => /\.(cpp|h|md)$/.test(path))
   if (first) await open(first)
   else switchPane('code')
+  if (info.playWorld) {
+    await playWorld(info.playWorld)
+  }
   setInterval(run(async () => {
     const tab = scene
     if (!tab || tab.original !== tab.text) return
@@ -724,3 +1038,84 @@ run(async () => {
     status('Reloaded ' + tab.path)
   }), 1500)
 })()
+
+const menus = [...document.querySelectorAll('#menuBar details')]
+function closeMenus(except) {
+  for (const menu of menus) if (menu !== except) menu.open = false
+}
+document.addEventListener('click', event => closeMenus(event.target.closest('summary')?.parentElement))
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeMenus()
+})
+$('sidebarToggle').onclick = () => document.querySelector('main').classList.toggle('compact')
+for (const item of document.querySelectorAll('[data-edit]')) {
+  item.onclick = run(async () => {
+    const action = item.dataset.edit
+    if (action === 'files') {
+      document.querySelector('main').classList.remove('compact')
+      $('filter').focus()
+      $('filter').select()
+      return
+    }
+    if (action === 'next' || action === 'previous') {
+      const paths = [...tabs.keys()]
+      const index = paths.indexOf(active?.path)
+      if (paths.length) await open(paths[(index + (action === 'next' ? 1 : -1) + paths.length) % paths.length])
+      return
+    }
+    if (!active) return
+    if (pane !== 'code') switchPane('code')
+    editor.focus()
+    if (action === 'all') editor.select()
+    else if (action === 'line') {
+      const pos = editor.selectionStart
+      const start = editor.value.slice(0,pos).lastIndexOf('\n')+1
+      const end = editor.value.indexOf('\n',pos)
+      editor.setSelectionRange(start,end < 0 ? editor.value.length : end)
+    } else if (action === 'find') {
+      $('findBar').hidden = false
+      $('findText').focus()
+      $('findText').select()
+    } else document.execCommand(action)
+  })
+}
+
+$('explore').onclick = $('sidebarToggle').onclick
+$('toggleInspector').onclick = () => document.querySelector('main').classList.toggle('showInspector')
+function positionOverview() {
+  const height = $('mini').clientHeight
+  if (!height || !editor.scrollHeight) return
+  const visible = Math.min(height, Math.max(5, height * editor.clientHeight / editor.scrollHeight))
+  $('visibleLines').style.height = visible + 'px'
+  $('visibleLines').style.top = (height-visible)*editor.scrollTop/Math.max(1,editor.scrollHeight-editor.clientHeight) + 'px'
+}
+function drawOverview(rows) {
+  const canvas = $('mini')
+  canvas.hidden = false
+  canvas.width = 120
+  canvas.height = Math.max(1, Math.min(2000,rows.length*3))
+  const ctx = canvas.getContext('2d')
+  for (let y=0; y<canvas.height; y+=rows.length*3 > 2000 ? 1 : 3) {
+    const row = rows[Math.floor(y*rows.length/canvas.height)]
+    let x=0
+    for (const [word,color] of row) {
+      ctx.fillStyle = '#' + color.toString(16).padStart(6,'0')
+      for (const part of word.matchAll(/\S+/g)) ctx.fillRect(x+part.index,y,part[0].length,1)
+      x+=word.length
+      if (x>=canvas.width) break
+    }
+  }
+  positionOverview()
+}
+function seekOverview(event) {
+  const box = $('mini').getBoundingClientRect()
+  if (box.height) editor.scrollTop = (event.clientY-box.top)/box.height*editor.scrollHeight-editor.clientHeight/2
+}
+$('overview').onpointerdown = event => {
+  $('overview').setPointerCapture(event.pointerId)
+  seekOverview(event)
+}
+$('overview').onpointermove = event => {
+  if ($('overview').hasPointerCapture(event.pointerId)) seekOverview(event)
+}
+new ResizeObserver(positionOverview).observe(editor)

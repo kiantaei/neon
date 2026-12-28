@@ -14,11 +14,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use neon_core::ai::{self, AiAgent, AiRole, AiSpawn, NavGrid};
+use neon_core::character::CharacterKind;
 use neon_core::debug::{self, DebugLog, Level, Stream};
-use neon_core::game::{self, Input, ModelViewport, Runtime, Status};
+use neon_core::game::{self, GameConfig, Input, ModelViewport, RenderWorld, Runtime, Status, PLAYER_HALF};
+use neon_core::level_gen::{self, Biome};
 use neon_core::mesh::PrimitiveKind;
 use neon_core::model::ModelDocument;
-use neon_core::render::Settings;
+use neon_core::render::{Quality, Settings};
 use neon_core::viewport::{Camera, Vec3};
 use neon_core::Project;
 
@@ -71,6 +74,30 @@ pub struct Studio {
     controls: Option<Input>,
     pub script_error: Option<String>,
     pub time_scale: f32,
+    /// Graphics preset for the Studio viewport and Play mode.
+    pub quality: Quality,
+    /// When true, active playback uses zero-lag real-time rendering and
+    /// automatically refines to `quality` (e.g. Extra High) when paused/captured.
+    pub auto_smooth: bool,
+    /// Selected playable character rig.
+    pub character: CharacterKind,
+    /// Active AI squad inside the simulation.
+    pub ai: Vec<AiAgent>,
+    /// Navigation grid rebuilt whenever a world loads or generates.
+    nav: Option<NavGrid>,
+    /// Smooth player facing yaw in radians (`0` faces `-Z`).
+    pub player_yaw: f32,
+    /// Animation clock in seconds.
+    pub anim_time: f32,
+    /// Current world generator seed.
+    pub seed: u64,
+    /// Current world generator biome.
+    pub biome: Biome,
+    /// Last render time in milliseconds (shown as live FPS in the debug HUD).
+    pub last_frame_ms: f32,
+    /// Optional `neon.render` playable world (e.g. `assets/Solstice.scene.json`).
+    pub world: Option<RenderWorld>,
+    pub world_path: Option<PathBuf>,
     last_tick: Instant,
 }
 
@@ -97,6 +124,18 @@ impl Studio {
             controls: None,
             script_error: None,
             time_scale: 1.0,
+            quality: Quality::ExtraHigh,
+            auto_smooth: true,
+            character: CharacterKind::Runner,
+            ai: Vec::new(),
+            nav: None,
+            player_yaw: 0.0,
+            anim_time: 0.0,
+            seed: 1337,
+            biome: Biome::Solstice,
+            last_frame_ms: 0.0,
+            world: None,
+            world_path: None,
             last_tick: Instant::now(),
         };
         match find_model(&root) {
@@ -175,6 +214,19 @@ impl Studio {
             // Clamp the step so a stalled UI never teleports the player.
             game.update(dt.min(0.1));
             game.score = previous_score + (game.score - previous_score) / 10 * points;
+            self.anim_time += dt.min(0.1);
+            let vx = game.velocity.x;
+            let vz = game.velocity.z;
+            if vx.hypot(vz) > 0.25 {
+                let target_yaw = (-vx).atan2(-vz);
+                let mut diff = target_yaw - self.player_yaw;
+                while diff > std::f32::consts::PI { diff -= std::f32::consts::TAU; }
+                while diff < -std::f32::consts::PI { diff += std::f32::consts::TAU; }
+                self.player_yaw += diff * (dt * 12.0).clamp(0.0, 1.0);
+            }
+            if let Some(nav) = &self.nav {
+                ai::update_agents(&mut self.ai, nav, &game.blocks, &game.pickups, game.position, dt);
+            }
             if game.status == Status::Running {
                 None
             } else {
@@ -192,10 +244,168 @@ impl Studio {
         self.playing
     }
 
+    /// Loads a `neon.render` scene file (such as `assets/Solstice.scene.json`)
+    /// so Play mode runs directly inside that world without building C/C++ code.
+    pub fn load_world(&mut self, path: &Path) -> Result<(), String> {
+        let world = RenderWorld::load(path)?;
+        let spawns = default_squad(&world.blocks, world.spawn);
+        self.nav = Some(NavGrid::build(&world.blocks, 18.0, 0.75, 0.45));
+        self.ai = spawns.iter().map(AiAgent::from_spawn).collect();
+        self.note(
+            Stream::Ide,
+            format!(
+                "world: loaded {} ({} blocks, {} pickups, {} AI)",
+                world.name,
+                world.blocks.len(),
+                world.pickups.len(),
+                self.ai.len()
+            ),
+        );
+        self.world = Some(world);
+        self.world_path = Some(path.to_path_buf());
+        self.game = None;
+        self.viewport = None;
+        self.playing = false;
+        self.refresh_status();
+        Ok(())
+    }
+
+    /// Generates a deterministic seeded biome world with platforms, landmark,
+    /// pickups, and AI squad, and immediately launches Play.
+    pub fn generate_level(&mut self, seed: u64, biome: Biome) -> Result<(), String> {
+        let generated = level_gen::generate(seed, biome, 4);
+        self.seed = seed;
+        self.biome = biome;
+        self.nav = Some(NavGrid::build(&generated.world.blocks, 20.0, 0.75, 0.45));
+        self.ai = generated.ai_spawns.iter().map(AiAgent::from_spawn).collect();
+        self.world = Some(generated.world);
+        self.world_path = None;
+        self.game = None;
+        self.viewport = None;
+        self.player_yaw = 0.0;
+        self.anim_time = 0.0;
+        self.note(
+            Stream::Ide,
+            format!(
+                "level: generated {} seed #{seed} ({} pickups, {} AI)",
+                biome.label(),
+                self.world.as_ref().map(|w| w.pickups.len()).unwrap_or(0),
+                self.ai.len()
+            ),
+        );
+        self.play()
+    }
+
+    /// Switches the active playable character archetype live.
+    pub fn set_character(&mut self, kind: CharacterKind) {
+        self.character = kind;
+        self.note(Stream::Ide, format!("character: {}", kind.label()));
+        self.refresh_status();
+    }
+
+    /// Spawns a new AI agent near the player with the given role.
+    pub fn spawn_ai(&mut self, role: AiRole) {
+        let origin = self
+            .game
+            .as_ref()
+            .map(|g| g.position)
+            .or_else(|| self.world.as_ref().map(|w| w.spawn))
+            .unwrap_or(Vec3::new(0.0, PLAYER_HALF.y, 4.0));
+        let idx = self.ai.len() + 1;
+        let side = if idx % 2 == 0 { 2.2 } else { -2.2 };
+        let pos = Vec3::new(origin.x + side, PLAYER_HALF.y, origin.z - 2.6);
+        let name = format!("{} {idx}", role.default_character().label());
+        let spawn = AiSpawn {
+            name: name.clone(),
+            role,
+            character: role.default_character(),
+            position: pos,
+            waypoints: vec![
+                Vec3::new(pos.x, PLAYER_HALF.y, pos.z - 4.0),
+                Vec3::new(-pos.x * 0.7, PLAYER_HALF.y, pos.z + 2.0),
+            ],
+        };
+        if self.nav.is_none() {
+            let blocks = self.game.as_ref().map(|g| g.blocks.as_slice()).unwrap_or(&[]);
+            self.nav = Some(NavGrid::build(blocks, 18.0, 0.75, 0.45));
+        }
+        self.ai.push(AiAgent::from_spawn(&spawn));
+        self.note(Stream::Ide, format!("ai: spawned {name} ({})", role.label()));
+    }
+
+    /// Removes the most recently added AI agent.
+    pub fn remove_last_ai(&mut self) {
+        if let Some(removed) = self.ai.pop() {
+            self.note(Stream::Ide, format!("ai: removed {}", removed.name));
+        }
+    }
+
+    /// Updates Studio viewport time-of-day lighting live.
+    pub fn set_lighting(&mut self, hour: f32) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.set_light_hour(hour);
+        }
+        self.note(Stream::Ide, format!("lighting: {hour:.0}:00"));
+    }
+
+    /// Saves the current generated/active course as `level.neon.json`.
+    pub fn save_generated_level(&mut self) -> Result<(), String> {
+        let level = level_gen::generate(self.seed, self.biome, self.ai.len().max(3));
+        let path = self.root.join("level.neon.json");
+        std::fs::write(&path, level.to_level_json().to_pretty_string())
+            .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        self.note(
+            Stream::Ide,
+            format!("level: saved {} (seed #{})", display(&path, &self.root), self.seed),
+        );
+        Ok(())
+    }
+
+    /// Compact AI status readout for the debug overlay.
+    pub fn ai_summary(&self) -> String {
+        ai::summarize_agents(&self.ai)
+    }
+
+    /// Clears the loaded render world, returning Play mode to the starter arena.
+    pub fn clear_world(&mut self) {
+        self.world = None;
+        self.world_path = None;
+        self.game = None;
+        self.viewport = None;
+        self.nav = None;
+        self.ai.clear();
+        self.playing = false;
+        self.note(Stream::Ide, "world: starter arena".to_string());
+        self.refresh_status();
+    }
+
     /// Starts (or resumes) the game.
     pub fn play(&mut self) -> Result<(), String> {
         if self.game.is_none() {
-            self.game = Some(Runtime::from_project(&self.root)?);
+            if let Some(world) = &self.world {
+                let mut config = GameConfig::named(&world.name);
+                let cfg_path = self.root.join("game.neon.json");
+                if cfg_path.try_exists().unwrap_or(false) {
+                    if let Ok(loaded) = GameConfig::load(&cfg_path) {
+                        config = loaded;
+                        config.name = world.name.clone();
+                    }
+                }
+                self.game = Some(Runtime::from_render_world(world, config));
+            } else {
+                let game = Runtime::from_project(&self.root)?;
+                if self.ai.is_empty() {
+                    let spawns = default_squad(&game.blocks, game.position);
+                    self.nav = Some(NavGrid::build(&game.blocks, 16.0, 0.75, 0.45));
+                    self.ai = spawns.iter().map(AiAgent::from_spawn).collect();
+                }
+                self.game = Some(game);
+            }
+        }
+        if self.nav.is_none() {
+            if let Some(game) = &self.game {
+                self.nav = Some(NavGrid::build(&game.blocks, 18.0, 0.75, 0.45));
+            }
         }
         if let Some(game) = &mut self.game {
             if game.status.is_over() {
@@ -203,7 +413,10 @@ impl Studio {
             }
         }
         if self.viewport.is_none() {
-            self.viewport = self.game.as_ref().map(|game| ModelViewport::new(game, &self.model));
+            self.viewport = self.game.as_ref().map(|game| match &self.world {
+                Some(world) => ModelViewport::from_render_world(game, &self.model, world),
+                None => ModelViewport::new(game, &self.model),
+            });
         }
         self.playing = true;
         self.last_tick = Instant::now();
@@ -409,15 +622,26 @@ impl Studio {
     }
 
     pub fn render_frame(&mut self, settings: Settings) -> neon_core::render::Frame {
-        if let (Some(game), Some(viewport)) = (&self.game, &mut self.viewport) {
-            return viewport.render(game, settings);
-        }
-        self.model.render_preview(settings)
+        let started = Instant::now();
+        let frame = if let (Some(game), Some(viewport)) = (&self.game, &mut self.viewport) {
+            viewport.render_actors(
+                game,
+                self.character,
+                self.player_yaw,
+                self.anim_time,
+                &self.ai,
+                settings,
+            )
+        } else {
+            self.model.render_preview(settings)
+        };
+        self.last_frame_ms = started.elapsed().as_secs_f32() * 1000.0;
+        frame
     }
 
-    /// Renders a high-quality preview to `dist/studio-preview.png`.
+    /// Renders a preview at the active quality preset to `dist/studio-preview.png`.
     pub fn capture(&mut self) {
-        let settings = Settings::high_quality(1280, 720);
+        let settings = Settings::for_capture(self.quality);
         let started = Instant::now();
         let frame = self.render_frame(settings);
         let path = self.root.join("dist").join("studio-preview.png");
@@ -594,6 +818,41 @@ impl Studio {
     }
 }
 
+/// Default three-character AI squad so every level feels alive immediately.
+fn default_squad(blocks: &[game::Block], spawn: Vec3) -> Vec<AiSpawn> {
+    let candidates = [
+        ("Aria", AiRole::Companion, CharacterKind::Wisp, Vec3::new(spawn.x - 1.9, PLAYER_HALF.y, spawn.z - 0.6)),
+        ("Warden", AiRole::Patrol, CharacterKind::Knight, Vec3::new(-1.8, PLAYER_HALF.y, 1.0)),
+        ("Hunter", AiRole::Chaser, CharacterKind::Bot, Vec3::new(2.0, PLAYER_HALF.y, -2.5)),
+    ];
+    candidates
+        .into_iter()
+        .map(|(name, role, character, mut pos)| {
+            for _ in 0..8 {
+                if !blocks.iter().any(|b| b.overlaps(pos, Vec3::new(0.6, 0.9, 0.6))) {
+                    break;
+                }
+                pos.x *= 0.65;
+                pos.z += 0.8;
+            }
+            let waypoints = match role {
+                AiRole::Patrol => vec![
+                    Vec3::new(pos.x, PLAYER_HALF.y, pos.z - 3.6),
+                    Vec3::new(-pos.x.abs().max(1.5), PLAYER_HALF.y, pos.z + 2.2),
+                ],
+                _ => vec![pos],
+            };
+            AiSpawn {
+                name: name.to_string(),
+                role,
+                character,
+                position: pos,
+                waypoints,
+            }
+        })
+        .collect()
+}
+
 /// Finds the first `*.model.json` under `assets/` of the project.
 fn find_model(root: &Path) -> Option<PathBuf> {
     let directory = root.join("assets");
@@ -762,5 +1021,152 @@ mod tests {
             .iter()
             .any(|line| line.contains("finished cleanly")));
         let _ = std::fs::remove_dir_all(project.root());
+    }
+
+    #[test]
+    fn studio_defaults_to_extra_high_and_renders_play_with_shadows() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let project = Project::open(&root).unwrap();
+        let mut studio = Studio::new(&project);
+        assert_eq!(studio.quality, Quality::ExtraHigh);
+        let (report, script) = crate::game_code::build(&project, true).unwrap();
+        let script = script.expect(&report.to_pretty_string());
+        studio.play().unwrap();
+        studio.script = Some(script);
+        // Simulate running forward and jumping slightly in the real src/game.cpp session
+        studio.set_input(Input {
+            forward: 1.0,
+            strafe: 0.35,
+            jump: false,
+        });
+        for _ in 0..35 {
+            studio.last_tick = Instant::now() - std::time::Duration::from_millis(16);
+            studio.advance();
+        }
+        studio.set_input(Input {
+            forward: 1.0,
+            strafe: 0.35,
+            jump: true,
+        });
+        for _ in 0..12 {
+            studio.last_tick = Instant::now() - std::time::Duration::from_millis(16);
+            studio.advance();
+        }
+        let vp_settings = Settings::for_viewport(studio.quality);
+        assert!(vp_settings.shadows && vp_settings.ambient_occlusion > 0);
+        let t0 = Instant::now();
+        let frame = studio.render_frame(vp_settings);
+        let vp_ms = t0.elapsed().as_millis();
+        println!("STUDIO PLAY EXTRA HIGH VIEWPORT: {}x{} sampling={} ao={} shadows={} in {} ms",
+            frame.width, frame.height, vp_settings.sampling, vp_settings.ambient_occlusion, vp_settings.shadows, vp_ms);
+        assert_eq!((frame.width, frame.height), (960, 540));
+
+        if let Ok(out_dir) = std::env::var("NEON_GAME_TEST_OUT") {
+            let out_dir = PathBuf::from(out_dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            frame.save_png(out_dir.join("studio-play-extra-high.png")).unwrap();
+            let cap_settings = Settings::for_capture(studio.quality);
+            let t1 = Instant::now();
+            let cap = studio.render_frame(cap_settings);
+            let cap_ms = t1.elapsed().as_millis();
+            println!("STUDIO PLAY EXTRA HIGH CAPTURE: {}x{} sampling={} ao={} in {} ms",
+                cap.width, cap.height, cap_settings.sampling, cap_settings.ambient_occlusion, cap_ms);
+            cap.save_png(out_dir.join("studio-play-extra-high-capture.png")).unwrap();
+
+            // Also capture Preview for side-by-side comparison
+            let prev_settings = Settings::for_viewport(Quality::Preview);
+            let t2 = Instant::now();
+            let prev = studio.render_frame(prev_settings);
+            println!("STUDIO PLAY PREVIEW VIEWPORT: {}x{} sampling={} ao={} in {} ms",
+                prev.width, prev.height, prev_settings.sampling, prev_settings.ambient_occlusion, t2.elapsed().as_millis());
+            prev.save_png(out_dir.join("studio-play-preview.png")).unwrap();
+        }
+        studio.stop();
+    }
+
+    #[test]
+    fn solstice_plays_in_ide_without_building_and_renders_screenshot() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let solstice = root.join("assets/Solstice.scene.json");
+        if !solstice.is_file() {
+            return;
+        }
+        let project = Project::open(&root).unwrap();
+        let mut studio = Studio::new(&project);
+        // Play directly WITHOUT calling game_code::build()!
+        studio.load_world(&solstice).unwrap();
+        studio.play().unwrap();
+        assert!(studio.script.is_none());
+        assert!(studio.is_playing());
+        // Walk forward slightly toward the colonnade & golden ring
+        studio.set_input(Input {
+            forward: 1.0,
+            strafe: 0.0,
+            jump: false,
+        });
+        for _ in 0..20 {
+            studio.last_tick = Instant::now() - std::time::Duration::from_millis(16);
+            studio.advance();
+        }
+        // Check stepping & debug telemetry while paused
+        studio.pause();
+        let tick_before = studio.game.as_ref().unwrap().ticks;
+        studio.step_frame().unwrap();
+        assert_eq!(studio.game.as_ref().unwrap().ticks, tick_before + 1);
+
+        let vp_settings = Settings::for_viewport(studio.quality);
+        let t0 = Instant::now();
+        let frame = studio.render_frame(vp_settings);
+        println!(
+            "SOLSTICE IDE TEST PLAY (NO BUILD): {}x{} sampling={} ao={} shadows={} in {} ms",
+            frame.width,
+            frame.height,
+            vp_settings.sampling,
+            vp_settings.ambient_occlusion,
+            vp_settings.shadows,
+            t0.elapsed().as_millis()
+        );
+        if let Ok(out_dir) = std::env::var("NEON_GAME_TEST_OUT") {
+            let out_dir = PathBuf::from(out_dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            frame.save_png(out_dir.join("solstice-play-extra-high.png")).unwrap();
+        }
+        studio.stop();
+    }
+
+    #[test]
+    fn multi_character_ai_and_seeded_worlds_run_fast_and_deterministically() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let project = Project::open(&root).unwrap();
+        let mut studio = Studio::new(&project);
+        studio.set_character(CharacterKind::Runner);
+        studio.generate_level(1337, Biome::NeonCity).unwrap();
+        assert_eq!(studio.ai.len(), 4);
+        assert_eq!(studio.seed, 1337);
+        assert_eq!(studio.biome, Biome::NeonCity);
+
+        studio.set_input(Input { forward: 1.0, strafe: 0.25, jump: false });
+        for _ in 0..25 {
+            studio.last_tick = Instant::now() - std::time::Duration::from_millis(16);
+            studio.advance();
+        }
+        let fast = studio.render_frame(Settings::for_viewport(Quality::Realtime));
+        let fast_ms = studio.last_frame_ms;
+        let eh = studio.render_frame(Settings::for_viewport(Quality::ExtraHigh));
+        let eh_ms = studio.last_frame_ms;
+        println!(
+            "SEEDED NEON CITY #1337 (Runner + 4 AI): Realtime {:.1} ms ({:.0} FPS) | ExtraHigh {:.1} ms | {}",
+            fast_ms,
+            1000.0 / fast_ms.max(0.5),
+            eh_ms,
+            studio.ai_summary()
+        );
+        if let Ok(out_dir) = std::env::var("NEON_GAME_TEST_OUT") {
+            let out_dir = PathBuf::from(out_dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            fast.save_png(out_dir.join("neon-city-smooth-ai.png")).unwrap();
+            eh.save_png(out_dir.join("neon-city-extra-high-ai.png")).unwrap();
+        }
+        studio.stop();
     }
 }

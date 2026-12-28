@@ -88,15 +88,15 @@ struct Light {
 enum class TonemapOperator { None, Reinhard, Aces };
 
 struct RenderSettings {
-    u32 width = 640;
-    u32 height = 360;
+    u32 width = 1920;
+    u32 height = 1080;
 
-    // Quality controls. Higher samples/rays = more accurate shadows and GI.
-    u32 samples_per_pixel = 1;      // anti-aliasing rays per pixel
-    u32 shadow_rays_per_light = 1;  // shadow rays per light per surface sample
+    // Quality controls (Extra High defaults). Higher samples/rays = more accurate shadows and GI.
+    u32 samples_per_pixel = 16;     // anti-aliasing rays per pixel
+    u32 shadow_rays_per_light = 4;  // shadow rays per light per surface sample
     u32 max_bounces = 3;            // reflection/refraction ray budget
     bool ray_traced_shadows = true; // hard off => shadow term is 1
-    bool indirect_diffuse = false;  // one extra cosine-weighted GI bounce
+    bool indirect_diffuse = true;   // one extra cosine-weighted GI bounce
     bool soft_shadows_enabled = true;
 
     // Tone mapping and color.
@@ -109,6 +109,10 @@ struct RenderSettings {
     math::Vec3 ground_color{0.22f, 0.20f, 0.18f};
     f32 sun_disk_intensity = 4.0f;
     bool sun_disk_enabled = true;
+    // Local solar hours. Negative keeps the authored sky and directional lights.
+    f32 time_of_day = -1.0f;
+    f32 sky_rotation_deg = 0.0f;
+    f32 cloud_cover = 0.38f;
 
     // Fog (exponential distance attenuation).
     f32 fog_density = 0.0f;

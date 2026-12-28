@@ -1,7 +1,7 @@
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(std430,binding=0) readonly buffer Scene { vec4 data[]; };
-layout(std430,binding=1) writeonly buffer Image { uint pixels[]; };
+layout(std430,binding=1) buffer Image { uint pixels[]; };
 layout(push_constant) uniform Camera {
     vec4 eye, forward, right, up;
     uvec4 dimensions; // width, height, triangle offset, light count
@@ -111,128 +111,202 @@ vec3 disk(vec3 axis, vec2 xi) {
     return sqrt(xi.x)*(cos(a)*t+sin(a)*cross(axis,t));
 }
 
+// Environment metadata follows the packed HDR sky and precedes the ground record.
+vec4 skyInfo() { return data[camera.dimensions.z-2*camera.dimensions.w-2]; }
+
 vec3 environment(vec3 dir, vec3 ground) {
-    return mix(camera.horizon.xyz, dir.y<0 ? ground : camera.sky.xyz,
-               sqrt(clamp(abs(dir.y),0,1)));
+    vec4 info = skyInfo();
+    uint offset = floatBitsToUint(info.x);
+    if(offset==0 || dir.y<0)
+        return mix(camera.horizon.xyz, dir.y<0 ? ground : camera.sky.xyz,
+                   sqrt(clamp(abs(dir.y),0,1)));
+    uint width = uint(info.y);
+    float azimuth = abs(dir.y)>=1 ? 0 : atan(dir.x,-dir.z);
+    vec2 p = vec2((azimuth/6.28318531+0.5)*info.y,
+                  asin(clamp(dir.y,0,1))*0.63661977*(info.z-1));
+    uint x = uint(p.x)%width, next = (x+1)%width;
+    uint row = min(uint(p.y),uint(info.z)-1);
+    uint a = offset+row*width, b = offset+min(row+1,uint(info.z)-1)*width;
+    return mix(mix(data[a+x].xyz,data[a+next].xyz,fract(p.x)),
+               mix(data[b+x].xyz,data[b+next].xyz,fract(p.x)),fract(p.y));
 }
 
-vec3 shade(vec3 origin, vec3 ray, vec2 xi) {
-    float cosine = max(0.001,dot(ray,camera.forward.xyz));
-    float distance = (camera.up.w-camera.right.w)/cosine;
-    origin += ray*camera.right.w/cosine;
-    vec2 uv;
-    int triangle = intersect(origin,ray,distance,uv,false);
-    vec4 ground = data[camera.dimensions.z-2*camera.dimensions.w-1];
-    if(triangle<0) return environment(ray,ground.xyz);
-    vec3 point = origin + ray*distance;
-    vec3 n = surfaceNormal(triangle,uv,ray);
-    vec4 material = data[triangle+6], emission = data[triangle+7];
-    material.xyz = albedo(triangle,uv);
-    emission.xyz = emitted(triangle,uv);
-    float rough = clamp(material.w,0.08,1);
-    float metal = clamp(emission.w,0,1);
-    float nv = clamp(dot(n,-ray),0.001,1);
-    vec3 f0 = mix(vec3(0.04),material.xyz,metal);
-    vec3 diffuseBase = material.xyz*(1-metal);
+vec3 rayStart(int triangle, vec3 point, vec3 ray) {
     vec3 face = normalize(cross(data[triangle+1].xyz,data[triangle+2].xyz));
-    vec3 start = point+face*(dot(face,ray)>0 ? -0.001 : 0.001);
-    float visibility = 1;
-    vec2 secondary;
-    if(camera.eye.w>0 && camera.horizon.w>1) {
-        vec3 hemi = disk(n,vec2(xi.x,fract(xi.y+0.37)));
-        hemi += n*sqrt(max(0,1-dot(hemi,hemi)));
-        float reach = 0.8;
-        if(intersect(start,hemi,reach,secondary,false)>=0)
-            visibility = mix(0.32,1.0,smoothstep(0,0.8,reach));
-    }
-    vec3 ambient = mix(ground.xyz*0.28,camera.sky.xyz*0.4,n.y*0.5+0.5);
-    vec3 reflected = reflect(ray,n);
-    vec3 indirect = environment(reflected,ground.xyz);
-    // Light the reflected surface with the same sky and visible direct lights.
-    if(ground.w>0 && (metal>0.1 || rough<0.35)) {
-        if(camera.horizon.w>1)
-            reflected = normalize(reflected+rough*rough*disk(reflected,xi));
-        float limit = camera.up.w;
-        if(dot(reflected,n)>0) {
-            int hit = intersect(start,reflected,limit,secondary,false);
-            if(hit>=0) {
-                vec3 position = start+reflected*limit;
-                vec3 normal = surfaceNormal(hit,secondary,reflected);
-                vec3 base = albedo(hit,secondary);
-                indirect = emitted(hit,secondary)+base*mix(ground.xyz*0.28,camera.sky.xyz*0.4,normal.y*0.5+0.5);
-                for(uint i=0; i<camera.dimensions.w; ++i) {
-                    vec4 light = data[camera.dimensions.z-2*i-2];
-                    vec3 delta = light.w>0 ? light.xyz-position : light.xyz;
-                    float lengthSquared = dot(delta,delta);
-                    if(lengthSquared<1e-12) continue;
-                    vec3 direction = normalize(delta);
-                    float cosine = dot(normal,direction);
-                    if(cosine<=0) continue;
-                    float range = light.w>0 ? sqrt(lengthSquared) : 1e30;
-                    if(camera.eye.w>0 && intersect(position+normal*0.001,direction,range,secondary,true)>=0) continue;
-                    vec3 radiance = data[camera.dimensions.z-2*i-1].xyz;
-                    if(light.w>0) radiance /= max(0.04,lengthSquared);
-                    indirect += base*radiance*(cosine/3.14159265);
-                }
-                vec3 throughput = mix(vec3(0.04),base,clamp(data[hit+7].w,0,1));
-                vec3 bounceOrigin = position+normal*0.001;
-                vec3 bounceDirection = reflect(reflected,normal);
-                for(int bounce=1; bounce<int(ground.w); ++bounce) {
-                    float bounceLimit = camera.up.w;
-                    vec2 bounceUV;
-                    int next = intersect(bounceOrigin,bounceDirection,bounceLimit,bounceUV,false);
-                    if(next<0) {
-                        indirect += throughput*environment(bounceDirection,ground.xyz);
-                        break;
-                    }
-                    vec3 bounceNormal = surfaceNormal(next,bounceUV,bounceDirection);
-                    vec3 bounceBase = albedo(next,bounceUV);
-                    indirect += throughput*(emitted(next,bounceUV)+bounceBase*
-                        mix(ground.xyz*0.28,camera.sky.xyz*0.4,bounceNormal.y*0.5+0.5));
-                    throughput *= mix(vec3(0.04),bounceBase,clamp(data[next+7].w,0,1));
-                    bounceOrigin += bounceDirection*bounceLimit+bounceNormal*0.001;
-                    bounceDirection = reflect(bounceDirection,bounceNormal);
-                }
-            }
-        }
-    }
-    vec3 fresnel = f0+(max(vec3(1-rough),f0)-f0)*pow(1-nv,5);
-    vec3 color = emission.xyz + visibility*(diffuseBase*ambient*(1-fresnel)
-                 + indirect*fresnel*(1-0.7*rough));
+    return point+face*(dot(face,ray)>0 ? -0.001 : 0.001);
+}
+
+// Evaluate the same light visibility for primary, glossy and diffuse hits.
+vec3 directLighting(vec3 point, vec3 start, vec3 n, vec3 ray, vec3 diffuseBase,
+                    vec3 f0, float rough, vec2 xi, bool diffuseOnly) {
+    float nv = clamp(dot(n,-ray),0.001,1);
+    vec3 color = vec3(0);
     for(uint i=0; i<camera.dimensions.w; ++i) {
         vec4 light = data[camera.dimensions.z-2*i-2];
         vec4 power = data[camera.dimensions.z-2*i-1];
-        vec3 radiance = power.xyz;
         vec3 delta = light.w>0 ? light.xyz-point : light.xyz;
         if(dot(delta,delta)<1e-12) continue;
         if(light.w<=0) delta = normalize(delta);
         if(power.w>0 && camera.horizon.w>1 && camera.eye.w>0)
-            delta += power.w*disk(normalize(delta),xi);
+            delta += power.w*disk(normalize(delta),vec2(xi.x,fract(xi.y+i*0.381966)));
         float range = light.w>0 ? length(delta) : 1e30;
         vec3 direction = normalize(delta);
-        float diffuse = dot(n,direction);
-        if(diffuse<=0) continue;
+        float nl = dot(n,direction);
+        if(nl<=0) continue;
+        vec3 radiance = power.rgb*nl;
         if(light.w>0) radiance /= max(0.04,range*range);
-        if(camera.eye.w>0 && intersect(start,direction,range,secondary,true)>=0) continue;
-        // GGX distribution, Schlick Fresnel and Smith masking.
+        vec2 unused;
+        if(camera.eye.w>0 && intersect(start,direction,range,unused,true)>=0) continue;
+        if(diffuseOnly) {
+            color += radiance*diffuseBase/3.14159265;
+            continue;
+        }
         vec3 h = normalize(direction-ray);
         float nh = clamp(dot(n,h),0,1);
         float a2 = rough*rough*rough*rough;
         float d = nh*nh*(a2-1)+1;
         float distribution = a2/(3.14159265*d*d);
         float k = (rough+1)*(rough+1)*0.125;
-        float masking = 0.25/(mix(nv,1,k)*mix(diffuse,1,k));
+        float masking = 0.25/(mix(nv,1,k)*mix(nl,1,k));
         vec3 f = f0+(1-f0)*pow(1-clamp(dot(direction,h),0,1),5);
-        color += radiance*diffuse*((1-f)*diffuseBase/3.14159265+f*distribution*masking);
+        color += radiance*((1-f)*diffuseBase/3.14159265+f*distribution*masking);
     }
-    return mix(camera.fog.xyz,color,exp(-camera.fog.w*distance));
+    return color;
+}
+
+vec3 ambient(vec3 n, vec3 ground) {
+    vec3 sky = mix(camera.sky.rgb,camera.horizon.rgb,0.35);
+    return mix(ground*0.38,sky*0.48,n.y*0.5+0.5);
+}
+
+// Cosine sampling cancels the Lambert cosine/pdf term. Keep the direct
+// sun out of diffuse sky samples because it has a dedicated shadow ray.
+vec3 diffuseBounce(vec3 start, vec3 n, vec3 ground, vec2 xi) {
+    vec3 dir = disk(n,vec2(fract(xi.x+0.37),fract(xi.y+0.71)));
+    dir += n*sqrt(max(0,1-dot(dir,dir)));
+    float limit = camera.up.w;
+    vec2 bary;
+    int hit = intersect(start,dir,limit,bary,false);
+    if(hit<0) return min(environment(dir,ground),camera.horizon.rgb*1.8)*0.55;
+    vec3 p = start+dir*limit;
+    vec3 normal = surfaceNormal(hit,bary,dir);
+    vec3 base = albedo(hit,bary)*(1-clamp(data[hit+7].w,0,1));
+    vec3 incoming = emitted(hit,bary)+base*ambient(normal,ground)+
+                    directLighting(p,rayStart(hit,p,dir),normal,dir,base,vec3(0),1,xi,true);
+    // Limit isolated bright samples from small emitters only on the diffuse path.
+    float peak = max(incoming.r,max(incoming.g,incoming.b));
+    float ceiling = max(0.25,2*camera.horizon.r);
+    return incoming*(ceiling/max(peak,ceiling));
+}
+
+vec3 shade(vec3 origin, vec3 ray, vec2 xi, inout vec3 bounce, out vec4 guide, out vec3 tint) {
+    guide = vec4(0);
+    tint = vec3(0);
+    float cosine = max(0.001,dot(ray,camera.forward.xyz));
+    float distance = (camera.up.w-camera.right.w)/cosine;
+    origin += ray*camera.right.w/cosine;
+    vec4 ground = data[camera.dimensions.z-2*camera.dimensions.w-1];
+    vec3 color = vec3(0), weight = vec3(1);
+    for(int depth=0; depth<=int(ground.w); ++depth) {
+        vec2 uv;
+        int triangle = intersect(origin,ray,distance,uv,false);
+        if(triangle<0) {
+            color += weight*environment(ray,ground.xyz);
+            break;
+        }
+        vec3 point = origin+ray*distance;
+        vec3 start = rayStart(triangle,point,ray);
+        vec3 n = surfaceNormal(triangle,uv,ray);
+        vec3 base = albedo(triangle,uv);
+        float rough = clamp(data[triangle+6].w,0.08,1);
+        float metal = clamp(data[triangle+7].w,0,1);
+        vec3 f0 = mix(vec3(0.04),base,metal);
+        float nv = clamp(dot(n,-ray),0,1);
+        vec3 fresnel = f0+(max(vec3(1-rough),f0)-f0)*pow(1-nv,5);
+        vec3 diffuse = base*(1-metal);
+        vec3 fill = ambient(n,ground.xyz);
+        if(depth==0 && skyInfo().w>0 && metal<1) {
+            guide = vec4(n,distance);
+            tint = diffuse;
+            bounce += diffuseBounce(start,n,ground.xyz,xi)*diffuse*(1-fresnel)*exp(-camera.fog.w*distance);
+        } else if(depth==0 && camera.eye.w>0 && camera.horizon.w>1) {
+            vec3 hemi = disk(n,vec2(xi.x,fract(xi.y+0.37)));
+            hemi += n*sqrt(max(0,1-dot(hemi,hemi)));
+            float reach = 0.8;
+            vec2 unused;
+            if(intersect(start,hemi,reach,unused,false)>=0)
+                fill *= mix(0.32,1.0,smoothstep(0,0.8,reach));
+        }
+        float transmittance = exp(-camera.fog.w*distance);
+        color += weight*camera.fog.xyz*(1-transmittance);
+        weight *= transmittance;
+        vec3 localFill = depth==0 && skyInfo().w>0 ? vec3(0) : fill*diffuse*(1-fresnel);
+        color += weight*(emitted(triangle,uv)+localFill+
+                 directLighting(point,start,n,ray,diffuse,f0,rough,xi,false));
+        weight *= fresnel*(1-0.7*rough);
+        vec3 reflected = reflect(ray,n);
+        if(depth==int(ground.w) || (metal<=0.1 && rough>=0.35)) {
+            color += weight*mix(environment(reflected,ground.xyz),fill,rough*rough);
+            break;
+        }
+        xi = fract(xi+vec2(0.754878,0.56984));
+        vec3 glossy = normalize(reflected+rough*rough*disk(reflected,xi));
+        ray = dot(glossy,n)>0 && camera.horizon.w>1 ? glossy : reflected;
+        origin = start;
+        distance = camera.up.w;
+    }
+    return color;
+}
+
+// Six scratch words per pixel after the RGBA8 image. Filter diffuse energy
+// in linear space, without blurring direct light, reflections or emission.
+uint scratch(uvec2 pixel) {
+    return camera.dimensions.x*camera.dimensions.y + 6*(pixel.y*camera.dimensions.x+pixel.x);
+}
+
+vec3 resolve(uvec2 pixel) {
+    uint center = scratch(pixel);
+    vec2 directRG = unpackHalf2x16(pixels[center]);
+    vec2 blue = unpackHalf2x16(pixels[center+1]);
+    vec3 indirect = vec3(unpackHalf2x16(pixels[center+2]),blue.y);
+    vec3 normal = unpackSnorm4x8(pixels[center+3]).xyz;
+    vec3 tint = unpackUnorm4x8(pixels[center+4]).xyz;
+    float depth = uintBitsToFloat(pixels[center+5]);
+    float sum = 1;
+    if(depth>0) {
+        for(int y=-2; y<=2; ++y) for(int x=-2; x<=2; ++x) {
+            if(x==0 && y==0) continue;
+            uvec2 p = pixel+uvec2(x,y);
+            if(any(greaterThanEqual(p,camera.dimensions.xy))) continue;
+            uint other = scratch(p);
+            if(abs(uintBitsToFloat(pixels[other+5])-depth)>0.025*depth) continue;
+            if(dot(normal,unpackSnorm4x8(pixels[other+3]).xyz)<0.95) continue;
+            if(distance(tint,unpackUnorm4x8(pixels[other+4]).xyz)>0.10) continue;
+            float weight = 1.0/(1+0.35*(x*x+y*y));
+            indirect += weight*vec3(unpackHalf2x16(pixels[other+2]),unpackHalf2x16(pixels[other+1]).y);
+            sum += weight;
+        }
+    }
+    return vec3(directRG,blue.x)+indirect/sum;
+}
+
+void writeColor(uvec2 pixel, vec3 color) {
+    color *= camera.forward.w;
+    color = clamp((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14),0,1);
+    vec3 srgb = mix(12.92*color,1.055*pow(color,vec3(1.0/2.4))-0.055,greaterThan(color,vec3(0.0031308)));
+    pixels[pixel.y*camera.dimensions.x+pixel.x] = packUnorm4x8(vec4(srgb,1));
 }
 
 void main() {
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if(any(greaterThanEqual(pixel,camera.dimensions.xy))) return;
     int samples = int(camera.horizon.w);
-    vec3 color = vec3(0);
+    if(samples==0) {
+        writeColor(pixel,resolve(pixel));
+        return;
+    }
+    vec3 color = vec3(0), bounce = vec3(0), tint;
+    vec4 guide;
     for(int i=0; i<samples; ++i) {
         vec2 jitter = samples==1 ? vec2(0.5) : vec2((i+0.5)/samples,fract((i+0.5)*0.618034));
         vec2 screen = (vec2(pixel)+jitter)/vec2(camera.dimensions.xy)*2-1;
@@ -240,10 +314,21 @@ void main() {
         bool ortho = camera.sky.w>0;
         vec3 ray = ortho ? camera.forward.xyz : normalize(camera.forward.xyz+offset);
         float turn = fract(52.9829189*fract(dot(vec2(pixel),vec2(0.06711056,0.00583715))));
-        vec2 xi = vec2(jitter.x,fract(jitter.y+turn));
-        color += shade(camera.eye.xyz+(ortho ? offset : vec3(0)),ray,xi);
+        float shift = fract(0.754878*pixel.x+0.56984*pixel.y);
+        vec2 xi = fract(jitter+vec2(shift,turn));
+        color += shade(camera.eye.xyz+(ortho ? offset : vec3(0)),ray,xi,bounce,guide,tint);
     }
-    color *= camera.forward.w / samples;
-    color = clamp((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14),0,1);
-    pixels[pixel.y*camera.dimensions.x+pixel.x] = packUnorm4x8(vec4(pow(color,vec3(1/2.2)),1));
+    color /= samples;
+    if(skyInfo().w==0) {
+        writeColor(pixel,color);
+        return;
+    }
+    bounce /= samples;
+    uint index = scratch(pixel);
+    pixels[index] = packHalf2x16(min(color.rg,vec2(65504)));
+    pixels[index+1] = packHalf2x16(min(vec2(color.b,bounce.b),vec2(65504)));
+    pixels[index+2] = packHalf2x16(min(bounce.rg,vec2(65504)));
+    pixels[index+3] = packSnorm4x8(vec4(guide.xyz,0));
+    pixels[index+4] = packUnorm4x8(vec4(tint,0));
+    pixels[index+5] = floatBitsToUint(guide.w);
 }

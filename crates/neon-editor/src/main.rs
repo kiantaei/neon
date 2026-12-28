@@ -20,6 +20,7 @@ OPTIONS:
                       from the current directory)
     --cli <PATH>      Path to the neon engine CLI (default: $NEON_CLI or detected)
     --theme <NAME>    dark (default) or light
+    --play-world <P>  Open directly into Play mode for a render scene (no build)
     --smoke-test      Run headless checks: project model, editor buffer, syntax
                       highlighting, viewport projection, MCP tools, packager
     --version         Print the version and exit
@@ -48,6 +49,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let mut cli: Option<PathBuf> = std::env::var_os("NEON_CLI").map(PathBuf::from);
     let mut light = false;
     let mut smoke_test = false;
+    let mut play_world: Option<String> = None;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -80,6 +82,10 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
                     other => return Err(format!("unknown theme '{other}' (dark or light)")),
                 };
             }
+            "--play-world" => {
+                index += 1;
+                play_world = Some(value(arguments, index, "--play-world")?.to_string());
+            }
             "--smoke-test" => smoke_test = true,
             other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
@@ -98,7 +104,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         return Ok(selftest::run(&project, cli));
     }
 
-    app::launch(project, cli, light)?;
+    app::launch(project, cli, light, play_world)?;
     Ok(ExitCode::SUCCESS)
 }
 

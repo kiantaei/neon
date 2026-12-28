@@ -12,6 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::ai::AiAgent;
+use crate::character::{self, CharacterKind, CharacterMeshes, Pose};
 use crate::json::Json;
 use crate::mesh;
 use crate::model::ModelDocument;
@@ -329,6 +331,17 @@ impl Runtime {
         Ok(())
     }
 
+    /// Loads a `neon.render` scene (such as `assets/Solstice.scene.json`) as a
+    /// playable course using [`RenderWorld`].
+    pub fn from_render_world(world: &RenderWorld, config: GameConfig) -> Self {
+        let mut runtime = Self::starter(config);
+        runtime.blocks = world.blocks.clone();
+        runtime.pickups = world.pickups.clone();
+        runtime.spawn = world.spawn;
+        runtime.restart();
+        runtime
+    }
+
     /// Total number of collectibles.
     pub fn pickup_total(&self) -> usize {
         self.pickups.len()
@@ -618,6 +631,331 @@ impl Runtime {
     }
 }
 
+/// A playable world built directly from a `neon.render` scene file (such as
+/// `assets/Solstice.scene.json`) so it can be tested inside the IDE without
+/// compiling C/C++ game code.
+#[derive(Clone, Debug)]
+pub struct RenderWorld {
+    /// Display name derived from the scene file.
+    pub name: String,
+    /// Renderable scene geometry, materials, and lighting.
+    pub scene: render::Scene,
+    /// Solid collision blocks derived from scene geometry.
+    pub blocks: Vec<Block>,
+    /// Collectibles placed along open paths.
+    pub pickups: Vec<Pickup>,
+    /// Player spawn position (body centre).
+    pub spawn: Vec3,
+    /// Chase camera distance tuned for the scene framing.
+    pub camera_distance: f32,
+    /// Chase camera pitch tuned for the scene framing.
+    pub camera_pitch: f32,
+}
+
+impl RenderWorld {
+    /// Parses a `neon.render` scene JSON file into a playable [`RenderWorld`].
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let json = Json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Scene")
+            .trim_end_matches(".scene.json")
+            .trim_end_matches(".json")
+            .to_string();
+        Self::from_json(&name, &json)
+    }
+
+    /// Builds a playable [`RenderWorld`] from parsed `neon.render` JSON.
+    pub fn from_json(name: &str, json: &Json) -> Result<Self, String> {
+        let items = json
+            .get("meshes")
+            .and_then(Json::as_array)
+            .ok_or_else(|| format!("{name} has no meshes array"))?;
+
+        let mut scene = render::Scene::new();
+        let hour = json
+            .get("settings")
+            .and_then(|s| s.get("time_of_day"))
+            .and_then(Json::as_f32)
+            .unwrap_or(12.0);
+        scene.light = light_for_hour(hour);
+
+        let mut blocks = Vec::new();
+        let mut has_orb_landmark = false;
+
+        for item in items {
+            let shape = item.get("shape").and_then(Json::as_str).unwrap_or("");
+            if shape.is_empty() {
+                continue;
+            }
+            let transform = item.get("transform");
+            let position = parse_vec3(transform.and_then(|t| t.get("position")), Vec3::new(0.0, 0.0, 0.0));
+            let scale = parse_vec3(transform.and_then(|t| t.get("scale")), Vec3::new(1.0, 1.0, 1.0));
+            let rot_deg = parse_vec3(transform.and_then(|t| t.get("rotation_deg")), Vec3::new(0.0, 0.0, 0.0));
+            let rotation = euler_deg_to_quat(rot_deg);
+            let material = parse_material(item.get("material"));
+
+            let mut effective_scale = scale;
+            let mesh = match shape {
+                "box" => {
+                    let size = item.get("size").and_then(Json::as_f32).unwrap_or(1.0).max(0.01);
+                    // C++ create_box uses `size` as half-extent, while Rust box_mesh is unit [-0.5, 0.5].
+                    effective_scale = scale.scale(size * 2.0);
+                    mesh::box_mesh()
+                }
+                "plane" => {
+                    let size = item.get("size").and_then(Json::as_f32).unwrap_or(40.0).clamp(1.0, 200.0);
+                    mesh::plane(size * 2.0)
+                }
+                "cylinder" => {
+                    let radius = item.get("size").and_then(Json::as_f32).unwrap_or(0.5).max(0.02);
+                    // C++ create_cylinder uses `height` as half-height.
+                    let half_height = item.get("height").and_then(Json::as_f32).unwrap_or(1.0).max(0.02);
+                    let segments = item.get("segments").and_then(Json::as_usize).unwrap_or(20).clamp(8, 32) as u32;
+                    mesh::cylinder(radius, half_height * 2.0, segments)
+                }
+                "sphere" => {
+                    let radius = item.get("size").and_then(Json::as_f32).unwrap_or(0.5).max(0.02);
+                    let segments = item.get("segments").and_then(Json::as_usize).unwrap_or(24).clamp(10, 32) as u32;
+                    let rings = item.get("rings").and_then(Json::as_usize).unwrap_or(16).clamp(6, 20) as u32;
+                    if radius >= 0.8 && position.y > 1.2 {
+                        has_orb_landmark = true;
+                    }
+                    mesh::sphere(radius, segments, rings)
+                }
+                "torus" => {
+                    // C++ create_torus uses `size * 0.25` as tube radius.
+                    let minor = (item.get("size").and_then(Json::as_f32).unwrap_or(0.15) * 0.25).max(0.02);
+                    let major = item.get("inner_radius").and_then(Json::as_f32).unwrap_or(0.5).max(minor + 0.05);
+                    let major_seg = item.get("rings").and_then(Json::as_usize).unwrap_or(36).clamp(12, 48) as u32;
+                    let minor_seg = item.get("segments").and_then(Json::as_usize).unwrap_or(12).clamp(6, 16) as u32;
+                    mesh::torus(major, minor, major_seg, minor_seg)
+                }
+                "terrain" => {
+                    let size = item.get("size").and_then(Json::as_f32).unwrap_or(60.0).clamp(4.0, 200.0);
+                    let amp = item.get("terrain_amplitude").and_then(Json::as_f32).unwrap_or(8.0).clamp(0.0, 40.0);
+                    let seed = item.get("seed").and_then(Json::as_f32).unwrap_or(1.0);
+                    let gx = item.get("grid_x").and_then(Json::as_usize).unwrap_or(32).clamp(8, 48);
+                    let gz = item.get("grid_z").and_then(Json::as_usize).unwrap_or(10).clamp(4, 18);
+                    terrain_mesh(size, amp, seed, gx, gz)
+                }
+                _ => continue,
+            };
+
+            let id = scene.add_mesh(mesh);
+            scene.add_instance(
+                Instance::new(id, position)
+                    .with_scale(effective_scale)
+                    .with_rotation(rotation)
+                    .with_material(material),
+            );
+
+            // Solid obstacle blocks for grounded pillars and lantern bases (using true half-extents).
+            match shape {
+                "cylinder" => {
+                    let radius = item.get("size").and_then(Json::as_f32).unwrap_or(0.5);
+                    let half_height = item.get("height").and_then(Json::as_f32).unwrap_or(1.0);
+                    let bottom = position.y - half_height;
+                    if half_height > 0.75 && radius < 1.0 && bottom <= 2.2 {
+                        let r = radius * 0.9;
+                        blocks.push(Block::new(
+                            Vec3::new(position.x, position.y, position.z),
+                            Vec3::new(r, half_height, r),
+                        ));
+                    }
+                }
+                "box" => {
+                    let half = effective_scale.scale(0.5);
+                    let bottom = position.y - half.y;
+                    let top = position.y + half.y;
+                    if bottom <= 0.4 && top > 0.15 && half.x < 1.0 && half.z < 1.0 && half.y < 1.0 {
+                        blocks.push(Block::new(position, half));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let spawn = Vec3::new(0.0, PLAYER_HALF.y, if has_orb_landmark { 6.2 } else { 5.0 });
+        let candidate_pickups = if has_orb_landmark {
+            vec![
+                Vec3::new(0.0, 1.05, 3.8),
+                Vec3::new(-1.45, 1.05, 2.2),
+                Vec3::new(1.45, 1.05, 2.2),
+                Vec3::new(-1.45, 1.05, -0.4),
+                Vec3::new(1.45, 1.05, -0.4),
+                Vec3::new(0.0, 1.35, -1.0),
+                Vec3::new(-5.45, 1.05, 2.2),
+                Vec3::new(5.45, 1.05, 2.2),
+            ]
+        } else {
+            (0..6)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / 6.0;
+                    Vec3::new(a.cos() * 4.5, 1.1, a.sin() * 4.5)
+                })
+                .collect()
+        };
+        let pickups = candidate_pickups
+            .into_iter()
+            .filter(|&p| !blocks.iter().any(|b| b.overlaps(p, Vec3::new(0.25, 0.25, 0.25))))
+            .map(|position| Pickup { position, taken: false })
+            .collect();
+
+        Ok(Self {
+            name: name.to_string(),
+            scene,
+            blocks,
+            pickups,
+            spawn,
+            camera_distance: if has_orb_landmark { 6.8 } else { 7.5 },
+            camera_pitch: if has_orb_landmark { 0.14 } else { 0.34 },
+        })
+    }
+}
+
+fn parse_vec3(value: Option<&Json>, fallback: Vec3) -> Vec3 {
+    let Some(arr) = value.and_then(Json::as_array) else {
+        return fallback;
+    };
+    if arr.len() != 3 {
+        return fallback;
+    }
+    Vec3::new(
+        arr[0].as_f32().unwrap_or(fallback.x),
+        arr[1].as_f32().unwrap_or(fallback.y),
+        arr[2].as_f32().unwrap_or(fallback.z),
+    )
+}
+
+fn euler_deg_to_quat(deg: Vec3) -> [f32; 4] {
+    let (rx, ry, rz) = (
+        deg.x.to_radians() * 0.5,
+        deg.y.to_radians() * 0.5,
+        deg.z.to_radians() * 0.5,
+    );
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    // Intrinsic Z * Y * X matching typical model_io rotation_deg order.
+    [
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    ]
+}
+
+fn parse_material(value: Option<&Json>) -> Material {
+    let Some(obj) = value else {
+        return Material::default();
+    };
+    let albedo = parse_vec3(obj.get("albedo"), Vec3::new(0.72, 0.76, 0.82));
+    let roughness = obj.get("roughness").and_then(Json::as_f32).unwrap_or(0.42);
+    let metallic = obj.get("metallic").and_then(Json::as_f32).unwrap_or(0.0);
+    let emission = obj
+        .get("emission")
+        .and_then(Json::as_array)
+        .map(|a| {
+            let r = a.first().and_then(Json::as_f32).unwrap_or(0.0);
+            let g = a.get(1).and_then(Json::as_f32).unwrap_or(0.0);
+            let b = a.get(2).and_then(Json::as_f32).unwrap_or(0.0);
+            (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0)
+        })
+        .unwrap_or(0.0);
+    Material::new([albedo.x, albedo.y, albedo.z])
+        .with_roughness(roughness)
+        .with_metallic(metallic)
+        .with_emissive(emission)
+}
+
+fn light_for_hour(hour: f32) -> render::Light {
+    let h = hour.rem_euclid(24.0);
+    if (9.0..=15.5).contains(&h) {
+        render::Light {
+            direction: Vec3::new(-0.34, 0.82, 0.46).normalized(),
+            color: [1.0, 0.96, 0.90],
+            intensity: 2.25,
+            ambient: [0.22, 0.27, 0.34],
+            sky_top: [0.18, 0.40, 0.78],
+            sky_bottom: [0.78, 0.86, 0.96],
+            fog: [0.70, 0.80, 0.92],
+            fog_density: 0.00055,
+            shadow_samples: 4,
+        }
+    } else if (5.5..9.0).contains(&h) || (15.5..19.5).contains(&h) {
+        render::Light {
+            direction: Vec3::new(-0.68, 0.36, 0.64).normalized(),
+            color: [1.0, 0.72, 0.44],
+            intensity: 2.1,
+            ambient: [0.20, 0.16, 0.22],
+            sky_top: [0.18, 0.24, 0.50],
+            sky_bottom: [0.95, 0.62, 0.40],
+            fog: [0.85, 0.62, 0.48],
+            fog_density: 0.0008,
+            shadow_samples: 4,
+        }
+    } else {
+        render::Light {
+            direction: Vec3::new(0.32, 0.72, -0.62).normalized(),
+            color: [0.62, 0.76, 1.0],
+            intensity: 1.05,
+            ambient: [0.06, 0.09, 0.18],
+            sky_top: [0.02, 0.04, 0.12],
+            sky_bottom: [0.10, 0.18, 0.34],
+            fog: [0.08, 0.14, 0.26],
+            fog_density: 0.0009,
+            shadow_samples: 4,
+        }
+    }
+}
+
+fn terrain_mesh(size: f32, amp: f32, seed: f32, gx: usize, gz: usize) -> mesh::Mesh {
+    let mut m = mesh::Mesh::new("terrain");
+    let half = size * 0.5;
+    let mut heights = vec![0.0f32; (gx + 1) * (gz + 1)];
+    for iz in 0..=gz {
+        let vz = iz as f32 / gz as f32;
+        let ridge = (vz * std::f32::consts::PI).sin();
+        for ix in 0..=gx {
+            let vx = ix as f32 / gx as f32;
+            let n = (vx * 9.0 + seed * 0.31).sin() * 0.45
+                + (vx * 21.0 - vz * 7.0 + seed * 0.17).cos() * 0.30
+                + (vx * 41.0 + vz * 13.0 + seed * 0.53).sin() * 0.15;
+            heights[iz * (gx + 1) + ix] = (0.45 + 0.55 * n).max(0.0) * amp * ridge;
+        }
+    }
+    let stride = gx + 1;
+    for iz in 0..=gz {
+        let z = -half + size * (iz as f32 / gz as f32);
+        for ix in 0..=gx {
+            let x = -half + size * (ix as f32 / gx as f32);
+            let h = heights[iz * stride + ix];
+            let hl = heights[iz * stride + ix.saturating_sub(1)];
+            let hr = heights[iz * stride + (ix + 1).min(gx)];
+            let hd = heights[iz.saturating_sub(1) * stride + ix];
+            let hu = heights[(iz + 1).min(gz) * stride + ix];
+            let normal = Vec3::new(hl - hr, 2.0 * (size / gx as f32), hd - hu).normalized();
+            m.vertices.push(mesh::Vertex {
+                position: Vec3::new(x, h, z),
+                normal,
+            });
+        }
+    }
+    for iz in 0..gz {
+        for ix in 0..gx {
+            let a = (iz * stride + ix) as u32;
+            let b = a + stride as u32;
+            m.indices.extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
+        }
+    }
+    m
+}
+
 /// A play session keeps its model geometry separate from the editable document.
 /// Only instance positions and collected items change during a frame.
 pub struct ModelViewport {
@@ -625,6 +963,10 @@ pub struct ModelViewport {
     player_start: usize,
     player_count: usize,
     pickups: Vec<Instance>,
+    char_meshes: CharacterMeshes,
+    shadow_disc: usize,
+    camera_distance: f32,
+    camera_pitch: f32,
 }
 
 impl ModelViewport {
@@ -641,6 +983,45 @@ impl ModelViewport {
                 );
             }
         }
+        Self::finish(scene, pickups, game, model, 6.5, 0.38)
+    }
+
+    /// Creates a playable viewport inside a loaded [`RenderWorld`] (e.g. Solstice).
+    pub fn from_render_world(game: &Runtime, model: &ModelDocument, world: &RenderWorld) -> Self {
+        let mut scene = world.scene.clone();
+        let ball = scene.add_mesh(mesh::sphere(0.28, 16, 10));
+        let pickups = world
+            .pickups
+            .iter()
+            .map(|p| {
+                Instance::new(ball, p.position).with_material(
+                    Material::new([0.15, 0.95, 0.85])
+                        .with_roughness(0.15)
+                        .with_metallic(0.6)
+                        .with_emissive(0.9),
+                )
+            })
+            .collect();
+        Self::finish(
+            scene,
+            pickups,
+            game,
+            model,
+            world.camera_distance,
+            world.camera_pitch,
+        )
+    }
+
+    fn finish(
+        mut scene: render::Scene,
+        pickups: Vec<Instance>,
+        game: &Runtime,
+        model: &ModelDocument,
+        camera_distance: f32,
+        camera_pitch: f32,
+    ) -> Self {
+        let char_meshes = CharacterMeshes::register(&mut scene);
+        let shadow_disc = scene.add_mesh(mesh::cylinder(0.5, 0.01, 14));
         let player_start = scene.instances.len();
         if let Some((lo, hi)) = model.bounds() {
             let size = hi.sub(lo);
@@ -663,22 +1044,123 @@ impl ModelViewport {
             scene.add_instance(Instance::new(id, game.position).with_scale(PLAYER_HALF.scale(2.0)));
         }
         let player_count = scene.instances.len() - player_start;
-        Self { scene, player_start, player_count, pickups }
+        Self {
+            scene,
+            player_start,
+            player_count,
+            pickups,
+            char_meshes,
+            shadow_disc,
+            camera_distance,
+            camera_pitch,
+        }
     }
 
+    /// Updates environment lighting live (time-of-day switching in Studio).
+    pub fn set_light_hour(&mut self, hour: f32) {
+        self.scene.light = light_for_hour(hour);
+    }
+
+    /// Renders with the custom Studio model as player.
     pub fn render(&mut self, game: &Runtime, settings: Settings) -> Frame {
+        self.render_actors(
+            game,
+            CharacterKind::Custom,
+            0.0,
+            game.elapsed,
+            &[],
+            settings,
+        )
+    }
+
+    /// Renders the world with an articulated animated player character, AI squad,
+    /// and grounded contact shadow discs during zero-lag real-time playback.
+    pub fn render_actors(
+        &mut self,
+        game: &Runtime,
+        player_character: CharacterKind,
+        player_yaw: f32,
+        anim_time: f32,
+        agents: &[AiAgent],
+        settings: Settings,
+    ) -> Frame {
         self.scene.instances.truncate(self.player_start + self.player_count);
-        for instance in &mut self.scene.instances[self.player_start..] {
-            instance.position = game.position;
+        if player_character == CharacterKind::Custom {
+            for instance in &mut self.scene.instances[self.player_start..] {
+                instance.position = game.position;
+            }
+        } else {
+            // Hide custom model parts below ground without shifting instance slice indices.
+            for instance in &mut self.scene.instances[self.player_start..] {
+                instance.position = Vec3::new(0.0, -500.0, 0.0);
+            }
+            let speed_ratio =
+                (game.velocity.x.hypot(game.velocity.z) / game.config.speed.max(0.1)).clamp(0.0, 1.5);
+            character::emit_character(
+                &mut self.scene,
+                self.char_meshes,
+                player_character,
+                Pose {
+                    position: game.position,
+                    yaw: player_yaw,
+                    time: anim_time,
+                    speed_ratio,
+                    on_ground: game.on_ground,
+                    accent: player_character.accent(),
+                    scale: 1.0,
+                },
+            );
         }
+
+        // Articulated animated AI agents.
+        for agent in agents {
+            character::emit_character(
+                &mut self.scene,
+                self.char_meshes,
+                agent.character,
+                Pose {
+                    position: agent.position,
+                    yaw: agent.yaw,
+                    time: agent.anim_time,
+                    speed_ratio: agent.speed_ratio(),
+                    on_ground: true,
+                    accent: agent.alert.tint(agent.role),
+                    scale: 1.0,
+                },
+            );
+        }
+
+        // Fast analytic contact shadow discs when BVH ray-traced shadows are off (60 FPS path).
+        if !settings.shadows {
+            let shadow_mat = Material::new([0.04, 0.06, 0.09]).with_roughness(1.0);
+            let mut add_shadow = |pos: Vec3, radius: f32| {
+                self.scene.add_instance(
+                    Instance::new(self.shadow_disc, Vec3::new(pos.x, 0.015, pos.z))
+                        .with_scale(Vec3::new(radius, 1.0, radius))
+                        .with_material(shadow_mat),
+                );
+            };
+            add_shadow(game.position, 1.05);
+            for agent in agents {
+                add_shadow(agent.position, 0.95);
+            }
+            for (pickup, _) in game.pickups.iter().zip(&self.pickups) {
+                if !pickup.taken {
+                    add_shadow(pickup.position, 0.52);
+                }
+            }
+        }
+
+        // Remaining collectibles.
         for (pickup, instance) in game.pickups.iter().zip(&self.pickups) {
             if !pickup.taken {
                 self.scene.instances.push(*instance);
             }
         }
+
         let mut camera = game.chase_camera();
-        camera.distance = 6.5;
-        camera.pitch = 0.38;
+        camera.distance = self.camera_distance;
+        camera.pitch = self.camera_pitch;
         render::render(&self.scene, &camera, settings)
     }
 }

@@ -11,7 +11,16 @@ button { cursor:pointer; white-space:nowrap }
 button:hover,button.active { background:var(--hover); color:var(--accent) }
 button:disabled { opacity:.5; cursor:default }
 .primary { background:var(--accent); color:var(--bg); font-weight:650 }
-#quality { border-color:var(--line); color:var(--accent) }
+#quality,#viewportQuality { border-color:var(--line); color:var(--accent) }
+#viewportQuality { padding:3px 8px; margin-left:auto; font-size:12px }
+#viewportQuality[hidden] ~ #saveImage { margin-left:auto }
+#sceneRender { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#0d1015 }
+#scene .overlay { display:flex; align-items:center; gap:8px; background:color-mix(in srgb,var(--panel) 84%,transparent); padding:4px 8px; border-radius:6px; backdrop-filter:blur(4px) }
+#scene .overlay button { border-color:var(--line); padding:3px 8px; font-size:12px }
+#inspector .row { display:flex; gap:4px; flex-wrap:wrap }
+#inspector .row button { flex:1 1 auto; text-align:center; padding:4px 6px; font-size:12px; border-color:var(--line) }
+#inspector .row input, #inspector .row select { flex:1; padding:4px 6px; font-size:12px }
+#inspector small.hint { color:var(--muted); font-size:11px; line-height:1.35 }
 main { display:grid; grid-template-columns:clamp(195px,18vw,290px) minmax(0,1fr) clamp(205px,19vw,300px) }
 aside { min-height:0; background:var(--panel); display:flex; flex-direction:column; border-right:1px solid var(--line); overflow:auto }
 #inspector { border-left:1px solid var(--line); border-right:0; padding:0 12px; gap:6px }
@@ -54,6 +63,12 @@ footer { border-top:1px solid var(--line); font-size:12px; color:var(--muted) }
 dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:10px; width:440px; padding:12px }
 dialog::backdrop { background:#0007 }
 dialog input { width:100% }
+#renderOptions form { display:grid; gap:14px; padding:6px }
+#renderOptions label,#renderPreview form { display:flex; justify-content:space-between; align-items:center }
+#renderOptions select { width:70% }
+#renderOptions form>div { text-align:right }
+#renderPreview { width:min(92vw,1920px) }
+#rendered { display:block; width:100%; max-height:80vh; object-fit:contain }
 #commands { max-height:50vh }
 #starter { margin:8px 12px 0; border:1px solid var(--line); color:var(--accent) }
 #numbers span { display:block; height:22px }
@@ -117,3 +132,101 @@ footer button:hover { color:#fff; background:#ffffff22 }
 #findText { min-width:0; background:var(--bg); border-color:var(--line) }
 #findText:focus { outline:1px solid var(--accent) }
 #findResult { color:var(--muted); font-size:12px }
+
+:root:not(.light) { --bg:#15181e; --panel:#1b2028; --line:#303743; --accent:#78daca; --hover:#263745; --fg:#e1e7ee; --muted:#9aaaba }
+body { grid-template-rows:auto minmax(0,1fr) 25px }
+header { flex-wrap:wrap; min-height:42px; padding:5px 12px; gap:4px }
+header strong { letter-spacing:2px; color:var(--accent) }
+#activity,footer { background:var(--panel); color:var(--muted) }
+footer { border-top:1px solid var(--line) }
+#activity button.active { color:var(--accent); background:var(--hover) }
+#breadcrumb { padding:5px 16px; color:var(--muted); font-size:12px; white-space:pre; overflow:hidden; text-overflow:ellipsis; border-bottom:1px solid var(--line); flex:none }
+#files button { padding:6px 9px; border-radius:5px; color:var(--fg) }
+#files small { color:var(--muted); margin-left:9px; font-size:11px }
+#files button.active { background:var(--hover); color:var(--accent) }
+#tabs .tab.active { box-shadow:inset 0 2px var(--accent); background:var(--bg) }
+#filter,header button { border-radius:6px }
+#filter:focus { outline:1px solid var(--accent) }
+#panes button.active { color:var(--accent); border-bottom:2px solid var(--accent) }
+@media(max-width:950px) {
+  main { grid-template-columns:38px 165px minmax(0,1fr) 170px }
+}
+#project { max-width:420px; margin:auto; background:var(--bg); color:var(--muted); border:1px solid var(--line); font-size:12px; white-space:pre }
+#project:hover { border-color:var(--accent) }
+#code #suggestions { inset:auto; z-index:4; padding:4px; background:var(--panel); border:1px solid var(--line); border-radius:6px; box-shadow:0 8px 22px #0005; width:min(285px,95%); font:13px/24px Consolas,monospace }
+#suggestions div { padding:0 8px; cursor:pointer; overflow:hidden; text-overflow:ellipsis }
+#suggestions div:hover { background:var(--hover) }
+#suggestions [aria-selected=true] { background:color-mix(in srgb,var(--accent) 20%,var(--panel)); color:var(--accent) }
+#suggestions [aria-selected=true]::after { content:"Tab"; float:right; font:11px/24px system-ui }
+
+/* Compact workbench chrome */
+body { grid-template-rows:auto 37px minmax(0,1fr) 25px }
+:root:not(.light) { --bg:#151617; --panel:#1c1e20; --line:#303235; --muted:#abb0b6; --hover:#292e32 }
+header { gap:1px; padding:4px 10px; min-height:38px }
+header strong { font:900 19px/1 system-ui; margin:0 10px 0 2px }
+header button,#menuBar summary { color:var(--muted); font-size:13px; padding:5px 8px }
+#menuBar { display:flex; overflow:visible; flex-wrap:wrap }
+#menuBar summary { cursor:pointer; list-style:none; border-radius:4px }
+#menuBar summary:hover,#menuBar details[open] summary { background:var(--hover); color:var(--fg) }
+#menuBar details>div { position:absolute; background:var(--panel); z-index:50; padding:5px; min-width:190px; border:1px solid var(--line); border-radius:7px; box-shadow:0 10px 24px #0005 }
+#menuBar button { display:block; width:100%; text-align:left; color:var(--fg) }
+#project { max-width:600px; min-width:110px; text-align:left; height:27px; margin:0 auto; padding:0 12px }
+#play { color:var(--accent) }
+#tabs { background:var(--panel); padding:3px 0 0 48px; align-items:stretch; overflow-y:hidden }
+#tabs .tab { border:0; border-radius:8px 8px 0 0; color:var(--muted); padding:0 5px 0 12px }
+#tabs .tab.active { color:var(--fg); box-shadow:none; background:var(--bg) }
+.tab::before { content:attr(data-kind); color:#62b9ee; font:bold 12px Consolas,monospace }
+.tab[data-kind="H"]::before { color:#ca94ff }
+.tab[data-kind="{}"]::before { color:#e0b668 }
+.tab button { padding:4px 7px }
+.tab:not(.active):not(:hover) button:last-child { opacity:0 }
+main.compact { grid-template-columns:48px minmax(0,1fr) clamp(170px,19vw,300px) }
+main.compact > aside:first-of-type { display:none }
+
+:root:not(.light) { --bg:#111315; --panel:#191b1e; --line:#292d32; --accent:#75d9cf; --muted:#a2abb6 }
+#activity, header { background:var(--panel) }
+#activity button { display:grid; place-items:center; color:var(--muted) }
+#activity button:last-child { margin-top:auto }
+#activity svg,header svg { width:23px; height:23px; fill:none; stroke:currentColor; stroke-width:1.55; stroke-linejoin:round; stroke-linecap:round; vertical-align:middle }
+header svg { width:17px; height:17px }
+#activity button:hover { color:var(--fg); background:var(--hover) }
+main.coding #panes, main.coding:not(.showInspector) #inspector { display:none }
+main.coding:not(.showInspector) { grid-template-columns:48px clamp(190px,18vw,290px) minmax(0,1fr) }
+main.coding.compact:not(.showInspector) { grid-template-columns:48px minmax(0,1fr) }
+#breadcrumb { padding:5px 18px; border:0; background:var(--bg); font-size:13px }
+#code #overview { inset:0 16px 0 auto; padding:0; width:112px; cursor:pointer; touch-action:none; z-index:1 }
+#mini { display:block; width:100%; max-height:100%; opacity:.85 }
+#visibleLines { position:absolute; left:0; right:0; background:#8497aa1c; pointer-events:none }
+#overview:hover #visibleLines { background:#8497aa35 }
+#code #editor,#code #syntax { padding-right:132px; font-variant-ligatures:none }
+#code #syntax { clip-path:inset(0 130px 0 0) }
+#code::before { right:130px; background:color-mix(in srgb,var(--fg) 8%,transparent) }
+#fileInfo { white-space:pre; margin-inline:8px }
+footer { font-size:12px; overflow:hidden; white-space:nowrap }
+@media(max-width:900px) {
+  #code #overview,#engine { display:none }
+  #code #editor,#code #syntax { padding-right:10px; clip-path:none }
+  #code::before { right:0 }
+}
+
+/* Keep motion on the controls so the text and caret stay aligned. */
+header svg, #activity svg { shape-rendering:geometricPrecision; pointer-events:none }
+header svg { width:18px; height:18px; stroke-width:1.7 }
+#project svg, #play svg { margin-right:5px; width:16px; height:16px }
+#play svg { stroke-width:2 }
+#activity { overflow-y:auto; scrollbar-width:thin }
+#activity button { flex:none }
+#activity button.active { border-left:0; box-shadow:inset 2px 0 var(--accent) }
+@media (prefers-reduced-motion:no-preference) {
+  button, #tabs .tab, #menuBar summary, #suggestions [role=option] {
+    transition:background-color 120ms ease-out,color 120ms ease-out,border-color 120ms ease-out;
+  }
+  #activity svg, header svg { transition:transform 140ms ease-out; transform-origin:center }
+  #activity button:hover svg { transform:scale(1.06) }
+  #activity button:active svg,header button:active svg { transform:scale(.94) }
+  #menuBar details[open]>div, #findBar, dialog[open] { animation:reveal 115ms ease-out }
+  @keyframes reveal { from { opacity:0; transform:translateY(-3px) } }
+}
+@media (prefers-reduced-motion:reduce) {
+  .tab button, #panes button { transition:none }
+}

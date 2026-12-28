@@ -4,7 +4,7 @@ use neon_core::{
     highlight::{Highlighter, Language},
     mesh::PrimitiveKind,
     process::Job,
-    render::Settings,
+    render::{Quality, Settings},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
@@ -23,6 +23,7 @@ struct Workspace {
     job: Option<Job>,
     build_pending: bool,
     game_building: bool,
+    start_world: Option<String>,
 }
 
 type Editor<'a> = State<'a, Mutex<Workspace>>;
@@ -75,6 +76,7 @@ fn project(state: Editor) -> String {
         ("files", Json::Array(files)),
         ("cli", Json::Bool(ws.cli.is_some())),
         ("light", Json::Bool(ws.light)),
+        ("playWorld", ws.start_world.clone().unwrap_or_default().into()),
         ("tools", Json::Array(tools)),
         (
             "primitives",
@@ -309,7 +311,8 @@ fn viewport_frame(
 }
 
 #[tauri::command]
-fn task(state: Editor, action: String, path: String, extra: bool) -> Result<String, String> {
+fn task(state: Editor, action: String, path: String, quality: String, hour: Option<u8>,
+        use_gpu: bool) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     if action == "stop" {
         ws.build_pending = false;
@@ -336,12 +339,40 @@ fn task(state: Editor, action: String, path: String, extra: bool) -> Result<Stri
             if action == "validate" {
                 ws.start(cli, &["scene", "validate", input, "--json"])
             } else {
-                let quality = if extra { "extra_high" } else { "preview" };
-                ws.start(cli, &["render", input, "--quality", quality, "--json"])
+                if !matches!(quality.as_str(), "preview" | "extra_high" | "ultra") {
+                    return Err("Invalid render quality".into());
+                }
+                let mut args = vec!["render", input, "--quality", quality.as_str(), "--json"];
+                if use_gpu {
+                    args.push("--vulkan");
+                }
+                let time;
+                if let Some(value) = hour {
+                    if value > 23 {
+                        return Err("Hour must be between 0 and 23".into());
+                    }
+                    time = value.to_string();
+                    args.extend(["--time", time.as_str()]);
+                }
+                ws.start(cli, &args)
             }
         }
         _ => Err("Unknown task".into()),
     }
+}
+
+#[tauri::command]
+fn render_image(state: Editor, path: String) -> Result<tauri::ipc::Response, String> {
+    let output = PathBuf::from(path).with_extension("png");
+    let file = state.lock().unwrap().path(output.to_str().ok_or("Invalid image path")?)?;
+    if fs::metadata(&file).map_err(|e| e.to_string())?.len() > 40 * 1024 * 1024 {
+        return Err("Open the full resolution PNG in the project folder".into());
+    }
+    let bytes = fs::read(file).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Invalid rendered PNG".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -460,7 +491,7 @@ fn studio(
 ) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
-    if studio.game.is_some() && !matches!(action.as_str(), "step" | "rate" | "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
+    if studio.game.is_some() && !matches!(action.as_str(), "step" | "rate" | "quality" | "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
         return Err("Stop playback to edit the model".into());
     }
     if matches!(action.as_str(), "play" | "step" | "restart") && studio.script_error.is_some() {
@@ -470,6 +501,17 @@ fn studio(
         "play" => studio.play()?,
         "step" => studio.step_frame()?,
         "rate" if [0.25, 0.5, 1.0].contains(&value) => studio.time_scale = value,
+        "quality" => {
+            if let Some(&quality) = Quality::ALL.get(index) {
+                studio.quality = quality;
+                studio.note(
+                    neon_core::debug::Stream::Ide,
+                    format!("graphics: {}", quality.label()),
+                );
+            } else {
+                return Err("Invalid graphics quality preset".into());
+            }
+        }
         "pause" => studio.pause(),
         "stop" => studio.stop(),
         "restart" => studio.restart(),
@@ -494,6 +536,53 @@ fn studio(
 }
 
 #[tauri::command]
+fn play_world(state: Editor, path: String) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    if path.is_empty() {
+        ws.studio.clear_world();
+    } else {
+        let file = ws.path(&path)?;
+        ws.studio.load_world(&file)?;
+    }
+    ws.studio.play()?;
+    Ok(studio_state(&ws.studio))
+}
+
+#[tauri::command]
+fn studio_world(
+    state: Editor,
+    action: String,
+    seed: u64,
+    biome: String,
+    character: String,
+    role: String,
+    hour: f32,
+) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    match action.as_str() {
+        "character" => {
+            let kind = neon_core::character::CharacterKind::parse(&character)
+                .ok_or("Unknown character")?;
+            ws.studio.set_character(kind);
+        }
+        "add_ai" => {
+            let r = neon_core::ai::AiRole::parse(&role).ok_or("Unknown AI role")?;
+            ws.studio.spawn_ai(r);
+        }
+        "remove_ai" => ws.studio.remove_last_ai(),
+        "generate" => {
+            let b = neon_core::level_gen::Biome::parse(&biome).ok_or("Unknown biome")?;
+            ws.studio.generate_level(seed, b)?;
+        }
+        "save_level" => ws.studio.save_generated_level()?,
+        "lighting" => ws.studio.set_lighting(hour),
+        "auto_smooth" => ws.studio.auto_smooth = !ws.studio.auto_smooth,
+        _ => return Err("Unknown studio world action".into()),
+    }
+    Ok(studio_state(&ws.studio))
+}
+
+#[tauri::command]
 fn import_model(state: Editor, path: String) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     let file = ws.path(&path)?;
@@ -514,6 +603,15 @@ fn studio_state(studio: &Studio) -> String {
         ("selected", Json::number(studio.selected as f64)),
         ("status", studio.status.clone().into()),
         ("rate", Json::number(studio.time_scale as f64)),
+        ("quality", studio.quality.as_str().into()),
+        ("autoSmooth", Json::Bool(studio.auto_smooth)),
+        ("character", studio.character.as_str().into()),
+        ("seed", Json::number(studio.seed as f64)),
+        ("biome", studio.biome.as_str().into()),
+        ("aiCount", Json::number(studio.ai.len() as f64)),
+        ("aiSummary", studio.ai_summary().into()),
+        ("world", studio.world.as_ref().map(|w| w.name.clone()).unwrap_or_default().into()),
+        ("scripted", Json::Bool(studio.script.is_some())),
         ("playing", Json::Bool(studio.is_playing())),
         ("session", Json::Bool(studio.game.is_some())),
         ("text", studio.model.to_json().to_pretty_string().into()),
@@ -534,22 +632,47 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
     studio.advance();
-    let mut settings = Settings::realtime(640, 360);
-    settings.shadows = studio.game.is_none();
-    let mut pixels = studio.render_frame(settings).pixels;
+    let effective_quality = if studio.playing && studio.auto_smooth {
+        Quality::Realtime
+    } else {
+        studio.quality
+    };
+    let settings = Settings::for_viewport(effective_quality);
+    let frame = studio.render_frame(settings);
+    let fps = 1000.0 / studio.last_frame_ms.max(0.5);
+    let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + 384);
+    pixels.extend_from_slice(&(frame.width as u32).to_le_bytes());
+    pixels.extend_from_slice(&(frame.height as u32).to_le_bytes());
+    pixels.extend_from_slice(&frame.pixels);
     if let Some(game) = &studio.game {
         let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
-        let debug = format!("{state}{} · tick {} · {}×\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
-            game.hud(), game.ticks, studio.time_scale,
-            game.position.x, game.position.y, game.position.z,
-            game.velocity.x, game.velocity.y, game.velocity.z,
-            if game.on_ground { "grounded" } else { "airborne" });
+        let mode = if studio.script.is_some() { "built C/C++" } else { "test (no build)" };
+        let debug = format!(
+            "{state}{} · {mode} · {} · {:.0} FPS ({:.0} ms) · {} ({}×{})\nXYZ {:.2} {:.2} {:.2} · {} · {}",
+            game.hud(),
+            studio.character.label(),
+            fps,
+            studio.last_frame_ms,
+            effective_quality.label(),
+            frame.width,
+            frame.height,
+            game.position.x,
+            game.position.y,
+            game.position.z,
+            if game.on_ground { "grounded" } else { "airborne" },
+            studio.ai_summary(),
+        );
         pixels.extend_from_slice(studio.script_error.as_deref().unwrap_or(&debug).as_bytes());
     }
     Ok(tauri::ipc::Response::new(pixels))
 }
 
-pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
+pub fn launch(
+    workspace_project: Project,
+    cli: Option<PathBuf>,
+    light: bool,
+    start_world: Option<String>,
+) -> Result<(), String> {
     let cli = workspace_project.find_cli(cli.as_deref());
     let ws = Workspace {
         studio: Studio::new(&workspace_project),
@@ -563,6 +686,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         job: None,
         build_pending: false,
         game_building: false,
+        start_world,
     };
     tauri::Builder::default()
         .manage(Mutex::new(ws))
@@ -572,6 +696,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             reload_scene,
             save_file,
             save_viewport_png,
+            render_image,
             new_scene,
             highlight,
             edit_scene,
@@ -580,6 +705,8 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             poll,
             mcp,
             studio,
+            play_world,
+            studio_world,
             create_source,
             build_game,
             select_model,
