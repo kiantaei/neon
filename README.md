@@ -179,7 +179,10 @@ shadows, ambient occlusion and bloom, rendered by `neon-core::render`](docs/imag
 Everything in that frame is drawn by this engine: procedural meshes
 (`neon-core::mesh`), Cook-Torrance materials, ray-traced soft shadows and
 ambient occlusion through BVH any-hit queries (`neon-core::raytrace`), a sky
-environment, a tent-filter supersample resolve and a thresholded bloom pass.
+environment, a two-pixel tent supersample resolve, HDR emissive materials and a
+bilinear two-octave bloom pass. The last CI render reported 23,419 triangles at
+1600 × 900 with 6 AO rays in 12.2 s on a stock GitHub runner — an offline-quality
+frame, not a play-mode one.
 CI renders it on every push, so the image in the repository is produced by the
 code, not by a design tool:
 

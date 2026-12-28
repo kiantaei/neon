@@ -67,7 +67,18 @@ cargo run --release -p neon-render --bin neon-showcase -- docs/images/showcase.p
 ```
 
 It prints what it did — resolution, triangle count, AO rays, bloom, milliseconds
-— so a CI log shows the frame was really produced rather than copied.
+— so a CI log shows the frame was really produced rather than copied. The CI run
+that last refreshed `images/showcase.png` reported:
+
+```text
+rendered docs/images/showcase.png (1600x900, 23419 triangles, 6 AO rays, bloom 0.85) in 12215 ms
+```
+
+That is an offline-quality frame on a GitHub `ubuntu-latest` runner (release
+build, thin LTO): 1600 x 900, three supersamples per pixel, six ambient-occlusion
+rays, four shadow rays and two bloom octaves. Play mode is a different budget —
+one supersample, no AO, weaker bloom — and is what the IDE's 640 x 360 preview
+uses.
 
 ## The shared library (and what it is *not*)
 
