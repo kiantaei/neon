@@ -129,6 +129,12 @@ jobs:
           ./target/release/neon-showcase docs/images/showcase.png 1600 900 \
             2>&1 | tee "$RUNNER_TEMP/showcase.log"
           ls -l docs/images/showcase.png
+          {
+            echo "### Showcase sample"
+            echo '```'
+            cat "$RUNNER_TEMP/showcase.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           file docs/images/showcase.png || true
 
       - name: Upload the showcase sample
@@ -154,7 +160,10 @@ jobs:
             echo "showcase unchanged"
             exit 0
           fi
-          git commit -m "showcase: refresh the engine-rendered sample [skip ci]"
+          # The renderer's own report goes into the commit message, so the frame
+          # time and triangle count are auditable from git log alone.
+          git commit -m "showcase: refresh the engine-rendered sample [skip ci]" \
+            -m "$(cat "$RUNNER_TEMP/showcase.log")"
           git push
 
       - name: MCP server self-test

@@ -37,12 +37,12 @@ pub fn showcase_scene() -> Scene {
     scene.light = Light {
         direction: Vec3::new(-0.48, 0.60, 0.40).normalized(),
         color: [1.0, 0.90, 0.76],
-        intensity: 3.1,
+        intensity: 3.2,
         ambient: [0.05, 0.07, 0.11],
         sky_top: [0.03, 0.07, 0.16],
         sky_bottom: [0.13, 0.19, 0.29],
         fog: [0.06, 0.08, 0.12],
-        fog_density: 0.0045,
+        fog_density: 0.0065,
         shadow_samples: 6,
     };
 
@@ -54,22 +54,47 @@ pub fn showcase_scene() -> Scene {
     let cylinder = scene.add_mesh(mesh::cylinder(0.42, 1.6, 32));
     let plinth = scene.add_mesh(mesh::box_mesh());
 
-    // Floor: matte, slightly cool, so the coloured spheres read against it.
+    // Floor: dark, faintly glossy, so the spheres sit in a pool of light.
     scene.add_instance(
         Instance::new(floor, Vec3::new(0.0, 0.0, 0.0))
-            .with_material(Material::new([0.14, 0.15, 0.18]).with_roughness(0.50)),
+            .with_material(Material::new([0.09, 0.10, 0.12]).with_roughness(0.34)),
     );
 
-    // Stepped plinths under the two front rows.
+    // Back wall: a dark canvas for the neon backdrop.
     scene.add_instance(
-        Instance::new(plinth, Vec3::new(0.0, 0.15, -0.2))
-            .with_scale(Vec3::new(9.0, 0.3, 5.2))
-            .with_material(Material::new([0.26, 0.28, 0.32]).with_roughness(0.55)),
+        Instance::new(plinth, Vec3::new(0.0, 4.0, -7.2))
+            .with_scale(Vec3::new(26.0, 8.0, 0.3))
+            .with_material(Material::new([0.05, 0.06, 0.08]).with_roughness(0.7)),
+    );
+
+    // Stepped stage: a wide lower slab and a narrower upper one.
+    scene.add_instance(
+        Instance::new(plinth, Vec3::new(0.0, 0.14, -0.4))
+            .with_scale(Vec3::new(9.4, 0.28, 5.6))
+            .with_material(Material::new([0.17, 0.18, 0.21]).with_roughness(0.42)),
     );
     scene.add_instance(
-        Instance::new(plinth, Vec3::new(0.0, 0.45, -2.6))
-            .with_scale(Vec3::new(7.0, 0.3, 2.4))
-            .with_material(Material::new([0.20, 0.22, 0.27]).with_roughness(0.50)),
+        Instance::new(plinth, Vec3::new(0.0, 0.42, -2.8))
+            .with_scale(Vec3::new(7.6, 0.28, 2.6))
+            .with_material(Material::new([0.13, 0.14, 0.17]).with_roughness(0.38)),
+    );
+
+    // Two vertical neon tubes on the wall, and a thin strip along the stage edge.
+    for (x, color) in [(-4.6, [0.15, 0.95, 1.0]), (4.6, [1.0, 0.25, 0.75])] {
+        scene.add_instance(
+            Instance::new(cube, Vec3::new(x, 2.6, -6.9))
+                .with_scale(Vec3::new(0.12, 4.2, 0.12))
+                .with_material(Material::new(color).with_roughness(0.25).with_emissive(16.0)),
+        );
+    }
+    scene.add_instance(
+        Instance::new(cube, Vec3::new(0.0, 0.28, 2.34))
+            .with_scale(Vec3::new(9.4, 0.05, 0.05))
+            .with_material(
+                Material::new([0.35, 0.85, 1.0])
+                    .with_roughness(0.3)
+                    .with_emissive(10.0),
+            ),
     );
 
     // A roughness ladder of painted spheres: the highlight narrows to a point.
@@ -83,7 +108,7 @@ pub fn showcase_scene() -> Scene {
     for (index, color) in palette.iter().enumerate() {
         let roughness = 0.08 + index as f32 * 0.16;
         scene.add_instance(
-            Instance::new(sphere, Vec3::new(-3.4 + index as f32 * 1.45, 0.9, 0.6))
+            Instance::new(sphere, Vec3::new(-3.4 + index as f32 * 1.45, 0.88, 0.7))
                 .with_material(Material::new(*color).with_roughness(roughness)),
         );
     }
@@ -92,7 +117,7 @@ pub fn showcase_scene() -> Scene {
     for (index, roughness) in [0.10, 0.22, 0.34].iter().enumerate() {
         let color = if index < 2 { [1.0, 0.76, 0.30] } else { [0.95, 0.52, 0.34] };
         scene.add_instance(
-            Instance::new(sphere, Vec3::new(-2.2 + index as f32 * 1.6, 0.9, -1.9))
+            Instance::new(sphere, Vec3::new(-2.4 + index as f32 * 1.9, 0.88, -1.7))
                 .with_material(
                     Material::new(color)
                         .with_roughness(*roughness)
@@ -101,45 +126,29 @@ pub fn showcase_scene() -> Scene {
         );
     }
 
-    // Chrome cylinder, teal metal torus.
+    // Chrome cylinder on the left, teal metal torus standing on the right.
     scene.add_instance(
-        Instance::new(cylinder, Vec3::new(3.1, 1.1, -0.4)).with_material(
-            Material::new([0.86, 0.88, 0.92])
-                .with_roughness(0.12)
+        Instance::new(cylinder, Vec3::new(-4.1, 1.0, -1.5)).with_material(
+            Material::new([0.92, 0.94, 0.97])
+                .with_roughness(0.08)
                 .with_metallic(1.0),
         ),
     );
     scene.add_instance(
-        Instance::new(torus, Vec3::new(-1.6, 1.5, -3.4))
-            .with_rotation([0.42, 0.0, 0.0, 0.91])
-            .with_scale(Vec3::new(1.0, 1.0, 1.0))
+        Instance::new(torus, Vec3::new(3.3, 1.75, -2.4))
+            .with_rotation([0.0, 0.42, 0.0, 0.9])
             .with_material(
                 Material::new([0.10, 0.82, 0.78])
-                    .with_roughness(0.18)
-                    .with_metallic(0.9),
+                    .with_roughness(0.16)
+                    .with_metallic(0.95),
             ),
     );
 
-    // Neon strips: emissive far above the bloom threshold, so they glare and
-    // light the haze behind the plinth.
-    for (x, color) in [(-2.6, [0.15, 0.95, 1.0]), (2.6, [1.0, 0.25, 0.75])] {
-        scene.add_instance(
-            Instance::new(cube, Vec3::new(x, 1.05, -5.3))
-                .with_scale(Vec3::new(4.4, 0.16, 0.10))
-                .with_material(Material::new(color).with_roughness(0.25).with_emissive(14.0)),
-        );
-        scene.add_instance(
-            Instance::new(cube, Vec3::new(x * 1.28, 0.34, -5.3))
-                .with_scale(Vec3::new(0.10, 0.68, 0.10))
-                .with_material(Material::new(color).with_roughness(0.25).with_emissive(9.0)),
-        );
-    }
-
-    // Floating glow orbs above the plinth.
+    // Floating glow orbs: emissive HDR, so they bloom into the haze.
     for (index, (x, y, z)) in [
-        (-2.9, 2.3, -1.2),
-        (0.4, 2.7, -2.6),
-        (3.0, 2.1, -1.6),
+        (-2.4, 2.5, -0.6),
+        (0.6, 2.9, -1.4),
+        (2.2, 2.2, -0.2),
     ]
     .iter()
     .enumerate()
@@ -147,7 +156,7 @@ pub fn showcase_scene() -> Scene {
         let color = if index == 1 { [1.0, 0.62, 0.22] } else { [0.25, 0.9, 1.0] };
         scene.add_instance(
             Instance::new(small_sphere, Vec3::new(*x, *y, *z))
-                .with_material(Material::new(color).with_roughness(0.2).with_emissive(11.0)),
+                .with_material(Material::new(color).with_roughness(0.2).with_emissive(12.0)),
         );
     }
 
