@@ -7,9 +7,10 @@
 // ray-traced soft shadows from directional, point and sphere lights, mirror
 // style reflection bounces, a procedural sky with a sun disk, exponential fog
 // and ACES/Reinhard tonemapping. Rows are distributed over worker threads.
-// No GPU is used; the telemetry reports the GPU probe status honestly.
+// The Vulkan compute path shares scene preparation and sky data.
 // =============================================================================
 #include "render/renderer.h"
+#include "render/daylight.h"
 #include "render/vulkan_backend.h"
 #include <bit>
 #include <cstring>
@@ -179,6 +180,7 @@ struct Renderer::Impl {
     std::vector<Light> lights;
     Camera camera;
     RenderSettings settings;
+    Daylight daylight;
     usize mesh_count = 0;
     Counters counters;
 
@@ -395,6 +397,7 @@ struct Renderer::Impl {
             // Below the horizon: ground colour fading into the horizon haze.
             return vlerp(s.sky_horizon * 0.6f, s.ground_color, clamp01(-d.y * 3.0f));
         }
+        if (!daylight.sky.empty()) return daylight.sample(d);
         const Vec3 base = vlerp(s.sky_horizon, s.sky_zenith, std::pow(clamp01(d.y), 0.6f));
         Vec3 result = base;
         if (disk_visible && s.sun_disk_enabled) {
@@ -594,6 +597,7 @@ Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() = default;
 
 void Renderer::prepare(const RenderScene& scene) {
+    telemetry_ = {};
     Impl& im = *impl_;
     im.tris.clear();
     im.materials = scene.materials;
@@ -601,6 +605,7 @@ void Renderer::prepare(const RenderScene& scene) {
     im.lights = scene.lights;
     im.camera = scene.camera;
     im.settings = scene.settings;
+    im.daylight.prepare(im.settings, im.lights);
     im.mesh_count = scene.meshes.size();
     for (usize m = 0; m < scene.meshes.size(); ++m) {
         const Mesh& mesh = scene.meshes[m];
@@ -642,8 +647,13 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
     prepare(scene);
     const auto& im = *impl_;
     const auto& s = im.settings;
-    if (!s.width || !s.height || s.width > 8192 || s.height > 8192 || im.nodes.empty())
-        throw std::invalid_argument("Vulkan requires geometry and dimensions from 1 to 8192");
+    if (!s.width || !s.height || s.width > 8192 || s.height > 8192)
+        throw std::invalid_argument("Vulkan requires dimensions from 1 to 8192");
+    if (im.nodes.empty()) {
+        auto sky = render(scene);
+        telemetry_.gpu_backend_status = "CPU sky render: scene has no geometry";
+        return sky;
+    }
     Framebuffer frame{s.width, s.height};
     frame.pixels.resize(static_cast<usize>(s.width)*s.height*4);
     std::vector<math::Vec4> data;
@@ -668,7 +678,11 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         textures.push_back({pack_texture(material.base_map), pack_texture(material.normal_map),
                             pack_texture(material.emission_map)});
     }
-    // Environment record immediately before the two-vector light records.
+    // Two environment records precede the lights. Keep push constants within 128 bytes.
+    const auto skyStart = static_cast<u32>(data.size());
+    data.insert(data.end(), im.daylight.sky.begin(), im.daylight.sky.end());
+    data.emplace_back(std::bit_cast<float>(im.daylight.sky.empty() ? 0u : skyStart),
+                      float(Daylight::width), float(Daylight::height), s.indirect_diffuse ? 1.f : 0.f);
     append(s.ground_color, static_cast<float>(std::min(s.max_bounces, 8u)));
     for (const auto& light : im.lights) {
         const bool point = light.type != LightType::Directional;

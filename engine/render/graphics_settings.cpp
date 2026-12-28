@@ -1,4 +1,5 @@
 #include "render/graphics_settings.h"
+#include "render/render_types.h"
 
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@ const char* graphics_preset_name(GraphicsQualityPreset p) {
         case GraphicsQualityPreset::High: return "High";
         case GraphicsQualityPreset::VeryHigh: return "Very High";
         case GraphicsQualityPreset::ExtraHigh: return "Extra High";
+        case GraphicsQualityPreset::Ultra: return "Ultra";
         case GraphicsQualityPreset::Custom: return "Custom";
     }
     return "Extra High";
@@ -31,8 +33,9 @@ GraphicsQualityPreset parse_graphics_preset(const std::string& name, bool* ok) {
     if (s == "low" || s == "0") r = GraphicsQualityPreset::Low;
     else if (s == "medium" || s == "med" || s == "1") r = GraphicsQualityPreset::Medium;
     else if (s == "high" || s == "2") r = GraphicsQualityPreset::High;
-    else if (s == "veryhigh" || s == "ultra" || s == "3") r = GraphicsQualityPreset::VeryHigh;
+    else if (s == "veryhigh" || s == "3") r = GraphicsQualityPreset::VeryHigh;
     else if (s == "extrahigh" || s == "extra" || s == "4") r = GraphicsQualityPreset::ExtraHigh;
+    else if (s == "ultra" || s == "6") r = GraphicsQualityPreset::Ultra;
     else found = false;
     if (ok) *ok = found;
     return r;
@@ -40,7 +43,31 @@ GraphicsQualityPreset parse_graphics_preset(const std::string& name, bool* ok) {
 
 std::vector<std::pair<std::string, std::string>> graphics_preset_options() {
     return {{"low", "Low"}, {"medium", "Medium"}, {"high", "High"},
-            {"very_high", "Very High"}, {"extra_high", "Extra High"}};
+            {"very_high", "Very High"}, {"extra_high", "Extra High"}, {"ultra", "Ultra"}};
+}
+
+void GraphicsSettings::apply_to(RenderSettings& settings) const {
+    if (preset == GraphicsQualityPreset::Custom) return;
+    settings.width = resolution_x;
+    settings.height = resolution_y;
+    settings.soft_shadows_enabled = soft_shadows;
+    settings.ray_traced_shadows = true;
+    settings.indirect_diffuse = preset == GraphicsQualityPreset::ExtraHigh ||
+                                preset == GraphicsQualityPreset::Ultra;
+    settings.shadow_rays_per_light = settings.indirect_diffuse ? 4 : 1;
+    switch (preset) {
+        case GraphicsQualityPreset::Low: settings.samples_per_pixel = 1; break;
+        case GraphicsQualityPreset::Medium: settings.samples_per_pixel = 2; break;
+        case GraphicsQualityPreset::High: settings.samples_per_pixel = 4; break;
+        case GraphicsQualityPreset::VeryHigh: settings.samples_per_pixel = 8; break;
+        case GraphicsQualityPreset::ExtraHigh: settings.samples_per_pixel = 16; break;
+        case GraphicsQualityPreset::Ultra:
+            settings.samples_per_pixel = 32;
+            settings.max_bounces = 8;
+            settings.tonemap = TonemapOperator::Aces;
+            break;
+        case GraphicsQualityPreset::Custom: break;
+    }
 }
 
 std::string GraphicsSettings::preset_name() const {
@@ -238,9 +265,10 @@ GraphicsSettings GraphicsSettings::for_preset(GraphicsQualityPreset p) {
             s.sky_clouds = true;
             break;
         }
+        case GraphicsQualityPreset::Ultra:
         case GraphicsQualityPreset::ExtraHigh:
         default: {
-            s.preset = GraphicsQualityPreset::ExtraHigh;
+            s.preset = p == GraphicsQualityPreset::Ultra ? p : GraphicsQualityPreset::ExtraHigh;
             s.texture_quality = "extra_high";
             s.texture_resolution = 2048;
             s.anisotropic_filtering = 16.0f;

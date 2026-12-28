@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <algorithm>
 
 namespace neon::render {
 namespace {
@@ -68,11 +69,16 @@ void save_cache(const files::path& path, VkDevice device, VkPipelineCache cache)
     if (!output || error) files::remove(temporary, error);
 }
 
-struct Context {
+struct Instance {
     VkInstance instance{};
+    ~Instance() { if (instance) vkDestroyInstance(instance, nullptr); }
+};
+
+struct Context {
     VkDevice device{};
     VkBuffer buffers[2]{};
     VkDeviceMemory memory[2]{};
+    bool coherent[2]{};
     VkDescriptorSetLayout bindings{};
     VkDescriptorPool pool{};
     VkShaderModule shader{};
@@ -96,7 +102,6 @@ struct Context {
             }
             vkDestroyDevice(device, nullptr);
         }
-        if (instance) vkDestroyInstance(instance, nullptr);
     }
 
     void allocate(int index, VkDeviceSize size, const VkPhysicalDeviceMemoryProperties& properties) {
@@ -106,25 +111,45 @@ struct Context {
         check(vkCreateBuffer(device, &info, nullptr, &buffers[index]), "buffer creation");
         VkMemoryRequirements requirements{};
         vkGetBufferMemoryRequirements(device, buffers[index], &requirements);
-        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
-            if (!(requirements.memoryTypeBits & (1u << i)) ||
-                (properties.memoryTypes[i].propertyFlags & flags) != flags) continue;
-            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            allocation.allocationSize = requirements.size;
-            allocation.memoryTypeIndex = i;
-            check(vkAllocateMemory(device, &allocation, nullptr, &memory[index]), "memory allocation");
-            check(vkBindBufferMemory(device, buffers[index], memory[index], 0), "buffer binding");
-            return;
+        for (bool preferCoherent : {true, false}) {
+            for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
+                const auto flags = properties.memoryTypes[i].propertyFlags;
+                const bool isCoherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                if (!(requirements.memoryTypeBits & (1u << i)) ||
+                    !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || isCoherent != preferCoherent) continue;
+                VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                allocation.allocationSize = requirements.size;
+                allocation.memoryTypeIndex = i;
+                VkDeviceMemory block{};
+                const auto result = vkAllocateMemory(device, &allocation, nullptr, &block);
+                if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) continue;
+                check(result, "memory allocation");
+                memory[index] = block;
+                coherent[index] = isCoherent;
+                check(vkBindBufferMemory(device, buffers[index], block, 0), "buffer binding");
+                return;
+            }
         }
-        throw std::runtime_error("Vulkan requires host-visible coherent storage buffers");
+        throw std::runtime_error("No suitable host-visible Vulkan memory available");
+    }
+
+    void sync(int index, bool upload) {
+        if (coherent[index]) return;
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = memory[index];
+        range.size = VK_WHOLE_SIZE;
+        if (upload) check(vkFlushMappedMemoryRanges(device, 1, &range), "scene flush");
+        else check(vkInvalidateMappedMemoryRanges(device, 1, &range), "image invalidate");
     }
 };
-}
 
-void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& camera,
-                     Framebuffer& frame, std::string& device_name) {
-    Context ctx;
+struct Adapter {
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties properties;
+    u32 family;
+};
+
+std::vector<Adapter> adapters(Instance& ctx, const VkDeviceSize* sizes, const Framebuffer& frame) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "NEON";
     app.apiVersion = VK_API_VERSION_1_1;
@@ -135,10 +160,7 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
     check(vkEnumeratePhysicalDevices(ctx.instance, &count, nullptr), "GPU enumeration");
     std::vector<VkPhysicalDevice> devices(count);
     check(vkEnumeratePhysicalDevices(ctx.instance, &count, devices.data()), "GPU enumeration");
-    VkPhysicalDevice selected{};
-    VkPhysicalDeviceProperties properties{};
-    u32 family = 0;
-    const VkDeviceSize sizes[] = {scene.size()*sizeof(math::Vec4), frame.pixels.size()};
+    std::vector<Adapter> available;
     for (auto gpu : devices) {
         VkPhysicalDeviceProperties candidate{};
         vkGetPhysicalDeviceProperties(gpu, &candidate);
@@ -153,15 +175,20 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &queues, families.data());
         for (u32 i = 0; i < queues; ++i) {
             if (!families[i].queueCount || !(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
-            selected = gpu;
-            properties = candidate;
-            family = i;
+            available.push_back({gpu,candidate,i});
             break;
         }
-        if (selected && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) break;
     }
-    if (!selected) throw std::runtime_error("No Vulkan 1.1 compute GPU found");
-    device_name = properties.deviceName;
+    std::stable_partition(available.begin(), available.end(), [](const Adapter& a) {
+        return a.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    });
+    return available;
+}
+
+void render_on(const Adapter& adapter, const VkDeviceSize* sizes, const std::vector<math::Vec4>& scene,
+               const VulkanCamera& camera, Framebuffer& frame) {
+    Context ctx;
+    const auto& [selected, properties, family] = adapter;
     const float priority = 1;
     VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queueInfo.queueFamilyIndex = family;
@@ -182,8 +209,9 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     void* mapped{};
-    check(vkMapMemory(ctx.device, ctx.memory[0], 0, sizes[0], 0, &mapped), "scene mapping");
+    check(vkMapMemory(ctx.device, ctx.memory[0], 0, VK_WHOLE_SIZE, 0, &mapped), "scene mapping");
     std::memcpy(mapped, scene.data(), sizes[0]);
+    ctx.sync(0,true);
     vkUnmapMemory(ctx.device, ctx.memory[0]);
     VkDescriptorSetLayoutCreateInfo bindingInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     bindingInfo.bindingCount = 2;
@@ -226,6 +254,7 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
     check(vkCreatePipelineLayout(ctx.device, &layout, nullptr, &ctx.layout), "pipeline layout");
     VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     pipeline.layout = ctx.layout;
+    pipeline.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
     pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     pipeline.stage.module = ctx.shader;
@@ -244,32 +273,75 @@ void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& c
     save_cache(path, ctx.device, ctx.cache);
     VkCommandPoolCreateInfo commands{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     commands.queueFamilyIndex = family;
+    commands.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     check(vkCreateCommandPool(ctx.device, &commands, nullptr, &ctx.commands), "command pool");
     VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     allocation.commandPool = ctx.commands;
     allocation.commandBufferCount = 1;
     VkCommandBuffer cmd{};
     check(vkAllocateCommandBuffers(ctx.device, &allocation, &cmd), "command buffer");
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    check(vkBeginCommandBuffer(cmd, &begin), "command recording");
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.layout, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cmd, ctx.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(camera), &camera);
-    vkCmdDispatch(cmd, (frame.width+7)/8, (frame.height+7)/8, 1);
-    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &barrier, 0, nullptr, 0, nullptr);
-    check(vkEndCommandBuffer(cmd), "command completion");
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
-    check(vkQueueSubmit(queue, 1, &submit, nullptr), "GPU submission");
-    check(vkQueueWaitIdle(queue), "GPU completion");
-    check(vkMapMemory(ctx.device, ctx.memory[1], 0, sizes[1], 0, &mapped), "image mapping");
-    std::memcpy(frame.pixels.data(), mapped, sizes[1]);
+    // Bound each submission on slower adapters. DispatchBase keeps coordinates global.
+    const u32 rows = (frame.height+7)/8;
+    const u32 columns = (frame.width+7)/8;
+    const u32 groupBudget = std::max(1u, 1024u/static_cast<u32>(camera.horizon.w));
+    const u32 tileWidth = std::min(columns,groupBudget);
+    const u32 tileHeight = groupBudget/tileWidth;
+    auto submit = [&](const VulkanCamera& pass, u32 x, u32 y, u32 width, u32 height, bool resolve) {
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        check(vkBeginCommandBuffer(cmd, &begin), "command recording");
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, ctx.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pass), &pass);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        if (resolve) {
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        }
+        vkCmdDispatchBase(cmd, x, y, 0, width, height, 1);
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        check(vkEndCommandBuffer(cmd), "command completion");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        check(vkQueueSubmit(queue, 1, &submit, nullptr), "GPU submission");
+        check(vkQueueWaitIdle(queue), "GPU completion");
+    };
+    for (u32 y=0; y<rows; y+=tileHeight)
+        for (u32 x=0; x<columns; x+=tileWidth)
+            submit(camera,x,y,std::min(tileWidth,columns-x),std::min(tileHeight,rows-y),false);
+    if (sizes[1] > frame.pixels.size()) {
+        VulkanCamera filter = camera;
+        filter.horizon.w = 0; // Zero sample count selects the diffuse resolve pass.
+        submit(filter,0,0,columns,rows,true);
+    }
+    check(vkMapMemory(ctx.device, ctx.memory[1], 0, VK_WHOLE_SIZE, 0, &mapped), "image mapping");
+    ctx.sync(1,false);
+    std::memcpy(frame.pixels.data(), mapped, frame.pixels.size());
     vkUnmapMemory(ctx.device, ctx.memory[1]);
+}
+}
+
+void dispatch_vulkan(const std::vector<math::Vec4>& scene, const VulkanCamera& camera,
+                     Framebuffer& frame, std::string& device_name) {
+    Instance instance;
+    const bool filter = scene.at(camera.dimensions[2]-2*camera.dimensions[3]-2).w > 0;
+    // One RGBA8 output and six packed lighting/geometry words for the resolve pass.
+    const VkDeviceSize sizes[] = {scene.size()*sizeof(math::Vec4), frame.pixels.size()*(filter ? 7u : 1u)};
+    std::string failures;
+    for (const auto& adapter : adapters(instance,sizes,frame)) {
+        try {
+            render_on(adapter,sizes,scene,camera,frame);
+            device_name = adapter.properties.deviceName;
+            return;
+        } catch (const std::runtime_error& error) {
+            failures += std::string(adapter.properties.deviceName) + ": " + error.what() + " ";
+        }
+    }
+    throw std::runtime_error(failures.empty() ? "No compatible Vulkan 1.1 compute GPU" : failures);
 }
 }
 #else

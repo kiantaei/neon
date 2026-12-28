@@ -54,6 +54,12 @@ footer { border-top:1px solid var(--line); font-size:12px; color:var(--muted) }
 dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:10px; width:440px; padding:12px }
 dialog::backdrop { background:#0007 }
 dialog input { width:100% }
+#renderOptions form { display:grid; gap:14px; padding:6px }
+#renderOptions label,#renderPreview form { display:flex; justify-content:space-between; align-items:center }
+#renderOptions select { width:70% }
+#renderOptions form>div { text-align:right }
+#renderPreview { width:min(92vw,1920px) }
+#rendered { display:block; width:100%; max-height:80vh; object-fit:contain }
 #commands { max-height:50vh }
 #starter { margin:8px 12px 0; border:1px solid var(--line); color:var(--accent) }
 #numbers span { display:block; height:22px }
