@@ -45,7 +45,8 @@ pub struct Material {
     pub roughness: f32,
     /// Metallic hint in `0..=1`; boosts specular and tinting.
     pub metallic: f32,
-    /// Self illumination in `0..=1`.
+    /// Self illumination. Values above `1` are HDR emitters: they stay above
+    /// the bloom threshold and glare onto their neighbours.
     pub emissive: f32,
 }
 
@@ -83,7 +84,9 @@ impl Material {
 
     /// Builder: sets the emissive strength.
     pub fn with_emissive(mut self, emissive: f32) -> Self {
-        self.emissive = emissive.clamp(0.0, 1.0);
+        // Not clamped to 1: emissive strength is an HDR quantity, and clipping it
+        // here would silently disable the bloom pass for neon materials.
+        self.emissive = emissive.clamp(0.0, 64.0);
         self
     }
 }
@@ -416,7 +419,6 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         up,
                         forward,
                         light,
-                        exposure: settings.exposure,
                         shadows,
                         sampling,
                         ambient_occlusion: settings.ambient_occlusion.min(16),
@@ -795,7 +797,6 @@ struct Band {
     up: Vec3,
     forward: Vec3,
     light: Light,
-    exposure: f32,
     shadows: bool,
     sampling: usize,
     ambient_occlusion: u32,
