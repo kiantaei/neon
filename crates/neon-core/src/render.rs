@@ -14,8 +14,9 @@
 //!    environment, with ray-traced soft shadows and ambient occlusion from the
 //!    bounding volume hierarchies in [`crate::raytrace`], so hidden surfaces
 //!    cost no lighting work,
-//! 5. bands are concatenated, supersample-resolved, tone mapped (ACES) and
-//!    gamma encoded into RGBA8 ready for the GPU canvas or a PNG capture.
+//! 5. bands are concatenated into a linear HDR image, supersample-resolved with
+//!    a tent filter, given a thresholded bloom glare pass, then tone mapped
+//!    (ACES) and gamma encoded into RGBA8 for the GPU canvas or a PNG capture.
 //!
 //! "GPU and CPU together" in practice: the CPU does geometry, shading and
 //! shadows (this module), the GPU does what it is good at — pixel compositing,
@@ -232,6 +233,8 @@ pub struct Settings {
     pub exposure: f32,
     /// Ambient-occlusion rays per shaded sample; `0` turns it off.
     pub ambient_occlusion: u32,
+    /// Strength of the bloom glare pass over the HDR image; `0` turns it off.
+    pub bloom: f32,
 }
 
 impl Default for Settings {
@@ -244,6 +247,7 @@ impl Default for Settings {
             shadows: true,
             exposure: 0.7,
             ambient_occlusion: 4,
+            bloom: 0.6,
         }
     }
 }
@@ -259,6 +263,7 @@ impl Settings {
             shadows: true,
             exposure: 0.7,
             ambient_occlusion: 3,
+            bloom: 0.7,
         }
     }
 
@@ -273,6 +278,7 @@ impl Settings {
             shadows: true,
             exposure: 0.7,
             ambient_occlusion: 0,
+            bloom: 0.45,
         }
     }
 }
@@ -392,7 +398,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
         .then(|| Occluders::new(&scene.instances, &scene.meshes));
     let bands = split_rows(render_height, threads);
 
-    let mut band_pixels: Vec<Vec<u8>> = Vec::with_capacity(bands.len());
+    let mut band_pixels: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bands.len());
         for &(row_start, row_end) in &bands {
@@ -428,19 +434,25 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
         }
     });
 
-    let mut resolved = Vec::with_capacity(render_width * render_height * 4);
+    let mut resolved = Vec::with_capacity(render_width * render_height * 3);
     for band in &band_pixels {
         resolved.extend_from_slice(band);
     }
-    if resolved.len() < render_width * render_height * 4 {
-        resolved.resize(render_width * render_height * 4, 0);
+    if resolved.len() < render_width * render_height * 3 {
+        resolved.resize(render_width * render_height * 3, 0.0);
     }
 
-    let pixels = if sampling == 1 {
+    let linear = if sampling == 1 {
         resolved
     } else {
-        downsample(&resolved, render_width, render_height, sampling, width, height)
+        resolve_tent(&resolved, render_width, render_height, sampling, width, height)
     };
+    let linear = if settings.bloom > 0.0 {
+        bloom(&linear, width, height, settings.bloom)
+    } else {
+        linear
+    };
+    let pixels = tonemap_frame(&linear, width, height, settings.exposure);
 
     Frame {
         width,
@@ -565,15 +577,192 @@ pub fn tonemap(color: [f32; 3], exposure: f32) -> [u8; 4] {
     out
 }
 
-/// The sky colour for a vertical position in `0..=1` (0 = top row).
-pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
+/// Linear HDR sky for a vertical position in `0..=1` (0 = top row).
+pub fn sky_linear(light: &Light, vertical: f32) -> [f32; 3] {
     let t = vertical.clamp(0.0, 1.0);
-    let color = [
+    [
         light.sky_top[0] * (1.0 - t) + light.sky_bottom[0] * t,
         light.sky_top[1] * (1.0 - t) + light.sky_bottom[1] * t,
         light.sky_top[2] * (1.0 - t) + light.sky_bottom[2] * t,
-    ];
-    tonemap(color, exposure)
+    ]
+}
+
+/// The sky colour for a vertical position in `0..=1`, tone mapped and encoded.
+pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
+    tonemap(sky_linear(light, vertical), exposure)
+}
+
+/// Tone maps a whole linear image and encodes it to RGBA8.
+fn tonemap_frame(linear: &[f32], width: usize, height: usize, exposure: f32) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    for index in 0..width * height {
+        let source = index * 3;
+        if source + 2 >= linear.len() {
+            break;
+        }
+        let encoded = tonemap(
+            [linear[source], linear[source + 1], linear[source + 2]],
+            exposure,
+        );
+        let target = index * 4;
+        pixels[target..target + 4].copy_from_slice(&encoded);
+    }
+    pixels
+}
+
+/// Resolves supersampled samples with a separable tent filter.
+///
+/// A box filter (the obvious `average the block`) aliases on high-contrast
+/// edges; the tent weights neighbouring samples by distance, which is what
+/// keeps a lit cube's silhouette smooth instead of stepped.
+fn resolve_tent(
+    source: &[f32],
+    render_width: usize,
+    render_height: usize,
+    sampling: usize,
+    width: usize,
+    height: usize,
+) -> Vec<f32> {
+    let mut weights = vec![0.0f32; sampling];
+    let centre = (sampling as f32 - 1.0) * 0.5;
+    let mut total = 0.0f32;
+    for (index, weight) in weights.iter_mut().enumerate() {
+        let distance = (index as f32 - centre).abs() / (centre + 1.0);
+        *weight = (1.0 - distance).max(0.0) + 1.0;
+        total += *weight;
+    }
+    for weight in &mut weights {
+        *weight /= total;
+    }
+
+    let mut out = vec![0.0f32; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; 3];
+            let mut covered = 0.0f32;
+            for sy in 0..sampling {
+                let row = y * sampling + sy;
+                if row >= render_height {
+                    continue;
+                }
+                for sx in 0..sampling {
+                    let column = x * sampling + sx;
+                    if column >= render_width {
+                        continue;
+                    }
+                    let weight = weights[sy] * weights[sx];
+                    let offset = (row * render_width + column) * 3;
+                    for channel in 0..3 {
+                        sum[channel] += source[offset + channel] * weight;
+                    }
+                    covered += weight;
+                }
+            }
+            let offset = (y * width + x) * 3;
+            if covered > 0.0 {
+                for channel in 0..3 {
+                    out[offset + channel] = sum[channel] / covered;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Thresholded bloom: the glare a bright surface throws around itself.
+///
+/// Only energy above the threshold glows, sampled at a quarter resolution and
+/// blurred twice, which costs a few milliseconds instead of a full-resolution
+/// gaussian and still reads as glow rather than haze.
+fn bloom(linear: &[f32], width: usize, height: usize, strength: f32) -> Vec<f32> {
+    const SCALE: usize = 4;
+    const THRESHOLD: f32 = 1.0;
+    let small_width = (width / SCALE).max(1);
+    let small_height = (height / SCALE).max(1);
+    let mut small = vec![0.0f32; small_width * small_height * 3];
+    for by in 0..small_height {
+        for bx in 0..small_width {
+            let mut sum = [0.0f32; 3];
+            let mut count = 0.0f32;
+            for sy in 0..SCALE {
+                let y = by * SCALE + sy;
+                if y >= height {
+                    continue;
+                }
+                for sx in 0..SCALE {
+                    let x = bx * SCALE + sx;
+                    if x >= width {
+                        continue;
+                    }
+                    let offset = (y * width + x) * 3;
+                    let luma = 0.2126 * linear[offset]
+                        + 0.7152 * linear[offset + 1]
+                        + 0.0722 * linear[offset + 2];
+                    // Soft knee: brightness below the threshold contributes nothing.
+                    let weight = 1.0 - (THRESHOLD / luma.max(THRESHOLD)).powi(3);
+                    for channel in 0..3 {
+                        sum[channel] += linear[offset + channel] * weight;
+                    }
+                    count += 1.0;
+                }
+            }
+            if count > 0.0 {
+                let offset = (by * small_width + bx) * 3;
+                for channel in 0..3 {
+                    small[offset + channel] = sum[channel] / count;
+                }
+            }
+        }
+    }
+
+    let horizontal = blur_band(&small, small_width, small_height, true);
+    let glow = blur_band(&horizontal, small_width, small_height, false);
+
+    let mut out = linear.to_vec();
+    for y in 0..height {
+        let sy = (y / SCALE).min(small_height - 1);
+        for x in 0..width {
+            let sx = (x / SCALE).min(small_width - 1);
+            let source = (sy * small_width + sx) * 3;
+            let target = (y * width + x) * 3;
+            for channel in 0..3 {
+                out[target + channel] += glow[source + channel] * strength;
+            }
+        }
+    }
+    out
+}
+
+/// Five-tap gaussian along one axis, clamped at the edges.
+fn blur_band(source: &[f32], width: usize, height: usize, horizontal: bool) -> Vec<f32> {
+    const TAPS: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    let mut out = vec![0.0f32; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; 3];
+            for (index, weight) in TAPS.iter().enumerate() {
+                let step = index as isize - 2;
+                let (sx, sy) = if horizontal {
+                    (
+                        (x as isize + step).clamp(0, width as isize - 1) as usize,
+                        y,
+                    )
+                } else {
+                    (
+                        x,
+                        (y as isize + step).clamp(0, height as isize - 1) as usize,
+                    )
+                };
+                let offset = (sy * width + sx) * 3;
+                for channel in 0..3 {
+                    sum[channel] += source[offset + channel] * weight;
+                }
+            }
+            let target = (y * width + x) * 3;
+            out[target..target + 3].copy_from_slice(&sum);
+        }
+    }
+    out
 }
 
 /// A world-space triangle ready for the rasteriser.
@@ -788,23 +977,22 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<u8> {
+fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<f32> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
-    let mut pixels = vec![0u8; rows * width * 4];
+    // Linear HDR: tone mapping and gamma wait until the whole image exists, so
+    // bloom can see highlight energy instead of clipped bytes.
+    let mut pixels = vec![0.0f32; rows * width * 3];
     let mut depth = vec![f32::INFINITY; rows * width];
     let mut visible = vec![NO_TRIANGLE; rows * width];
 
     for y in band.row_start..band.row_end {
         let vertical = y as f32 / (band.height.max(2) - 1) as f32;
         let index = y - band.row_start;
-        let sky = sky_color(&band.light, band.exposure, vertical.min(1.0));
+        let sky = sky_linear(&band.light, vertical.min(1.0));
         for x in 0..width {
-            let offset = (index * width + x) * 4;
-            pixels[offset] = sky[0];
-            pixels[offset + 1] = sky[1];
-            pixels[offset + 2] = sky[2];
-            pixels[offset + 3] = sky[3];
+            let offset = (index * width + x) * 3;
+            pixels[offset..offset + 3].copy_from_slice(&sky);
         }
     }
 
@@ -947,8 +1135,8 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             visibility,
             occlusion,
         );
-        let encoded = tonemap(linear, band.exposure);
-        pixels[slot * 4..slot * 4 + 4].copy_from_slice(&encoded);
+        let offset = slot * 3;
+        pixels[offset..offset + 3].copy_from_slice(&linear);
     }
     pixels
 }
@@ -1031,44 +1219,6 @@ fn ambient_visibility(
     1.0 - STRENGTH * hits as f32 / rays as f32
 }
 
-fn downsample(
-    source: &[u8],
-    render_width: usize,
-    render_height: usize,
-    sampling: usize,
-    width: usize,
-    height: usize,
-) -> Vec<u8> {
-    let mut pixels = vec![0u8; width * height * 4];
-    let samples = (sampling * sampling) as u32;
-    for y in 0..height {
-        for x in 0..width {
-            let mut total = [0u32; 4];
-            for sy in 0..sampling {
-                let row = y * sampling + sy;
-                if row >= render_height {
-                    continue;
-                }
-                for sx in 0..sampling {
-                    let column = x * sampling + sx;
-                    if column >= render_width {
-                        continue;
-                    }
-                    let offset = (row * render_width + column) * 4;
-                    for channel in 0..4 {
-                        total[channel] += source[offset + channel] as u32;
-                    }
-                }
-            }
-            let offset = (y * width + x) * 4;
-            for channel in 0..4 {
-                pixels[offset + channel] = (total[channel] / samples) as u8;
-            }
-        }
-    }
-    pixels
-}
-
 fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = png.len();
@@ -1140,6 +1290,7 @@ mod tests {
             shadows: true,
             exposure: 1.15,
             ambient_occlusion: 0,
+            bloom: 0.0,
         });
         assert_eq!(frame.width, 96);
         assert_eq!(frame.height, 54);
@@ -1178,6 +1329,7 @@ mod tests {
             shadows: false,
             exposure: 1.0,
             ambient_occlusion: 0,
+            bloom: 0.0,
         });
         let centre = frame.pixel(16, 16);
         assert!(
@@ -1202,6 +1354,7 @@ mod tests {
             shadows: true,
             exposure: 1.0,
             ambient_occlusion: 0,
+            bloom: 0.0,
         };
         let shaded = render(&scene, &camera, settings);
         let lit = render(&scene, &camera, Settings {
@@ -1248,6 +1401,7 @@ mod tests {
             shadows: true,
             exposure: 1.15,
             ambient_occlusion: 4,
+            bloom: 0.0,
         };
         let single = render(&scene, &camera(), settings);
         let parallel = render(&scene, &camera(), Settings {
@@ -1268,6 +1422,7 @@ mod tests {
             shadows: false,
             exposure: 1.0,
             ambient_occlusion: 0,
+            bloom: 0.0,
         });
         assert_eq!(frame.pixels.len(), 40 * 24 * 4);
     }
@@ -1333,6 +1488,64 @@ mod tests {
         assert_eq!(Settings::realtime(64, 36).ambient_occlusion, 0);
         assert!(Settings::default().ambient_occlusion > 0);
         assert!(Settings::default().shadows);
+        assert!(Settings::high_quality(64, 36).bloom > Settings::realtime(64, 36).bloom);
+    }
+
+    #[test]
+    fn tent_resolve_keeps_a_constant_field_constant() {
+        // Every supersample holds the same value, so filtering must not change it.
+        let width = 8;
+        let height = 4;
+        let sampling = 3;
+        let source = vec![0.4f32; width * sampling * height * sampling * 3];
+        let resolved = resolve_tent(&source, width * sampling, height * sampling, sampling, width, height);
+        assert_eq!(resolved.len(), width * height * 3);
+        assert!(resolved.iter().all(|value| (*value - 0.4).abs() < 1e-6));
+    }
+
+    #[test]
+    fn tent_resolve_smooths_a_hard_edge() {
+        // Left half black, right half white: the resolved seam must be a ramp,
+        // not a step, which is exactly what stops a lit edge from stair-stepping.
+        let width = 4;
+        let height = 1;
+        let sampling = 2;
+        let mut source = vec![0.0f32; width * sampling * height * sampling * 3];
+        for y in 0..sampling {
+            for x in 0..width * sampling {
+                if x >= width * sampling / 2 {
+                    let offset = (y * width * sampling + x) * 3;
+                    source[offset..offset + 3].fill(1.0);
+                }
+            }
+        }
+        let resolved = resolve_tent(&source, width * sampling, height * sampling, sampling, width, height);
+        assert!(resolved[0] < resolved[(width - 1) * 3]);
+        assert!(resolved.iter().all(|value| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    fn bloom_adds_glare_around_bright_surfaces_only() {
+        // One bright pixel region in a dark field.
+        let width = 32;
+        let height = 16;
+        let mut linear = vec![0.02f32; width * height * 3];
+        for y in 0..height {
+            for x in 14..18 {
+                let offset = (y * width + x) * 3;
+                linear[offset..offset + 3].fill(8.0);
+            }
+        }
+        let glow = bloom(&linear, width, height, 0.6);
+        // Far from the highlight nothing changes.
+        let corner = 0;
+        assert!((glow[corner] - linear[corner]).abs() < 1e-6);
+        // Next to it, energy arrives.
+        let beside = (8 * width + 8) * 3;
+        assert!(glow[beside] > linear[beside], "{:?} vs {:?}", glow[beside], linear[beside]);
+        // And the highlight itself only grows.
+        let centre = (8 * width + 16) * 3;
+        assert!(glow[centre] >= linear[centre]);
     }
 
     #[test]

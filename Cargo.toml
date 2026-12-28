@@ -4,9 +4,15 @@ members = [
     "crates/neon-core",
     "crates/neon-editor",
     "crates/neon-mcp",
+    "crates/neon-render",
     "crates/xtask",
 ]
-default-members = ["crates/neon-core", "crates/neon-editor", "crates/neon-mcp"]
+default-members = [
+    "crates/neon-core",
+    "crates/neon-editor",
+    "crates/neon-mcp",
+    "crates/neon-render",
+]
 
 [workspace.package]
 version = "0.2.0"

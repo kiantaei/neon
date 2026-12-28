@@ -41,6 +41,8 @@ AAA engine or a graphics/physics/audio product.
   console, a command palette, dark and light palettes, and hot reload of scene
   changes made by any other tool. The engine stays C/C++; the IDE drives it
   through the real `neon` CLI. See [docs/EDITOR.md](docs/EDITOR.md).
+- A showcase/renderer crate (`neon-render`): an rlib + `cdylib` with a C ABI and
+  a `neon-showcase` CLI that renders the sample image above.
 - A built-in **studio** in the IDE, so no other application is needed to make a
   game: a 3D modeler (primitives, per-node transform/colour/material editing,
   `.model.json` documents, OBJ + MTL export for the engine), a playable runtime
@@ -168,6 +170,26 @@ Run the validation sample with:
 It exercises ECS updates, parallel jobs, sphere/plane physics, CPU audio
 synthesis, behavior trees, and A* navigation, then prints measured CPU timings
 and subsystem telemetry. It is a technical validation program, not a game.
+
+## Sample render
+
+![NEON showcase: procedurally meshed spheres, GGX metals, ray-traced soft
+shadows, ambient occlusion and bloom, rendered by `neon-core::render`](docs/images/showcase.png)
+
+Everything in that frame is drawn by this engine: procedural meshes
+(`neon-core::mesh`), Cook-Torrance materials, ray-traced soft shadows and
+ambient occlusion through BVH any-hit queries (`neon-core::raytrace`), a sky
+environment, a tent-filter supersample resolve and a thresholded bloom pass.
+CI renders it on every push, so the image in the repository is produced by the
+code, not by a design tool:
+
+```bash
+cargo run --release -p neon-render --bin neon-showcase -- docs/images/showcase.png 1600 900
+```
+
+`neon-render` also builds as a shared library (`libneon_render.so` /
+`neon_render.dll`) with a small C ABI, so the engine, tools and plugins can load
+one copy of the renderer. See [docs/RENDERING.md](docs/RENDERING.md).
 
 ## Known limitations
 

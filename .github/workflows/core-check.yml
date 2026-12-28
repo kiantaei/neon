@@ -54,14 +54,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo check -p neon-core -p neon-mcp -p xtask --all-targets --verbose \
+          cargo check -p neon-core -p neon-mcp -p neon-render -p xtask --all-targets --verbose \
             2>&1 | tee "$RUNNER_TEMP/cargo-check.log"
 
       - name: Unit tests
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p neon-core -p neon-mcp -p xtask --verbose \
+          cargo test -p neon-core -p neon-mcp -p neon-render -p xtask --verbose \
             2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
 
       - name: MCP protocol self-test (real binary, no display)

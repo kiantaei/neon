@@ -14,6 +14,11 @@ The viewport asks Rust for projected grid lines and depth-sorted faces, then pai
 
 The Turi adapter in `src/present/` is a separate headless presentation model exercised by the smoke test. Tauri hosts the desktop UI. The engine CLI handles PNG output with its CPU ray tracer.
 
+The picture quality of every one of those paths comes from `neon-core::render`:
+GGX materials, ray-traced soft shadows, ambient occlusion, HDR bloom and a tent
+resolve. [RENDERING.md](RENDERING.md) documents the pipeline, its quality knobs
+per preset and the `neon-render` shared library.
+
 ## Build and verification
 
 Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and run `cargo build --release -p neon-editor`. The workspace release packager ships the executable with the frontend embedded. Run `neon-editor --smoke-test` to exercise the shared model without opening the webview.
