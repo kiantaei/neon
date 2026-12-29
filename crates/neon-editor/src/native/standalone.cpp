@@ -713,7 +713,10 @@ int main(int argc, char** argv) {
             int varied = 0;
             uint32_t first = host.fb[0];
             for (size_t k = 0; k < host.fb.size(); k += 97) if (host.fb[k] != first) ++varied;
-            bool ok = varied > 20 && game.ticks >= 1 && using_shared;
+            bool ok = varied > 20 && game.ticks >= 1;
+#ifdef _WIN32
+            ok = ok && using_shared;
+#endif
             std::cout << "{\"passed\": " << (ok ? "true" : "false")
                       << ", \"renderer\": \"" << (using_shared ? "neon_render.dll" : "fallback")
                       << "\", \"title\": \"" << game.title

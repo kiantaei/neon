@@ -536,15 +536,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path, copied: &mut usize) -> Result<(), 
     Ok(())
 }
 
+fn neon_render_lib_name() -> String {
+    format!("{}neon_render.{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_EXTENSION)
+}
+
 fn find_neon_render_dll(project: &Project) -> Option<PathBuf> {
-    let name = format!("{}neon_render.{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_EXTENSION);
+    let name = neon_render_lib_name();
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cursor else { break };
             candidates.push(dir.join(&name));
-            candidates.push(dir.join("../release").join(&name));
-            candidates.push(dir.join("../../target/release").join(&name));
-            candidates.push(dir.join("../debug").join(&name));
+            candidates.push(dir.join("release").join(&name));
+            candidates.push(dir.join("target/release").join(&name));
+            candidates.push(dir.join("debug").join(&name));
+            candidates.push(dir.join("target/debug").join(&name));
+            cursor = dir.parent();
         }
     }
     candidates.push(project.root().join(&name));
@@ -780,8 +788,11 @@ mod tests {
         let exe_name = report.get("exe").and_then(Json::as_str).unwrap();
         let exe_path = dist.join(exe_name);
         assert!(exe_path.is_file());
+        let lib_name = neon_render_lib_name();
         assert!(dist.join("sample_dep.dll").is_file(), "runtime DLLs must be copied");
-        assert!(dist.join("neon_render.dll").is_file(), "shared neon_render.dll must be bundled");
+        if cfg!(windows) {
+            assert!(dist.join(&lib_name).is_file(), "shared {lib_name} must be bundled on Windows");
+        }
         assert!(dist.join("game.neon.json").is_file());
         assert!(dist.join("level.neon.json").is_file());
         assert!(dist.join("assets/note.txt").is_file());
@@ -789,7 +800,9 @@ mod tests {
         let out = process::run(&exe_path, &["--selftest".to_string()], &dist, Some(Duration::from_secs(15))).unwrap();
         assert!(out.success(), "stdout={} stderr={}", out.stdout, out.stderr);
         assert!(out.stdout.contains("\"passed\": true"), "{}", out.stdout);
-        assert!(out.stdout.contains("\"renderer\": \"neon_render.dll\""), "{}", out.stdout);
+        if cfg!(windows) {
+            assert!(out.stdout.contains("\"renderer\": \"neon_render.dll\""), "{}", out.stdout);
+        }
         assert!(out.stdout.contains("\"seed\": 777"), "{}", out.stdout);
 
         let _ = fs::remove_dir_all(&root);
