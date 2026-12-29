@@ -296,6 +296,9 @@ pub fn render_showcase_c(path: &str, width: usize, height: usize) -> i32 {
 pub struct NeonGameRenderer {
     viewport: game::ModelViewport,
     game: Runtime,
+    ema_ms: f32,
+    auto_scale: f32,
+    good_frames: u32,
 }
 
 /// C-compatible block snapshot for animated moving platforms.
@@ -378,7 +381,13 @@ pub unsafe extern "C" fn neon_game_renderer_create(project_dir: *const c_char) -
         game.pickups.push(Pickup { position: Vec3::new(0.0, 1.6, 2.2), taken: false });
     }
     let viewport = game::ModelViewport::new(&game, &model);
-    Box::into_raw(Box::new(NeonGameRenderer { viewport, game }))
+    Box::into_raw(Box::new(NeonGameRenderer {
+        viewport,
+        game,
+        ema_ms: 16.0,
+        auto_scale: 1.0,
+        good_frames: 0,
+    }))
 }
 
 /// Renders one real PBR / BVH / HDR-bloom frame directly into `out_bgra`
@@ -448,20 +457,42 @@ pub unsafe extern "C" fn neon_game_renderer_render(
     };
     let mut settings = Settings::for_preset(preset, w, h);
     settings.sampling = 1;
-    if preset == QualityPreset::High {
-        settings.ambient_occlusion = 0;
-        settings.render_scale = 0.78;
-    } else if matches!(preset, QualityPreset::VeryHigh | QualityPreset::ExtraHigh) {
-        settings.ambient_occlusion = 1;
-        settings.render_scale = 0.90;
-    }
+    // Scale gracefully on slower laptop CPUs so gameplay stays fluid and tear-free.
+    let base_scale = match preset {
+        QualityPreset::Low => 0.65,
+        QualityPreset::Medium => 0.78,
+        QualityPreset::High => {
+            settings.ambient_occlusion = 0;
+            0.82
+        }
+        QualityPreset::VeryHigh | QualityPreset::ExtraHigh => {
+            settings.ambient_occlusion = 1;
+            0.92
+        }
+    };
+    settings.render_scale = (base_scale * r.auto_scale).clamp(0.55, 1.0);
     let light = Light::atmosphere(mood);
     let mut camera = r.game.chase_camera();
     camera.yaw = p.cam_yaw;
     camera.pitch = p.cam_pitch.clamp(0.12, 1.1);
     camera.distance = p.cam_distance.clamp(4.0, 16.0);
 
+    let started = Instant::now();
     let frame = r.viewport.render_lit_with_camera(&r.game, &camera, light, settings);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    r.ema_ms = r.ema_ms * 0.8 + ms * 0.2;
+    if r.ema_ms > 28.0 {
+        r.good_frames = 0;
+        r.auto_scale = (r.auto_scale - 0.08).max(0.62);
+    } else if r.ema_ms < 16.0 {
+        r.good_frames += 1;
+        if r.good_frames >= 30 && r.auto_scale < 1.0 {
+            r.auto_scale = (r.auto_scale + 0.06).min(1.0);
+            r.good_frames = 0;
+        }
+    } else {
+        r.good_frames = 0;
+    }
     let dst = std::slice::from_raw_parts_mut(out_bgra, w * h * 4);
     for (d, s) in dst.chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
         d[0] = s[2];

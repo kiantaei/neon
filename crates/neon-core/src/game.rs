@@ -1017,6 +1017,7 @@ pub struct ModelViewport {
     player_count: usize,
     spark_mesh: usize,
     pickups: Vec<Instance>,
+    cache: render::RenderCache,
 }
 
 impl ModelViewport {
@@ -1062,7 +1063,14 @@ impl ModelViewport {
             scene.add_instance(Instance::new(id, game.position).with_scale(PLAYER_HALF.scale(2.0)));
         }
         let player_count = scene.instances.len() - player_start;
-        Self { scene, player_start, player_count, spark_mesh, pickups }
+        Self {
+            scene,
+            player_start,
+            player_count,
+            spark_mesh,
+            pickups,
+            cache: render::RenderCache::new(),
+        }
     }
 
     pub fn render(&mut self, game: &Runtime, settings: Settings) -> Frame {
@@ -1117,7 +1125,7 @@ impl ModelViewport {
                     .with_material(Material::new(spark.color).with_emissive(1.8 * fade)),
             );
         }
-        render::render(&self.scene, camera, settings)
+        render::render_cached(&self.scene, camera, settings, &mut self.cache)
     }
 }
 

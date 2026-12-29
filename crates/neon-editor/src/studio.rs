@@ -83,6 +83,9 @@ pub struct Studio {
     pub sun_elevation: f32,
     pub sun_azimuth: f32,
     pub last_render_ms: f32,
+    pub ema_render_ms: f32,
+    pub auto_scale: f32,
+    good_frames: u32,
     pub last_triangles: usize,
     last_tick: Instant,
 }
@@ -122,6 +125,9 @@ impl Studio {
             sun_elevation: 25.0,
             sun_azimuth: -38.0,
             last_render_ms: 0.0,
+            ema_render_ms: 16.0,
+            auto_scale: 1.0,
+            good_frames: 0,
             last_triangles: 0,
             last_tick: Instant::now(),
         };
@@ -256,6 +262,8 @@ impl Studio {
         self.game = None;
         self.script_error = None;
         self.time_scale = 1.0;
+        self.auto_scale = 1.0;
+        self.good_frames = 0;
         self.viewport = None;
         self.script = None;
         self.hold = 0;
@@ -458,12 +466,50 @@ impl Studio {
         if realtime {
             s.sampling = 1;
             s.ambient_occlusion = s.ambient_occlusion.min(if self.playing { 0 } else { 2 });
-            if self.playing && matches!(self.quality, QualityPreset::VeryHigh | QualityPreset::ExtraHigh) {
-                s.render_scale = 0.85;
-                s.reflections = false;
+            if self.playing {
+                if matches!(self.quality, QualityPreset::VeryHigh | QualityPreset::ExtraHigh) {
+                    s.render_scale = (0.82 * self.auto_scale).clamp(0.55, 1.0);
+                    s.reflections = false;
+                } else {
+                    s.render_scale = (s.render_scale * self.auto_scale).clamp(0.55, 1.0);
+                }
             }
         }
         s
+    }
+
+    /// Updates the adaptive resolution ladder from one finished render duration.
+    pub fn record_render_stats(&mut self, ms: f32, triangles: usize) {
+        self.last_render_ms = ms;
+        self.last_triangles = triangles;
+        if !self.playing {
+            return;
+        }
+        self.ema_render_ms = self.ema_render_ms * 0.78 + ms * 0.22;
+        if self.ema_render_ms > 28.0 {
+            self.good_frames = 0;
+            self.auto_scale = (self.auto_scale - 0.10).max(0.58);
+        } else if self.ema_render_ms < 16.0 {
+            self.good_frames += 1;
+            if self.good_frames >= 24 && self.auto_scale < 1.0 {
+                self.auto_scale = (self.auto_scale + 0.06).min(1.0);
+                self.good_frames = 0;
+            }
+        } else {
+            self.good_frames = 0;
+        }
+    }
+
+    /// Temporarily takes the cached play viewport so rendering can run off the UI lock.
+    pub fn take_viewport(&mut self) -> Option<ModelViewport> {
+        self.viewport.take()
+    }
+
+    /// Restores the cached play viewport if the same play session is still active.
+    pub fn restore_viewport(&mut self, viewport: ModelViewport) {
+        if self.game.is_some() && self.viewport.is_none() {
+            self.viewport = Some(viewport);
+        }
     }
 
     /// World seed from the active play session, or default starter seed.

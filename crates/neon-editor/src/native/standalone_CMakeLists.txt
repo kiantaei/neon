@@ -17,7 +17,7 @@ set_target_properties(${NEON_EXE_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin")
 
 if(WIN32)
-    target_link_libraries(${NEON_EXE_NAME} PRIVATE user32 gdi32 winmm)
+    target_link_libraries(${NEON_EXE_NAME} PRIVATE user32 gdi32 winmm d2d1)
 endif()
 
 if(MSVC)

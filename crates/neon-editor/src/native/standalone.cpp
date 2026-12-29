@@ -34,6 +34,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <d2d1.h>
 #endif
 
 namespace {
@@ -579,9 +580,12 @@ void draw_text_bgra(std::vector<uint32_t>& fb, int w, int h, int x, int y, const
 }
 
 struct FrameHost {
-    int width = 800;
-    int height = 450;
+    int width = 640;
+    int height = 360;
     std::vector<uint32_t> fb;
+    std::vector<NeonBlockState> bstates;
+    std::vector<uint8_t> ptaken;
+    std::vector<NeonParticleState> sparks;
     SharedRenderer shared;
     uint32_t quality = 2;    // High
     uint32_t atmosphere = 0; // Golden Hour
@@ -604,13 +608,13 @@ struct FrameHost {
 
     void render(const GameState& g, bool show_fps, int fps) {
         if (shared.active()) {
-            std::vector<NeonBlockState> bstates;
+            bstates.clear();
             bstates.reserve(g.blocks.size());
             for (const auto& b : g.blocks) bstates.push_back({b.center.x, b.center.y, b.center.z});
-            std::vector<uint8_t> ptaken;
+            ptaken.clear();
             ptaken.reserve(g.pickups.size());
             for (const auto& p : g.pickups) ptaken.push_back(p.taken ? 1 : 0);
-            std::vector<NeonParticleState> sparks;
+            sparks.clear();
             sparks.reserve(g.particles.size());
             for (const auto& pt : g.particles) {
                 float fade = std::clamp(pt.life / std::max(0.01f, pt.max_life), 0.0f, 1.0f);
@@ -652,7 +656,94 @@ struct FrameHost {
 };
 
 #ifdef _WIN32
+// Hardware-accelerated Direct2D presenter (uses the GPU for bitmap upload,
+// bilinear scaling, and VSync presentation; falls back cleanly to GDI).
+struct GpuPresenter {
+    ID2D1Factory* factory = nullptr;
+    ID2D1HwndRenderTarget* target = nullptr;
+    ID2D1Bitmap* bitmap = nullptr;
+    UINT32 bmp_w = 0;
+    UINT32 bmp_h = 0;
+
+    void init() {
+        if (!factory) {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &factory);
+        }
+    }
+
+    void discard_target() {
+        if (bitmap) { bitmap->Release(); bitmap = nullptr; }
+        if (target) { target->Release(); target = nullptr; }
+        bmp_w = bmp_h = 0;
+    }
+
+    void shutdown() {
+        discard_target();
+        if (factory) { factory->Release(); factory = nullptr; }
+    }
+
+    bool ensure_target(HWND hwnd, UINT32 w, UINT32 h) {
+        if (!factory) init();
+        if (!factory) return false;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        UINT32 cw = std::max<UINT32>(1, UINT32(rc.right - rc.left));
+        UINT32 ch = std::max<UINT32>(1, UINT32(rc.bottom - rc.top));
+        if (!target) {
+            D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
+                hwnd, D2D1::SizeU(cw, ch), D2D1_PRESENT_OPTIONS_NONE);
+            if (FAILED(factory->CreateHwndRenderTarget(rt_props, hwnd_props, &target))) {
+                target = nullptr;
+                return false;
+            }
+        }
+        if (!bitmap || bmp_w != w || bmp_h != h) {
+            if (bitmap) { bitmap->Release(); bitmap = nullptr; }
+            D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (FAILED(target->CreateBitmap(D2D1::SizeU(w, h), props, &bitmap))) {
+                bitmap = nullptr;
+                return false;
+            }
+            bmp_w = w; bmp_h = h;
+        }
+        return true;
+    }
+
+    void resize(HWND hwnd) {
+        if (!target) return;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        UINT32 cw = std::max<UINT32>(1, UINT32(rc.right - rc.left));
+        UINT32 ch = std::max<UINT32>(1, UINT32(rc.bottom - rc.top));
+        target->Resize(D2D1::SizeU(cw, ch));
+    }
+
+    bool present(HWND hwnd, const uint32_t* bgra, int w, int h) {
+        if (!ensure_target(hwnd, UINT32(w), UINT32(h))) return false;
+        D2D1_RECT_U dst_rect = D2D1::RectU(0, 0, UINT32(w), UINT32(h));
+        if (FAILED(bitmap->CopyFromMemory(&dst_rect, bgra, UINT32(w * 4)))) {
+            return false;
+        }
+        D2D1_SIZE_F sz = target->GetSize();
+        target->BeginDraw();
+        target->DrawBitmap(bitmap, D2D1::RectF(0.0f, 0.0f, sz.width, sz.height),
+                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        HRESULT hr = target->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            discard_target();
+        }
+        return SUCCEEDED(hr);
+    }
+
+    ~GpuPresenter() { shutdown(); }
+};
+
 FrameHost* g_host = nullptr;
+GpuPresenter g_gpu;
 bool g_show_fps = false;
 bool g_jump_queued = false;
 bool g_restart_queued = false;
@@ -660,6 +751,8 @@ bool g_quit = false;
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DESTROY || msg == WM_CLOSE) { g_quit = true; PostQuitMessage(0); return 0; }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_SIZE) { g_gpu.resize(hwnd); return 0; }
     if (msg == WM_KEYDOWN) {
         if (wp == VK_F3 && !(lp & (1 << 30))) g_show_fps = !g_show_fps;
         if (wp == VK_SPACE && !(lp & (1 << 30))) g_jump_queued = true;
@@ -672,8 +765,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (g_host) {
+        if (g_host && !g_gpu.present(hwnd, g_host->fb.data(), g_host->width, g_host->height)) {
             RECT rc{}; GetClientRect(hwnd, &rc);
+            SetStretchBltMode(hdc, COLORONCOLOR);
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = g_host->width;
@@ -728,7 +822,9 @@ int main(int argc, char** argv) {
     }
 
 #ifdef _WIN32
+    timeBeginPeriod(1);
     g_host = &host;
+    g_gpu.init();
     WNDCLASSW wc{};
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -738,23 +834,35 @@ int main(int argc, char** argv) {
     std::wstring wtitle(game.title.begin(), game.title.end());
     HWND hwnd = CreateWindowW(wc.lpszClassName, wtitle.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                               CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+    constexpr float kFixedDt = 1.0f / 60.0f;
+    constexpr auto kFrameBudget = std::chrono::microseconds(16667);
     auto last = std::chrono::steady_clock::now();
-    float fps_accum = 0.0f; int fps_frames = 0, fps_display = 60;
+    auto next_frame = last + kFrameBudget;
+    float accum = 0.0f;
+    float fps_accum = 0.0f;
+    int fps_frames = 0, fps_display = 60;
     while (!g_quit && hwnd) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if (g_quit) break;
+        if (IsIconic(hwnd)) {
+            Sleep(50);
+            last = std::chrono::steady_clock::now();
+            next_frame = last + kFrameBudget;
+            continue;
+        }
         auto now = std::chrono::steady_clock::now();
-        float dt = std::chrono::duration<float>(now - last).count();
+        float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.0f, 0.08f);
         last = now;
         fps_accum += dt; ++fps_frames;
         if (fps_accum >= 0.4f) {
             fps_display = std::max(1, int(std::round(fps_frames / fps_accum)));
             fps_accum = 0.0f; fps_frames = 0;
         }
-        if (g_restart_queued) { game.restart(); g_restart_queued = false; }
+        if (g_restart_queued) { game.restart(); accum = 0.0f; g_restart_queued = false; }
         float fwd = ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000) ? 1.0f : 0.0f) -
                     ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ? 1.0f : 0.0f);
         float str = ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000) ? 1.0f : 0.0f) -
@@ -763,12 +871,35 @@ int main(int argc, char** argv) {
         if (GetAsyncKeyState('E') & 0x8000) host.cam_yaw -= 1.6f * dt;
         bool sprint = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         bool j = g_jump_queued; g_jump_queued = false;
-        game.update(dt, fwd, str, j, sprint, host.cam_yaw);
+
+        // Fixed-timestep physics accumulator keeps motion stable across varying frame times.
+        accum += dt;
+        int steps = 0;
+        while (accum >= kFixedDt && steps < 4) {
+            game.update(kFixedDt, fwd, str, j, sprint, host.cam_yaw);
+            j = false;
+            accum -= kFixedDt;
+            ++steps;
+        }
+        if (steps == 0) {
+            game.update(dt, fwd, str, j, sprint, host.cam_yaw);
+            accum = 0.0f;
+        }
         host.render(game, g_show_fps, fps_display);
-        InvalidateRect(hwnd, nullptr, FALSE);
-        UpdateWindow(hwnd);
-        Sleep(1);
+        if (!g_gpu.present(hwnd, host.fb.data(), host.width, host.height)) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateWindow(hwnd);
+        }
+        auto after = std::chrono::steady_clock::now();
+        if (after < next_frame) {
+            std::this_thread::sleep_until(next_frame);
+            next_frame += kFrameBudget;
+        } else {
+            next_frame = after + kFrameBudget;
+        }
     }
+    g_gpu.shutdown();
+    timeEndPeriod(1);
     return 0;
 #else
     return 0;

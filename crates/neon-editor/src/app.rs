@@ -23,6 +23,7 @@ struct Workspace {
     job: Option<Job>,
     build_pending: bool,
     game_building: bool,
+    studio_rendering: bool,
 }
 
 type Editor<'a> = State<'a, Mutex<Workspace>>;
@@ -363,148 +364,186 @@ async fn viewport_render(
     wireframe: bool,
     grid: bool,
     clouds: bool,
+    interactive: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
-    let mut ws = state.lock().unwrap();
-    if let Some(text) = text {
-        ws.scene = Some(Scene::parse(&text)?);
-    }
-    match motion.as_str() {
-        "orbit" => ws.camera.orbit(x, y),
-        "pan" => ws.camera.pan(x, y),
-        "zoom" => ws.camera.zoom(x),
-        "fly" => ws.camera.fly(x, y),
-        "frame" => ws.frame(),
-        _ => {}
-    }
-    let scene = ws
-        .scene
-        .as_ref()
-        .ok_or("Open a NEON scene to inspect its entities")?;
-    let camera = ws.camera;
     let tw = (width.clamp(160, 960)) as usize;
     let th = (height.clamp(120, 540)) as usize;
-
-    let mut rscene = render::Scene::new();
-    rscene.light = ws.studio.light;
-    let ground = rscene.add_mesh(mesh::plane(140.0));
-    rscene.add_instance(
-        Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
-            Material::new([0.075, 0.088, 0.12])
-                .with_roughness(0.32)
-                .with_metallic(0.34),
-        ),
-    );
-    let cube = rscene.add_mesh(mesh::box_mesh());
-    let sphere = rscene.add_mesh(mesh::sphere(0.5, 18, 12));
-
-    for (i, entity) in scene.entities.iter().enumerate() {
-        let pos = Vec3::new(
-            entity.transform.position[0],
-            entity.transform.position[1],
-            entity.transform.position[2],
-        );
-        let scale = Vec3::new(
-            entity.transform.scale[0].max(0.05),
-            entity.transform.scale[1].max(0.05),
-            entity.transform.scale[2].max(0.05),
-        );
-        let lower = entity.name.to_ascii_lowercase();
-        let (mesh_id, mut mat) = if lower.contains("spawn") || lower.contains("player") {
-            (cube, Material::new([0.96, 0.56, 0.16]).with_roughness(0.26).with_emissive(0.55))
-        } else if lower.contains("goal") || lower.contains("summit") {
-            (cube, Material::new([0.14, 0.96, 0.78]).with_roughness(0.18).with_metallic(0.75).with_emissive(0.95))
-        } else if lower.contains("orb") || lower.contains("sphere") || lower.contains("light") {
-            (sphere, Material::new([0.24, 0.86, 1.0]).with_roughness(0.16).with_metallic(0.7).with_emissive(0.65))
-        } else {
-            let hue = ((i as f32 * 0.17) + 0.56) % 1.0;
-            let tint = [
-                0.16 + 0.28 * (hue * 6.28).cos().abs(),
-                0.20 + 0.28 * (hue * 6.28 + 2.1).cos().abs(),
-                0.28 + 0.32 * (hue * 6.28 + 4.2).cos().abs(),
-            ];
-            (cube, Material::new(tint).with_roughness(0.36).with_metallic(0.42))
-        };
-        if i == selected {
-            mat.emissive = mat.emissive.max(0.18);
+    let (rscene, camera, settings, entity_boxes, meta_seed, sel_name, sel_pos, quality_label, atmo_label, entity_count) = {
+        let mut ws = state.lock().unwrap();
+        if let Some(text) = text {
+            ws.scene = Some(Scene::parse(&text)?);
         }
-        rscene.add_instance(Instance::new(mesh_id, pos).with_scale(scale).with_material(mat));
-    }
-
-    let mut settings = ws.studio.build_settings(tw, th, true);
-    settings.clouds = clouds;
-    settings.sampling = 1;
-    let started = std::time::Instant::now();
-    let mut frame = render::render(&rscene, &camera, settings);
-    let render_ms = started.elapsed().as_secs_f32() * 1000.0;
-
-    if wireframe {
-        frame.pixels.fill(14);
-        for chunk in frame.pixels.chunks_exact_mut(4) {
-            chunk[0] = 10; chunk[1] = 14; chunk[2] = 22; chunk[3] = 255;
+        match motion.as_str() {
+            "orbit" => ws.camera.orbit(x, y),
+            "pan" => ws.camera.pan(x, y),
+            "zoom" => ws.camera.zoom(x),
+            "fly" => ws.camera.fly(x, y),
+            "frame" => ws.frame(),
+            _ => {}
         }
-    }
-    if grid {
-        let lines = viewport::grid_lines(&camera, tw as f32, th as f32, 24.0, 2.0);
-        for line in lines {
-            let col = match line.axis {
-                Some(0) => [235, 70, 82, 210],
-                Some(1) => [66, 152, 250, 210],
-                _ if line.major => [130, 155, 190, 95],
-                _ => [95, 118, 150, 48],
+        let scene = ws
+            .scene
+            .as_ref()
+            .ok_or("Open a NEON scene to inspect its entities")?;
+        let camera = ws.camera;
+
+        let mut rscene = render::Scene::new();
+        rscene.light = ws.studio.light;
+        let ground = rscene.add_mesh(mesh::plane(140.0));
+        rscene.add_instance(
+            Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
+                Material::new([0.075, 0.088, 0.12])
+                    .with_roughness(0.32)
+                    .with_metallic(0.34),
+            ),
+        );
+        let cube = rscene.add_mesh(mesh::box_mesh());
+        let sphere = rscene.add_mesh(mesh::sphere(0.5, 18, 12));
+        let mut entity_boxes = Vec::with_capacity(scene.entities.len());
+
+        for (i, entity) in scene.entities.iter().enumerate() {
+            let pos = Vec3::new(
+                entity.transform.position[0],
+                entity.transform.position[1],
+                entity.transform.position[2],
+            );
+            let scale = Vec3::new(
+                entity.transform.scale[0].max(0.05),
+                entity.transform.scale[1].max(0.05),
+                entity.transform.scale[2].max(0.05),
+            );
+            entity_boxes.push((pos, scale));
+            let lower = entity.name.to_ascii_lowercase();
+            let (mesh_id, mut mat) = if lower.contains("spawn") || lower.contains("player") {
+                (cube, Material::new([0.96, 0.56, 0.16]).with_roughness(0.26).with_emissive(0.55))
+            } else if lower.contains("goal") || lower.contains("summit") {
+                (cube, Material::new([0.14, 0.96, 0.78]).with_roughness(0.18).with_metallic(0.75).with_emissive(0.95))
+            } else if lower.contains("orb") || lower.contains("sphere") || lower.contains("light") {
+                (sphere, Material::new([0.24, 0.86, 1.0]).with_roughness(0.16).with_metallic(0.7).with_emissive(0.65))
+            } else {
+                let hue = ((i as f32 * 0.17) + 0.56) % 1.0;
+                let tint = [
+                    0.16 + 0.28 * (hue * 6.28).cos().abs(),
+                    0.20 + 0.28 * (hue * 6.28 + 2.1).cos().abs(),
+                    0.28 + 0.32 * (hue * 6.28 + 4.2).cos().abs(),
+                ];
+                (cube, Material::new(tint).with_roughness(0.36).with_metallic(0.42))
             };
-            draw_line_rgba(&mut frame.pixels, tw, th, line.start[0], line.start[1], line.end[0], line.end[1], col);
+            if i == selected {
+                mat.emissive = mat.emissive.max(0.18);
+            }
+            rscene.add_instance(Instance::new(mesh_id, pos).with_scale(scale).with_material(mat));
         }
-    }
-    for (i, entity) in scene.entities.iter().enumerate() {
-        let p = Vec3::new(entity.transform.position[0], entity.transform.position[1], entity.transform.position[2]);
-        let s = Vec3::new(entity.transform.scale[0].max(0.05), entity.transform.scale[1].max(0.05), entity.transform.scale[2].max(0.05));
-        if wireframe || i == selected {
-            let col = if i == selected { [56, 214, 255, 245] } else { [130, 165, 210, 165] };
-            draw_box_wire(&mut frame.pixels, tw, th, &camera, p, s, col);
+
+        let mut settings = ws.studio.build_settings(tw, th, true);
+        settings.clouds = clouds;
+        settings.sampling = 1;
+        if interactive.unwrap_or(false) {
+            settings.render_scale = settings.render_scale.min(0.62);
+            settings.ambient_occlusion = 0;
+            settings.reflections = false;
         }
-        if i == selected {
-            if let Some(origin) = viewport::project(&camera, tw as f32, th as f32, p) {
-                for (axis, col) in [
-                    (Vec3::new(1.5, 0.0, 0.0), [255, 72, 82, 255]),
-                    (Vec3::new(0.0, 1.5, 0.0), [52, 232, 118, 255]),
-                    (Vec3::new(0.0, 0.0, 1.5), [68, 148, 255, 255]),
-                ] {
-                    if let Some(tip) = viewport::project(&camera, tw as f32, th as f32, p.add(axis)) {
-                        draw_line_rgba(&mut frame.pixels, tw, th, origin.x, origin.y, tip.x, tip.y, col);
+        let sel_entity = scene.entities.get(selected);
+        (
+            rscene,
+            camera,
+            settings,
+            entity_boxes,
+            ws.studio.active_seed(),
+            sel_entity.map(|e| e.name.clone()).unwrap_or_default(),
+            sel_entity.map(|e| Json::Array(e.transform.position.iter().map(|v| (*v).into()).collect())).unwrap_or(Json::Null),
+            ws.studio.quality.label().to_string(),
+            ws.studio.atmosphere.label().to_string(),
+            scene.entities.len(),
+        )
+    };
+
+    // Release the Workspace mutex before rendering so UI/input IPC stays instant.
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut frame = if wireframe {
+            render::Frame {
+                width: tw,
+                height: th,
+                pixels: {
+                    let mut p = vec![0u8; tw * th * 4];
+                    for chunk in p.chunks_exact_mut(4) {
+                        chunk[0] = 10; chunk[1] = 14; chunk[2] = 22; chunk[3] = 255;
+                    }
+                    p
+                },
+                triangles: 0,
+            }
+        } else {
+            render::render(&rscene, &camera, settings)
+        };
+        let render_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+        if grid {
+            let lines = viewport::grid_lines(&camera, tw as f32, th as f32, 24.0, 2.0);
+            for line in lines {
+                let col = match line.axis {
+                    Some(0) => [235, 70, 82, 210],
+                    Some(1) => [66, 152, 250, 210],
+                    _ if line.major => [130, 155, 190, 95],
+                    _ => [95, 118, 150, 48],
+                };
+                draw_line_rgba(&mut frame.pixels, tw, th, line.start[0], line.start[1], line.end[0], line.end[1], col);
+            }
+        }
+        for (i, &(p, s)) in entity_boxes.iter().enumerate() {
+            if wireframe || i == selected {
+                let col = if i == selected { [56, 214, 255, 245] } else { [130, 165, 210, 165] };
+                draw_box_wire(&mut frame.pixels, tw, th, &camera, p, s, col);
+            }
+            if i == selected {
+                if let Some(origin) = viewport::project(&camera, tw as f32, th as f32, p) {
+                    for (axis, col) in [
+                        (Vec3::new(1.5, 0.0, 0.0), [255, 72, 82, 255]),
+                        (Vec3::new(0.0, 1.5, 0.0), [52, 232, 118, 255]),
+                        (Vec3::new(0.0, 0.0, 1.5), [68, 148, 255, 255]),
+                    ] {
+                        if let Some(tip) = viewport::project(&camera, tw as f32, th as f32, p.add(axis)) {
+                            draw_line_rgba(&mut frame.pixels, tw, th, origin.x, origin.y, tip.x, tip.y, col);
+                        }
                     }
                 }
             }
         }
-    }
 
-    let eye = camera.eye();
-    let (_, _, forward) = camera.basis();
-    let sel_entity = scene.entities.get(selected);
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-    let meta = Json::obj([
-        ("w", Json::number(tw as f64)),
-        ("h", Json::number(th as f64)),
-        ("backend", "neon-core::render (CPU BVH PBR)".into()),
-        ("render_ms", Json::number(render_ms as f64)),
-        ("triangles", Json::number(frame.triangles as f64)),
-        ("entities", Json::number(scene.entities.len() as f64)),
-        ("seed", Json::number(ws.studio.active_seed() as f64)),
-        ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
-        ("target", Json::Array(vec![camera.target.x.into(), camera.target.y.into(), camera.target.z.into()])),
-        ("yaw_deg", Json::number(camera.yaw.to_degrees() as f64)),
-        ("pitch_deg", Json::number(camera.pitch.to_degrees() as f64)),
-        ("facing", compass_label(forward).into()),
-        ("quality", ws.studio.quality.label().into()),
-        ("atmosphere", ws.studio.atmosphere.label().into()),
-        ("render_scale", Json::number(settings.render_scale as f64)),
-        ("threads", Json::number(threads as f64)),
-        ("selected_name", sel_entity.map(|e| e.name.clone()).unwrap_or_default().into()),
-        ("selected_pos", sel_entity.map(|e| Json::Array(e.transform.position.iter().map(|v| (*v).into()).collect())).unwrap_or(Json::Null)),
-    ])
-    .to_compact_string();
+        let eye = camera.eye();
+        let (_, _, forward) = camera.basis();
+        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let threads = if avail >= 6 { avail - 1 } else { avail }.min(8);
+        let meta = Json::obj([
+            ("w", Json::number(tw as f64)),
+            ("h", Json::number(th as f64)),
+            ("backend", "neon-core::render (CPU BVH PBR)".into()),
+            ("render_ms", Json::number(render_ms as f64)),
+            ("triangles", Json::number(frame.triangles as f64)),
+            ("entities", Json::number(entity_count as f64)),
+            ("seed", Json::number(meta_seed as f64)),
+            ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
+            ("target", Json::Array(vec![camera.target.x.into(), camera.target.y.into(), camera.target.z.into()])),
+            ("yaw_deg", Json::number(camera.yaw.to_degrees() as f64)),
+            ("pitch_deg", Json::number(camera.pitch.to_degrees() as f64)),
+            ("facing", compass_label(forward).into()),
+            ("quality", quality_label.into()),
+            ("atmosphere", atmo_label.into()),
+            ("render_scale", Json::number(settings.render_scale as f64)),
+            ("threads", Json::number(threads as f64)),
+            ("selected_name", sel_name.into()),
+            ("selected_pos", sel_pos),
+        ])
+        .to_compact_string();
 
-    let mut payload = frame.pixels;
-    payload.extend_from_slice(meta.as_bytes());
+        let mut payload = frame.pixels;
+        payload.extend_from_slice(meta.as_bytes());
+        payload
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
     Ok(tauri::ipc::Response::new(payload))
 }
 
@@ -1061,49 +1100,127 @@ fn game_input(state: Editor, forward: f32, strafe: f32, jump: bool, sprint: Opti
 
 #[tauri::command]
 async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String> {
+    enum Job {
+        Play {
+            game: neon_core::game::Runtime,
+            viewport: neon_core::game::ModelViewport,
+            light: render::Light,
+            settings: render::Settings,
+            paused_label: &'static str,
+            time_scale: f32,
+            script_error: Option<String>,
+        },
+        Preview {
+            model: neon_core::ModelDocument,
+            light: render::Light,
+            settings: render::Settings,
+            quality_label: String,
+            atmo_label: String,
+            seed: u64,
+            node_name: String,
+            roughness: f64,
+            metallic: f64,
+            node_count: usize,
+        },
+    }
+
+    let job = {
+        let mut ws = state.lock().unwrap();
+        if ws.studio_rendering {
+            return Ok(tauri::ipc::Response::new(Vec::new()));
+        }
+        ws.studio_rendering = true;
+        let studio = &mut ws.studio;
+        studio.advance();
+        let settings = studio.build_settings(640, 360, true);
+        if let (Some(game), Some(viewport)) = (studio.game.clone(), studio.take_viewport()) {
+            Job::Play {
+                paused_label: if !studio.playing && !game.status.is_over() { "paused · " } else { "" },
+                game,
+                viewport,
+                light: studio.light,
+                settings,
+                time_scale: studio.time_scale,
+                script_error: studio.script_error.clone(),
+            }
+        } else {
+            let node = studio.model.nodes.get(studio.selected);
+            Job::Preview {
+                model: studio.model.clone(),
+                light: studio.light,
+                settings,
+                quality_label: studio.quality.label().to_string(),
+                atmo_label: studio.atmosphere.label().to_string(),
+                seed: studio.active_seed(),
+                node_name: node.map(|n| n.name.clone()).unwrap_or_default(),
+                roughness: node.map(|n| n.roughness as f64).unwrap_or(0.0),
+                metallic: node.map(|n| n.metallic as f64).unwrap_or(0.0),
+                node_count: studio.model.nodes.len(),
+            }
+        }
+    };
+
+    // Run CPU rendering completely off the Tauri UI/IPC thread so steering stays crisp.
+    let rendered = tauri::async_runtime::spawn_blocking(move || match job {
+        Job::Play { game, mut viewport, light, settings, paused_label, time_scale, script_error } => {
+            let started = std::time::Instant::now();
+            let frame = viewport.render_lit(&game, light, settings);
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            let tris = frame.triangles;
+            let debug = format!(
+                "{paused_label}{} · tick {} · {}× · {:.0} ms ({:.0}%) · {} tris · seed {}\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
+                game.hud(), game.ticks, time_scale, ms, settings.render_scale * 100.0, tris, game.world_seed,
+                game.position.x, game.position.y, game.position.z,
+                game.velocity.x, game.velocity.y, game.velocity.z,
+                if game.on_ground { "grounded" } else { "airborne" }
+            );
+            let footer = script_error.unwrap_or(debug);
+            (frame, ms, tris, footer, Some(viewport))
+        }
+        Job::Preview { model, light, settings, quality_label, atmo_label, seed, node_name, roughness, metallic, node_count } => {
+            let started = std::time::Instant::now();
+            let frame = model.render_preview_lit(light, settings);
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            let tris = frame.triangles;
+            let mut cam = Camera::default();
+            if let Some((lo, hi)) = model.bounds() { cam.frame(lo, hi); }
+            let eye = cam.eye();
+            let (_, _, fwd) = cam.basis();
+            let footer = Json::obj([
+                ("backend", "neon-core::render (CPU BVH PBR)".into()),
+                ("quality", quality_label.into()),
+                ("atmosphere", atmo_label.into()),
+                ("render_ms", Json::number(ms as f64)),
+                ("triangles", Json::number(tris as f64)),
+                ("seed", Json::number(seed as f64)),
+                ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
+                ("yaw_deg", Json::number(cam.yaw.to_degrees() as f64)),
+                ("pitch_deg", Json::number(cam.pitch.to_degrees() as f64)),
+                ("facing", compass_label(fwd).into()),
+                ("node", node_name.into()),
+                ("roughness", Json::number(roughness)),
+                ("metallic", Json::number(metallic)),
+                ("nodes", Json::number(node_count as f64)),
+            ])
+            .to_compact_string();
+            (frame, ms, tris, footer, None)
+        }
+    })
+    .await;
+
     let mut ws = state.lock().unwrap();
-    let studio = &mut ws.studio;
-    studio.advance();
-    let settings = studio.build_settings(640, 360, true);
-    let frame = studio.render_frame(settings);
-    // Layout read by app.js: width and height (u32, little-endian), RGBA
-    // pixels, then the optional telemetry/debug footer.
-    let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + 512);
+    ws.studio_rendering = false;
+    let (frame, ms, tris, footer, returned_vp) = rendered.map_err(|e| e.to_string())?;
+    if let Some(vp) = returned_vp {
+        ws.studio.restore_viewport(vp);
+    }
+    ws.studio.record_render_stats(ms, tris);
+    drop(ws);
+
+    let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + footer.len());
     pixels.extend_from_slice(&(frame.width as u32).to_le_bytes());
     pixels.extend_from_slice(&(frame.height as u32).to_le_bytes());
     pixels.extend_from_slice(&frame.pixels);
-    let footer = if let Some(game) = &studio.game {
-        let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
-        let debug = format!("{state}{} · tick {} · {}× · {:.0} ms · {} tris · seed {}\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
-            game.hud(), game.ticks, studio.time_scale, studio.last_render_ms, studio.last_triangles, game.world_seed,
-            game.position.x, game.position.y, game.position.z,
-            game.velocity.x, game.velocity.y, game.velocity.z,
-            if game.on_ground { "grounded" } else { "airborne" });
-        studio.script_error.clone().unwrap_or(debug)
-    } else {
-        let mut cam = Camera::default();
-        if let Some((lo, hi)) = studio.model.bounds() { cam.frame(lo, hi); }
-        let eye = cam.eye();
-        let (_, _, fwd) = cam.basis();
-        let node = studio.model.nodes.get(studio.selected);
-        Json::obj([
-            ("backend", "neon-core::render (CPU BVH PBR)".into()),
-            ("quality", studio.quality.label().into()),
-            ("atmosphere", studio.atmosphere.label().into()),
-            ("render_ms", Json::number(studio.last_render_ms as f64)),
-            ("triangles", Json::number(studio.last_triangles as f64)),
-            ("seed", Json::number(studio.active_seed() as f64)),
-            ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
-            ("yaw_deg", Json::number(cam.yaw.to_degrees() as f64)),
-            ("pitch_deg", Json::number(cam.pitch.to_degrees() as f64)),
-            ("facing", compass_label(fwd).into()),
-            ("node", node.map(|n| n.name.clone()).unwrap_or_default().into()),
-            ("roughness", Json::number(node.map(|n| n.roughness as f64).unwrap_or(0.0))),
-            ("metallic", Json::number(node.map(|n| n.metallic as f64).unwrap_or(0.0))),
-            ("nodes", Json::number(studio.model.nodes.len() as f64)),
-        ])
-        .to_compact_string()
-    };
     pixels.extend_from_slice(footer.as_bytes());
     Ok(tauri::ipc::Response::new(pixels))
 }
@@ -1122,6 +1239,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         job: None,
         build_pending: false,
         game_building: false,
+        studio_rendering: false,
     };
     tauri::Builder::default()
         .manage(Mutex::new(ws))

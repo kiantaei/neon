@@ -22,14 +22,222 @@
 //! window presentation and the UI — so the engine gets high sample quality
 //! without a render-thread round trip per frame.
 
+use std::cell::RefCell;
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::mesh::Mesh;
-use crate::raytrace::Occluders;
+use crate::raytrace::{MeshCache, Occluders};
 use crate::texture::Texture;
 use crate::viewport::{Camera, Vec3};
+
+/// Reusable BVH and framebuffer scratch buffers kept across frames to avoid
+/// per-frame allocations and object-space BVH rebuilds.
+#[derive(Default)]
+pub struct RenderCache {
+    meshes: MeshCache,
+    prepared: Vec<Triangle>,
+    hdr_full: Vec<[f32; 3]>,
+    hdr_down: Vec<[f32; 3]>,
+    hdr_scaled: Vec<[f32; 3]>,
+    bloom_bright: Vec<[f32; 3]>,
+    bloom_temp: Vec<[f32; 3]>,
+    pixels: Vec<u8>,
+    fxaa_dst: Vec<u8>,
+}
+
+impl RenderCache {
+    /// Creates an empty render cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops cached object-space mesh BVHs.
+    pub fn clear_meshes(&mut self) {
+        self.meshes.clear();
+    }
+}
+
+/// Horizontal rows per work-stealing task. Small strips stay inside L2 cache
+/// and let fast sky strips rebalance cores onto heavy shadow/reflection rows.
+const CHUNK_ROWS: usize = 8;
+
+struct PoolShared {
+    mu: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+    next_chunk: AtomicUsize,
+}
+
+struct PoolState {
+    generation: u64,
+    active: bool,
+    job_ptr: usize,
+    total_chunks: usize,
+    max_helpers: usize,
+    workers_in_flight: usize,
+}
+
+struct RenderPool {
+    dispatch_lock: Mutex<()>,
+    shared: Arc<PoolShared>,
+    max_workers: usize,
+}
+
+impl RenderPool {
+    fn new() -> Self {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let max_workers = avail.saturating_sub(1);
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new(PoolState {
+                generation: 0,
+                active: false,
+                job_ptr: 0,
+                total_chunks: 0,
+                max_helpers: 0,
+                workers_in_flight: 0,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+            next_chunk: AtomicUsize::new(0),
+        });
+        for worker_id in 0..max_workers {
+            let shared = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(format!("neon-render-{worker_id}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let (job_ptr, total_chunks) = {
+                            let mut state = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                            while !(state.active && state.generation != seen_gen) {
+                                state = shared.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_gen = state.generation;
+                            if worker_id >= state.max_helpers {
+                                continue;
+                            }
+                            state.workers_in_flight += 1;
+                            (state.job_ptr, state.total_chunks)
+                        };
+                        // SAFETY: `job_ptr` points to the caller's stack reference for as
+                        // long as `workers_in_flight > 0` because the caller blocks on `done_cv`.
+                        loop {
+                            let idx = shared.next_chunk.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total_chunks {
+                                break;
+                            }
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let job: &&(dyn Fn(usize) + Sync) =
+                                    unsafe { &*(job_ptr as *const &(dyn Fn(usize) + Sync)) };
+                                job(idx);
+                            }));
+                        }
+                        let mut state = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        state.workers_in_flight -= 1;
+                        if state.workers_in_flight == 0 {
+                            shared.done_cv.notify_all();
+                        }
+                    }
+                });
+        }
+        Self {
+            dispatch_lock: Mutex::new(()),
+            shared,
+            max_workers,
+        }
+    }
+
+    fn dispatch(&self, threads: usize, total_chunks: usize, f: &(dyn Fn(usize) + Sync)) {
+        if threads <= 1 || total_chunks <= 1 || self.max_workers == 0 {
+            for idx in 0..total_chunks {
+                f(idx);
+            }
+            return;
+        }
+        let Ok(_dispatch_guard) = self.dispatch_lock.try_lock() else {
+            for idx in 0..total_chunks {
+                f(idx);
+            }
+            return;
+        };
+        let max_helpers = (threads - 1).min(self.max_workers).min(total_chunks - 1);
+        if max_helpers == 0 {
+            for idx in 0..total_chunks {
+                f(idx);
+            }
+            return;
+        }
+        let job_ref: &(dyn Fn(usize) + Sync) = f;
+        let job_ptr = (&job_ref as *const &(dyn Fn(usize) + Sync)) as usize;
+        self.shared.next_chunk.store(0, Ordering::Release);
+        {
+            let mut state = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.active = true;
+            state.job_ptr = job_ptr;
+            state.total_chunks = total_chunks;
+            state.max_helpers = max_helpers;
+            self.shared.work_cv.notify_all();
+        }
+        // Caller participates in stealing chunks too.
+        loop {
+            let idx = self.shared.next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= total_chunks {
+                break;
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx)));
+        }
+        let mut state = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
+        while state.workers_in_flight > 0 {
+            state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn global_pool() -> &'static RenderPool {
+    static POOL: OnceLock<RenderPool> = OnceLock::new();
+    POOL.get_or_init(RenderPool::new)
+}
+
+thread_local! {
+    static STRIP_SCRATCH: RefCell<(Vec<f32>, Vec<usize>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn srgb_lut() -> &'static [f32; 1025] {
+    static LUT: OnceLock<[f32; 1025]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 1025];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f32 / 1024.0;
+            *slot = if v <= 0.003_130_8 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+        }
+        table
+    })
+}
+
+#[inline]
+fn encode_srgb_fast(v: f32, lut: &[f32; 1025]) -> u8 {
+    let clamped = v.clamp(0.0, 1.0) * 1024.0;
+    let idx = clamped as usize;
+    let frac = clamped - idx as f32;
+    let val = if idx >= 1024 {
+        lut[1024]
+    } else {
+        lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+    };
+    (val * 255.0 + 0.5) as u8
+}
 
 /// Near clip distance in view space.
 pub const NEAR_PLANE: f32 = 0.05;
@@ -696,6 +904,18 @@ impl Frame {
 
 /// Renders `scene` through `camera`.
 pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
+    let mut cache = RenderCache::new();
+    render_cached(scene, camera, settings, &mut cache)
+}
+
+/// Renders `scene` through `camera`, reusing cached object-space BVHs and
+/// scratch framebuffers stored in `cache` for smooth, low-jitter frame pacing.
+pub fn render_cached(
+    scene: &Scene,
+    camera: &Camera,
+    settings: Settings,
+    cache: &mut RenderCache,
+) -> Frame {
     let out_width = settings.width.max(1);
     let out_height = settings.height.max(1);
     let scale = settings.render_scale.clamp(0.5, 1.0);
@@ -708,89 +928,120 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
     let eye = camera.eye();
     let (right, up, forward) = camera.basis();
     let focal = (camera.fov_y * 0.5).tan();
-    let prepared = prepare_triangles(scene, camera, render_width, render_height);
+    prepare_triangles_into(scene, camera, render_width, render_height, &mut cache.prepared);
+    let tri_count = cache.prepared.len();
 
     let threads = resolve_threads(settings.threads, render_height);
     let light = scene.light;
+    let light_dir = light.direction.normalized();
+    let neg_light_dir = light_dir.scale(-1.0);
     let shadows = settings.shadows && light.shadow_samples > 0;
     let need_bvh = shadows || settings.ambient_occlusion > 0 || settings.reflections;
-    // Built once per frame: the hierarchies walk every triangle, far too slow to
-    // do per ray. Shadows, ambient occlusion and glossy reflections read from them.
-    let occluders = need_bvh.then(|| Occluders::new(&scene.instances, &scene.meshes));
-    let bands = split_rows(render_height, threads);
+    // Object-space mesh hierarchies are reused via `cache.meshes`.
+    let occluders = need_bvh.then(|| Occluders::new_cached(&scene.instances, &scene.meshes, &mut cache.meshes));
 
-    let mut band_hdr: Vec<Vec<[f32; 3]>> = Vec::with_capacity(bands.len());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bands.len());
-        for &(row_start, row_end) in &bands {
-            let triangles = &prepared;
-            let occluders = occluders.as_ref();
-            handles.push(scope.spawn(move || {
-                render_band(
-                    Band {
-                        width: render_width,
-                        height: render_height,
-                        row_start,
-                        row_end,
-                        eye,
-                        right,
-                        up,
-                        forward,
-                        focal,
-                        light,
-                        shadows,
-                        sampling,
-                        ambient_occlusion: settings.ambient_occlusion.min(16),
-                        reflections: settings.reflections,
-                        clouds: settings.clouds,
-                    },
-                    triangles,
-                    &scene.textures,
-                    occluders,
-                )
-            }));
-        }
-        for handle in handles {
-            match handle.join() {
-                Ok(band) => band_hdr.push(band),
-                Err(_) => band_hdr.push(Vec::new()),
-            }
-        }
-    });
-
-    let mut hdr_full = Vec::with_capacity(render_width * render_height);
-    for band in &band_hdr {
-        hdr_full.extend_from_slice(band);
-    }
-    if hdr_full.len() < render_width * render_height {
-        hdr_full.resize(render_width * render_height, [0.0; 3]);
-    }
-
-    let mut hdr = if sampling == 1 {
-        hdr_full
-    } else {
-        downsample_hdr(&hdr_full, render_width, render_height, sampling, base_width, base_height)
+    let total_pixels = render_width * render_height;
+    cache.hdr_full.resize(total_pixels, [0.0; 3]);
+    let total_chunks = render_height.div_ceil(CHUNK_ROWS).max(1);
+    let base_band = Band {
+        width: render_width,
+        height: render_height,
+        row_start: 0,
+        row_end: 0,
+        eye,
+        right,
+        up,
+        forward,
+        focal,
+        light,
+        light_dir,
+        neg_light_dir,
+        shadows,
+        sampling,
+        ambient_occlusion: settings.ambient_occlusion.min(16),
+        reflections: settings.reflections,
+        clouds: settings.clouds,
     };
 
-    if base_width != out_width || base_height != out_height {
-        hdr = resample_bilinear_hdr(&hdr, base_width, base_height, out_width, out_height);
-    }
+    // Disjoint horizontal row slices written directly into `hdr_full` (zero copy).
+    let hdr_base = cache.hdr_full.as_mut_ptr() as usize;
+    let prepared = &cache.prepared;
+    let textures = &scene.textures;
+    let occluders_ref = occluders.as_ref();
+    global_pool().dispatch(threads, total_chunks, &|chunk_idx: usize| {
+        let row_start = chunk_idx * CHUNK_ROWS;
+        let row_end = (row_start + CHUNK_ROWS).min(render_height);
+        if row_start >= row_end {
+            return;
+        }
+        let offset = row_start * render_width;
+        let len = (row_end - row_start) * render_width;
+        // SAFETY: distinct `chunk_idx` values map to strictly non-overlapping row ranges
+        // inside `cache.hdr_full`, which stays exclusively borrowed for the dispatch duration.
+        let out_slice = unsafe {
+            std::slice::from_raw_parts_mut((hdr_base as *mut [f32; 3]).add(offset), len)
+        };
+        let mut band = base_band;
+        band.row_start = row_start;
+        band.row_end = row_end;
+        render_band_into(band, prepared, textures, occluders_ref, out_slice);
+    });
+
+    let active_hdr: &mut Vec<[f32; 3]> = if sampling == 1 {
+        &mut cache.hdr_full
+    } else {
+        downsample_hdr_into(
+            &cache.hdr_full,
+            render_width,
+            render_height,
+            sampling,
+            base_width,
+            base_height,
+            &mut cache.hdr_down,
+        );
+        &mut cache.hdr_down
+    };
+
+    let final_hdr: &mut Vec<[f32; 3]> = if base_width != out_width || base_height != out_height {
+        resample_bilinear_hdr_into(
+            active_hdr,
+            base_width,
+            base_height,
+            out_width,
+            out_height,
+            &mut cache.hdr_scaled,
+        );
+        &mut cache.hdr_scaled
+    } else {
+        active_hdr
+    };
 
     if settings.bloom > 0.0 && out_width >= 8 && out_height >= 8 {
-        apply_bloom(&mut hdr, out_width, out_height, settings.bloom_threshold, settings.bloom);
+        apply_bloom_cached(
+            final_hdr,
+            out_width,
+            out_height,
+            settings.bloom_threshold,
+            settings.bloom,
+            &mut cache.bloom_bright,
+            &mut cache.bloom_temp,
+        );
     }
 
-    let mut pixels = postprocess_tonemap(&hdr, out_width, out_height, &settings);
+    postprocess_tonemap_into(final_hdr, out_width, out_height, &settings, &mut cache.pixels);
 
-    if settings.fxaa && out_width >= 4 && out_height >= 4 {
-        pixels = apply_fxaa(&pixels, out_width, out_height);
-    }
+    let pixels = if settings.fxaa && out_width >= 4 && out_height >= 4 {
+        apply_fxaa_into(&cache.pixels, out_width, out_height, &mut cache.fxaa_dst);
+        cache.fxaa_dst.clone()
+    } else {
+        cache.pixels.clone()
+    };
 
     Frame {
         width: out_width,
         height: out_height,
         pixels,
-        triangles: prepared.len(),
+        triangles: tri_count,
     }
 }
 
@@ -827,10 +1078,10 @@ fn value_noise(x: f32, y: f32) -> f32 {
     a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy
 }
 
-fn fbm(mut x: f32, mut y: f32) -> f32 {
+fn fbm_oct(mut x: f32, mut y: f32, octaves: usize) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;
-    for _ in 0..4 {
+    for _ in 0..octaves {
         sum += amp * value_noise(x, y);
         x = x * 2.03 + 17.1;
         y = y * 2.01 - 11.3;
@@ -860,35 +1111,46 @@ fn sample_sky(dir: Vec3, light: &Light, clouds: bool) -> [f32; 3] {
         ];
     }
 
-    let elev = d.y.clamp(0.0, 1.0).powf(0.55);
+    let elev = d.y.clamp(0.0, 1.0).sqrt();
     let mut sky = [
         light.sky_bottom[0] * (1.0 - elev) + light.sky_top[0] * elev,
         light.sky_bottom[1] * (1.0 - elev) + light.sky_top[1] * elev,
         light.sky_bottom[2] * (1.0 - elev) + light.sky_top[2] * elev,
     ];
 
-    // Mie forward scattering haze + horizon sun warmth.
-    let horizon_band = (1.0 - d.y).powi(4);
-    let mie = sun_dot.powf(10.0) * 0.35 + sun_dot.powf(64.0) * 0.85 + horizon_band * sun_dot.powi(2) * 0.45;
-    let sun_disk = ((sun_dot - 0.9985) / 0.0014).clamp(0.0, 1.0).powi(2) * 5.2;
+    // Fast integer powers replace expensive `powf` in the per-pixel sky loop.
+    let one_m = 1.0 - d.y;
+    let h2 = one_m * one_m;
+    let horizon_band = h2 * h2;
+    let sd2 = sun_dot * sun_dot;
+    let sd4 = sd2 * sd2;
+    let sd8 = sd4 * sd4;
+    let sd64 = { let s16 = sd8 * sd8; let s32 = s16 * s16; s32 * s32 };
+    let mie = sd8 * sd2 * 0.35 + sd64 * 0.85 + horizon_band * sd2 * 0.45;
+    let sun_disk = if sun_dot > 0.9985 {
+        let s = ((sun_dot - 0.9985) / 0.0014).min(1.0);
+        s * s * 5.2
+    } else {
+        0.0
+    };
     for c in 0..3 {
         sky[c] += light.color[c] * (mie * 0.65 + sun_disk);
     }
 
-    // Layered procedural fBM clouds with sun silver-lining.
+    // Layered procedural fBM clouds with sun silver-lining (3+2+1 octaves for speed).
     if clouds && d.y > 0.03 {
         let proj = 1.0 / (d.y + 0.14);
         let u = d.x * proj * 1.15 + 3.4;
         let v = d.z * proj * 1.15 - 1.7;
-        let density = fbm(u, v);
-        let detail = fbm(u * 2.1 + 5.2, v * 2.1 - 3.8);
+        let density = fbm_oct(u, v, 3);
+        let detail = fbm_oct(u * 2.1 + 5.2, v * 2.1 - 3.8, 2);
         let raw = density * 0.72 + detail * 0.28;
         let fade = ((d.y - 0.03) / 0.22).clamp(0.0, 1.0);
         let coverage = ((raw - 0.47) / 0.30).clamp(0.0, 1.0) * fade;
         if coverage > 0.001 {
-            let sun_step = fbm(u + sun.x * 0.22, v + sun.z * 0.22);
+            let sun_step = value_noise(u + sun.x * 0.22, v + sun.z * 0.22);
             let lit = (0.45 + 0.85 * (0.55 - sun_step + sun_dot * 0.45)).clamp(0.2, 1.35);
-            let rim = sun_dot.powf(8.0) * 0.9 * (1.0 - coverage * 0.6);
+            let rim = sd8 * 0.9 * (1.0 - coverage * 0.6);
             for c in 0..3 {
                 let cloud_col = (light.ambient[c] * 1.9 + light.color[c] * light.intensity * 0.34) * lit
                     + light.color[c] * rim * 0.45;
@@ -900,7 +1162,7 @@ fn sample_sky(dir: Vec3, light: &Light, clouds: bool) -> [f32; 3] {
 }
 
 /// Fast direct shading used for secondary reflection bounce hits.
-fn shade_secondary(hit_point: Vec3, hit_normal: Vec3, mat: Material, light: &Light, occluders: &Occluders, view_dir: Vec3, clouds: bool) -> [f32; 3] {
+fn shade_secondary(hit_point: Vec3, hit_normal: Vec3, mat: Material, light: &Light, occluders: &Occluders, view_dir: Vec3, _clouds: bool) -> [f32; 3] {
     let n = hit_normal.normalized();
     let l = light.direction.normalized();
     let n_l = n.dot(l).max(0.0);
@@ -915,7 +1177,8 @@ fn shade_secondary(hit_point: Vec3, hit_normal: Vec3, mat: Material, light: &Lig
     let metal = mat.metallic.clamp(0.0, 1.0);
     let spec = n_h.powf(2.0 / (rough * rough).max(0.01)) * (0.15 + 0.85 * metal);
     let hemi = 0.5 * n.y + 0.5;
-    let sky_env = sample_sky(n.scale(2.0 * n.dot(view_dir)).sub(view_dir), light, clouds);
+    // Skip procedural cloud octaves inside glossy reflection bounces for smooth FPS.
+    let sky_env = sample_sky(n.scale(2.0 * n.dot(view_dir)).sub(view_dir), light, false);
     let mut out = [0.0f32; 3];
     for c in 0..3 {
         let albedo = mat.color[c];
@@ -1083,6 +1346,7 @@ struct Triangle {
     sa: [f32; 2],
     sb: [f32; 2],
     sc: [f32; 2],
+    inv_area: f32,
     // texture coordinates and estimated mipmap level
     uv: [[f32; 2]; 3],
     lod: f32,
@@ -1102,6 +1366,8 @@ struct Band {
     forward: Vec3,
     focal: f32,
     light: Light,
+    light_dir: Vec3,
+    neg_light_dir: Vec3,
     shadows: bool,
     sampling: usize,
     ambient_occlusion: u32,
@@ -1117,30 +1383,16 @@ fn mul(a: Vec3, b: Vec3) -> Vec3 {
 
 fn resolve_threads(requested: usize, rows: usize) -> usize {
     let threads = if requested == 0 {
-        std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|value| value.get())
-            .unwrap_or(1)
-            .min(8)
+            .unwrap_or(1);
+        // Reserve one logical thread on 6+ thread machines so OS/UI/GPU/audio
+        // stay responsive and frame pacing remains steady.
+        if avail >= 6 { avail - 1 } else { avail }.min(8)
     } else {
         requested
     };
     threads.clamp(1, rows.max(1))
-}
-
-fn split_rows(rows: usize, threads: usize) -> Vec<(usize, usize)> {
-    let threads = threads.max(1).min(rows.max(1));
-    let mut bands = Vec::with_capacity(threads);
-    let chunk = rows.div_ceil(threads);
-    let mut start = 0;
-    while start < rows {
-        let end = (start + chunk).min(rows);
-        bands.push((start, end));
-        start = end;
-    }
-    if bands.is_empty() {
-        bands.push((0, 0));
-    }
-    bands
 }
 
 /// World → view for one point.
@@ -1172,26 +1424,37 @@ fn to_screen(
     ])
 }
 
-fn prepare_triangles(
+fn prepare_triangles_into(
     scene: &Scene,
     camera: &Camera,
     width: usize,
     height: usize,
-) -> Vec<Triangle> {
+    triangles: &mut Vec<Triangle>,
+) {
+    triangles.clear();
     let eye = camera.eye();
     let (right, up, forward) = camera.basis();
     let focal = (camera.fov_y * 0.5).tan();
-    let mut triangles = Vec::new();
+    let zero_cv = (Vec3::default(), Vec3::default(), [0.0f32; 2]);
 
     for instance in &scene.instances {
         let Some(mesh) = scene.meshes.get(instance.mesh) else {
             continue;
         };
+        let tex_dims = instance
+            .material
+            .texture
+            .and_then(|id| scene.textures.get(id as usize))
+            .map(|texture| {
+                let (tw, th) = texture.size();
+                (tw * th) as f32
+            });
         for face in mesh.indices.chunks(3) {
             if face.len() < 3 {
                 continue;
             }
-            let mut polygon: Vec<ClipVertex> = Vec::with_capacity(4);
+            let mut polygon = [zero_cv; 3];
+            let mut poly_len = 0usize;
             for (corner_i, &index) in face.iter().enumerate() {
                 let Some(vertex) = mesh.vertices.get(index as usize) else {
                     continue;
@@ -1205,17 +1468,18 @@ fn prepare_triangles(
                     .get(index as usize)
                     .copied()
                     .unwrap_or([corner_i as f32 * 0.5, 0.0]);
-                polygon.push((to_view(world, eye, right, up, forward), normal, uv));
+                polygon[poly_len] = (to_view(world, eye, right, up, forward), normal, uv);
+                poly_len += 1;
             }
-            if polygon.len() < 3 {
+            if poly_len < 3 {
                 continue;
             }
-            let clipped = clip_near(&polygon);
-            if clipped.len() < 3 {
+            let (clipped, clip_len) = clip_near_stack(&polygon[..poly_len]);
+            if clip_len < 3 {
                 continue;
             }
             let anchor = clipped[0];
-            for index in 1..clipped.len() - 1 {
+            for index in 1..clip_len - 1 {
                 let a = anchor;
                 let b = clipped[index];
                 let c = clipped[index + 1];
@@ -1226,17 +1490,16 @@ fn prepare_triangles(
                 ) else {
                     continue;
                 };
+                let area = edge(sa, sb, sc);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
                 let uv = [a.2, b.2, c.2];
-                let lod = instance
-                    .material
-                    .texture
-                    .and_then(|id| scene.textures.get(id as usize))
-                    .map_or(0.0, |texture| {
-                        let (w, h) = texture.size();
-                        let cover = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| edge(p, q, r).abs();
-                        let texels = cover(uv[0], uv[1], uv[2]) * (w * h) as f32;
-                        0.5 * (texels / cover(sa, sb, sc).max(1e-6)).max(1.0).log2()
-                    });
+                let lod = tex_dims.map_or(0.0, |tex_area| {
+                    let texels = edge(uv[0], uv[1], uv[2]).abs() * tex_area;
+                    0.5 * (texels / area.abs().max(1e-6)).max(1.0).log2()
+                });
                 triangles.push(Triangle {
                     va: a.0,
                     vb: b.0,
@@ -1247,6 +1510,7 @@ fn prepare_triangles(
                     sa,
                     sb,
                     sc,
+                    inv_area,
                     uv,
                     lod,
                     material: instance.material,
@@ -1254,24 +1518,25 @@ fn prepare_triangles(
             }
         }
     }
-    triangles
 }
 
 /// View-space position, view-space normal, and texture coordinate.
 type ClipVertex = (Vec3, Vec3, [f32; 2]);
 
-/// Clips a view-space polygon against the near plane.
-fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
-    let mut output: Vec<ClipVertex> = Vec::with_capacity(polygon.len() + 1);
-    for index in 0..polygon.len() {
+fn clip_near_stack(polygon: &[ClipVertex]) -> ([ClipVertex; 8], usize) {
+    let mut output = [(Vec3::default(), Vec3::default(), [0.0f32; 2]); 8];
+    let mut count = 0usize;
+    let n = polygon.len();
+    for index in 0..n {
         let current = polygon[index];
-        let next = polygon[(index + 1) % polygon.len()];
+        let next = polygon[(index + 1) % n];
         let current_inside = current.0.z >= NEAR_PLANE;
         let next_inside = next.0.z >= NEAR_PLANE;
-        if current_inside {
-            output.push(current);
+        if current_inside && count < 8 {
+            output[count] = current;
+            count += 1;
         }
-        if current_inside != next_inside {
+        if current_inside != next_inside && count < 8 {
             let t = (NEAR_PLANE - current.0.z) / (next.0.z - current.0.z);
             let mut position = lerp(current.0, next.0, t);
             position.z = NEAR_PLANE;
@@ -1280,10 +1545,17 @@ fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
                 current.2[0] + (next.2[0] - current.2[0]) * t,
                 current.2[1] + (next.2[1] - current.2[1]) * t,
             ];
-            output.push((position, normal, uv));
+            output[count] = (position, normal, uv);
+            count += 1;
         }
     }
-    output
+    (output, count)
+}
+
+#[cfg(test)]
+fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
+    let (out, len) = clip_near_stack(polygon);
+    out[..len].to_vec()
 }
 
 fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
@@ -1310,187 +1582,173 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], textures: &[Arc<Texture>], occluders: Option<&Occluders>) -> Vec<[f32; 3]> {
+fn render_band_into(
+    band: Band,
+    triangles: &[Triangle],
+    textures: &[Arc<Texture>],
+    occluders: Option<&Occluders>,
+    hdr: &mut [[f32; 3]],
+) {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
-    let mut hdr = vec![[0.0f32; 3]; rows * width];
-    let mut depth = vec![f32::INFINITY; rows * width];
-    let mut visible = vec![NO_TRIANGLE; rows * width];
+    let len = rows * width;
 
-    let aspect = width as f32 / band.height.max(1) as f32;
-    for y in band.row_start..band.row_end {
-        let ny = (1.0 - 2.0 * (y as f32 + 0.5) / band.height.max(1) as f32) * band.focal;
-        let row = y - band.row_start;
-        for x in 0..width {
-            let nx = (2.0 * (x as f32 + 0.5) / width as f32 - 1.0) * band.focal * aspect;
-            let ray = band
-                .forward
-                .add(band.right.scale(nx))
-                .add(band.up.scale(ny));
-            hdr[row * width + x] = sample_sky(ray, &band.light, band.clouds);
-        }
-    }
+    STRIP_SCRATCH.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let (depth, visible) = &mut *borrow;
+        depth.clear();
+        depth.resize(len, f32::INFINITY);
+        visible.clear();
+        visible.resize(len, NO_TRIANGLE);
 
-    // Pass 1: find the nearest triangle for every sample. No lighting here.
-    for (id, triangle) in triangles.iter().enumerate() {
-        let area = edge(triangle.sa, triangle.sb, triangle.sc);
-        if area.abs() < 1e-6 {
-            continue;
-        }
-        let min_x = triangle
-            .sa[0]
-            .min(triangle.sb[0])
-            .min(triangle.sc[0])
-            .floor()
-            .clamp(0.0, width as f32 - 1.0) as usize;
-        let max_x = triangle
-            .sa[0]
-            .max(triangle.sb[0])
-            .max(triangle.sc[0])
-            .ceil()
-            .clamp(0.0, width as f32 - 1.0) as usize;
-        let min_y = triangle
-            .sa[1]
-            .min(triangle.sb[1])
-            .min(triangle.sc[1])
-            .floor()
-            .max(band.row_start as f32)
-            .min(band.row_end as f32 - 1.0);
-        let max_y = triangle
-            .sa[1]
-            .max(triangle.sb[1])
-            .max(triangle.sc[1])
-            .ceil()
-            .min(band.row_end as f32 - 1.0);
-        if max_y < 0.0 || min_y > max_y {
-            continue;
-        }
-        let min_y = min_y as usize;
-        let max_y = max_y as usize;
-
-        let inv_area = 1.0 / area;
-        for y in min_y..=max_y {
-            let row = y - band.row_start;
-            for x in min_x..=max_x {
-                let sample = [x as f32 + 0.5, y as f32 + 0.5];
-                let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
-                if !(w0.is_finite() && w1.is_finite() && w2.is_finite()) {
-                    continue;
-                }
-                let iz = w0 / triangle.va.z + w1 / triangle.vb.z + w2 / triangle.vc.z;
-                if iz <= 0.0 {
-                    continue;
-                }
-                let z = 1.0 / iz;
-                let slot = row * width + x;
-                if z >= depth[slot] {
-                    continue;
-                }
-                depth[slot] = z;
-                visible[slot] = id;
+        let aspect = width as f32 / band.height.max(1) as f32;
+        let inv_h = 1.0 / band.height.max(1) as f32;
+        let inv_w = 1.0 / width.max(1) as f32;
+        let f_aspect = band.focal * aspect;
+        for y in band.row_start..band.row_end {
+            let ny = (1.0 - 2.0 * (y as f32 + 0.5) * inv_h) * band.focal;
+            let row_offset = (y - band.row_start) * width;
+            let row_dir = band.forward.add(band.up.scale(ny));
+            for x in 0..width {
+                let nx = (2.0 * (x as f32 + 0.5) * inv_w - 1.0) * f_aspect;
+                let ray = row_dir.add(band.right.scale(nx));
+                hdr[row_offset + x] = sample_sky(ray, &band.light, band.clouds);
             }
         }
-    }
 
-    // Pass 2: light each covered sample exactly once.
-    for (slot, &id) in visible.iter().enumerate() {
-        if id == NO_TRIANGLE {
-            continue;
-        }
-        let triangle = &triangles[id];
-        let x = slot % width;
-        let y = band.row_start + slot / width;
-        let sample = [x as f32 + 0.5, y as f32 + 0.5];
-        let inv_area = 1.0 / edge(triangle.sa, triangle.sb, triangle.sc);
-        let [w0, w1, w2] = barycentric(triangle, inv_area, sample);
-        let z = depth[slot];
-
-        let x_view = (w0 * triangle.va.x / triangle.va.z
-            + w1 * triangle.vb.x / triangle.vb.z
-            + w2 * triangle.vc.x / triangle.vc.z)
-            * z;
-        let y_view = (w0 * triangle.va.y / triangle.va.z
-            + w1 * triangle.vb.y / triangle.vb.z
-            + w2 * triangle.vc.y / triangle.vc.z)
-            * z;
-        let normal = Vec3::new(
-            (w0 * triangle.na.x / triangle.va.z
-                + w1 * triangle.nb.x / triangle.vb.z
-                + w2 * triangle.nc.x / triangle.vc.z)
-                * z,
-            (w0 * triangle.na.y / triangle.va.z
-                + w1 * triangle.nb.y / triangle.vb.z
-                + w2 * triangle.nc.y / triangle.vc.z)
-                * z,
-            (w0 * triangle.na.z / triangle.va.z
-                + w1 * triangle.nb.z / triangle.vb.z
-                + w2 * triangle.nc.z / triangle.vc.z)
-                * z,
-        )
-        .normalized();
-
-        let view_point = Vec3::new(x_view, y_view, z);
-        let world = band
-            .eye
-            .add(band.right.scale(view_point.x))
-            .add(band.up.scale(view_point.y))
-            .add(band.forward.scale(view_point.z));
-
-        // Interleaved gradient noise breaks up concentric penumbra rings into
-        // smooth filmic shadows while staying 100% deterministic per pixel.
-        let ign = (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
-        let sub = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
-            / (band.sampling * band.sampling) as f32;
-        let turn = (ign + sub).fract();
-        let visibility = match occluders {
-            Some(occluders) if band.shadows => {
-                // Supersamples share the work: each casts part of the rays.
-                let rays = band
-                    .light
-                    .shadow_samples
-                    .clamp(1, 8)
-                    .div_ceil(band.sampling as u32);
-                shadow_visibility(world, normal, occluders, &band.light, rays, turn)
+        // Pass 1: incremental edge-function rasterizer into L2-resident strip buffers.
+        let wf = width as f32;
+        for (id, triangle) in triangles.iter().enumerate() {
+            let min_xf = triangle.sa[0].min(triangle.sb[0]).min(triangle.sc[0]).floor();
+            let max_xf = triangle.sa[0].max(triangle.sb[0]).max(triangle.sc[0]).ceil();
+            if max_xf < 0.0 || min_xf >= wf {
+                continue;
             }
-            _ => 1.0,
-        };
-        let occlusion = match occluders {
-            Some(occluders) if band.ambient_occlusion > 0 => {
-                ambient_visibility(world, normal, occluders, band.ambient_occlusion, turn)
+            let min_yf = triangle.sa[1].min(triangle.sb[1]).min(triangle.sc[1]).floor();
+            let max_yf = triangle.sa[1].max(triangle.sb[1]).max(triangle.sc[1]).ceil();
+            let r_start = band.row_start as f32;
+            let r_end = band.row_end as f32;
+            if max_yf < r_start || min_yf >= r_end {
+                continue;
             }
-            _ => 1.0,
-        };
-        let mut material = triangle.material;
-        if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
-            let corner = [triangle.va.z, triangle.vb.z, triangle.vc.z];
-            let uv = [0, 1].map(|k| {
-                let weighted = w0 * triangle.uv[0][k] / corner[0]
-                    + w1 * triangle.uv[1][k] / corner[1]
-                    + w2 * triangle.uv[2][k] / corner[2];
-                weighted * z
-            });
-            let texel = texture.sample(uv, triangle.lod);
-            for (channel, value) in material.color.iter_mut().zip(texel) {
-                *channel *= value;
+            let min_x = min_xf.clamp(0.0, wf - 1.0) as usize;
+            let max_x = max_xf.clamp(0.0, wf - 1.0) as usize;
+            let min_y = min_yf.max(r_start).min(r_end - 1.0) as usize;
+            let max_y = max_yf.max(r_start).min(r_end - 1.0) as usize;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+
+            let inv_area = triangle.inv_area;
+            let inv_za = 1.0 / triangle.va.z;
+            let inv_zb = 1.0 / triangle.vb.z;
+            let inv_zc = 1.0 / triangle.vc.z;
+            let dw0_dx = (triangle.sb[1] - triangle.sc[1]) * inv_area;
+            let dw1_dx = (triangle.sc[1] - triangle.sa[1]) * inv_area;
+            let dw2_dx = (triangle.sa[1] - triangle.sb[1]) * inv_area;
+            let start_x = min_x as f32 + 0.5;
+            for y in min_y..=max_y {
+                let py = y as f32 + 0.5;
+                let row_offset = (y - band.row_start) * width;
+                let sample = [start_x, py];
+                let mut w0 = edge(triangle.sb, triangle.sc, sample) * inv_area;
+                let mut w1 = edge(triangle.sc, triangle.sa, sample) * inv_area;
+                let mut w2 = edge(triangle.sa, triangle.sb, sample) * inv_area;
+                for x in min_x..=max_x {
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let iz = w0 * inv_za + w1 * inv_zb + w2 * inv_zc;
+                        if iz > 0.0 && iz.is_finite() {
+                            let z = 1.0 / iz;
+                            let slot = row_offset + x;
+                            if z < depth[slot] {
+                                depth[slot] = z;
+                                visible[slot] = id;
+                            }
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                    w2 += dw2_dx;
+                }
             }
         }
-        hdr[slot] = shade_full(
-            world,
-            normal,
-            material,
-            &band.light,
-            band.eye,
-            visibility,
-            occlusion,
-            occluders,
-            band.reflections,
-            band.clouds,
-        );
-    }
-    hdr
+
+        // Pass 2: shade each visible pixel exactly once.
+        for (slot, &id) in visible.iter().enumerate() {
+            if id == NO_TRIANGLE {
+                continue;
+            }
+            let triangle = &triangles[id];
+            let x = slot % width;
+            let y = band.row_start + slot / width;
+            let sample = [x as f32 + 0.5, y as f32 + 0.5];
+            let [w0, w1, w2] = barycentric(triangle, triangle.inv_area, sample);
+            let z = depth[slot];
+
+            let inv_za = w0 / triangle.va.z;
+            let inv_zb = w1 / triangle.vb.z;
+            let inv_zc = w2 / triangle.vc.z;
+            let x_view = (inv_za * triangle.va.x + inv_zb * triangle.vb.x + inv_zc * triangle.vc.x) * z;
+            let y_view = (inv_za * triangle.va.y + inv_zb * triangle.vb.y + inv_zc * triangle.vc.y) * z;
+            let normal = Vec3::new(
+                (inv_za * triangle.na.x + inv_zb * triangle.nb.x + inv_zc * triangle.nc.x) * z,
+                (inv_za * triangle.na.y + inv_zb * triangle.nb.y + inv_zc * triangle.nc.y) * z,
+                (inv_za * triangle.na.z + inv_zb * triangle.nb.z + inv_zc * triangle.nc.z) * z,
+            )
+            .normalized();
+
+            let world = band
+                .eye
+                .add(band.right.scale(x_view))
+                .add(band.up.scale(y_view))
+                .add(band.forward.scale(z));
+
+            let ign = (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
+            let sub = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
+                / (band.sampling * band.sampling) as f32;
+            let turn = (ign + sub).fract();
+            let visibility = match occluders {
+                Some(occluders) if band.shadows => {
+                    let rays = band
+                        .light
+                        .shadow_samples
+                        .clamp(1, 8)
+                        .div_ceil(band.sampling as u32);
+                    shadow_visibility(world, normal, occluders, &band.light, rays, turn)
+                }
+                _ => 1.0,
+            };
+            let occlusion = match occluders {
+                Some(occluders) if band.ambient_occlusion > 0 => {
+                    ambient_visibility(world, normal, occluders, band.ambient_occlusion, turn)
+                }
+                _ => 1.0,
+            };
+            let mut material = triangle.material;
+            if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
+                let uv = [0, 1].map(|k| {
+                    (inv_za * triangle.uv[0][k] + inv_zb * triangle.uv[1][k] + inv_zc * triangle.uv[2][k]) * z
+                });
+                let texel = texture.sample(uv, triangle.lod);
+                for (channel, value) in material.color.iter_mut().zip(texel) {
+                    *channel *= value;
+                }
+            }
+            let _ = (band.light_dir, band.neg_light_dir);
+            hdr[slot] = shade_full(
+                world,
+                normal,
+                material,
+                &band.light,
+                band.eye,
+                visibility,
+                occlusion,
+                occluders,
+                band.reflections,
+                band.clouds,
+            );
+        }
+    });
 }
 
 /// The golden angle: successive turns by it never line up.
@@ -1571,15 +1829,16 @@ fn ambient_visibility(
     1.0 - STRENGTH * hits as f32 / rays as f32
 }
 
-fn downsample_hdr(
+fn downsample_hdr_into(
     source: &[[f32; 3]],
     render_width: usize,
     render_height: usize,
     sampling: usize,
     width: usize,
     height: usize,
-) -> Vec<[f32; 3]> {
-    let mut out = vec![[0.0f32; 3]; width * height];
+    out: &mut Vec<[f32; 3]>,
+) {
+    out.resize(width * height, [0.0; 3]);
     let inv = 1.0 / (sampling * sampling) as f32;
     for y in 0..height {
         for x in 0..width {
@@ -1597,24 +1856,27 @@ fn downsample_hdr(
             out[y * width + x] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
         }
     }
-    out
 }
 
-fn resample_bilinear_hdr(
+fn resample_bilinear_hdr_into(
     source: &[[f32; 3]],
     sw: usize,
     sh: usize,
     dw: usize,
     dh: usize,
-) -> Vec<[f32; 3]> {
-    let mut out = vec![[0.0f32; 3]; dw * dh];
+    out: &mut Vec<[f32; 3]>,
+) {
+    out.resize(dw * dh, [0.0; 3]);
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
     for y in 0..dh {
-        let fy = (y as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let fy = (y as f32 + 0.5) * sy_scale - 0.5;
         let y0 = fy.floor().clamp(0.0, (sh - 1) as f32) as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = (fy - fy.floor()).clamp(0.0, 1.0);
+        let row_out = y * dw;
         for x in 0..dw {
-            let fx = (x as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let fx = (x as f32 + 0.5) * sx_scale - 0.5;
             let x0 = fx.floor().clamp(0.0, (sw - 1) as f32) as usize;
             let x1 = (x0 + 1).min(sw - 1);
             let wx = (fx - fx.floor()).clamp(0.0, 1.0);
@@ -1628,17 +1890,24 @@ fn resample_bilinear_hdr(
                 let bot = p01[k] * (1.0 - wx) + p11[k] * wx;
                 c[k] = top * (1.0 - wy) + bot * wy;
             }
-            out[y * dw + x] = c;
+            out[row_out + x] = c;
         }
     }
-    out
 }
 
-/// Separable half-res HDR Gaussian bloom with soft luminance knee.
-fn apply_bloom(hdr: &mut [[f32; 3]], width: usize, height: usize, threshold: f32, strength: f32) {
+/// Separable half-res HDR Gaussian bloom with soft luminance knee and reused buffers.
+fn apply_bloom_cached(
+    hdr: &mut [[f32; 3]],
+    width: usize,
+    height: usize,
+    threshold: f32,
+    strength: f32,
+    bright: &mut Vec<[f32; 3]>,
+    temp: &mut Vec<[f32; 3]>,
+) {
     let bw = (width / 2).max(1);
     let bh = (height / 2).max(1);
-    let mut bright = vec![[0.0f32; 3]; bw * bh];
+    bright.resize(bw * bh, [0.0; 3]);
     let knee = threshold * 0.35 + 1e-4;
     for y in 0..bh {
         let sy = (y * 2).min(height - 1);
@@ -1655,7 +1924,7 @@ fn apply_bloom(hdr: &mut [[f32; 3]], width: usize, height: usize, threshold: f32
     }
 
     const KERNEL: [f32; 5] = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
-    let mut temp = vec![[0.0f32; 3]; bw * bh];
+    temp.resize(bw * bh, [0.0; 3]);
     for _pass in 0..2 {
         for y in 0..bh {
             let row = y * bw;
@@ -1686,13 +1955,15 @@ fn apply_bloom(hdr: &mut [[f32; 3]], width: usize, height: usize, threshold: f32
         }
     }
 
+    let bx_scale = bw as f32 / width as f32;
+    let by_scale = bh as f32 / height as f32;
     for y in 0..height {
-        let fy = (y as f32 + 0.5) * (bh as f32 / height as f32) - 0.5;
+        let fy = (y as f32 + 0.5) * by_scale - 0.5;
         let y0 = fy.floor().clamp(0.0, (bh - 1) as f32) as usize;
         let y1 = (y0 + 1).min(bh - 1);
         let wy = (fy - fy.floor()).clamp(0.0, 1.0);
         for x in 0..width {
-            let fx = (x as f32 + 0.5) * (bw as f32 / width as f32) - 0.5;
+            let fx = (x as f32 + 0.5) * bx_scale - 0.5;
             let x0 = fx.floor().clamp(0.0, (bw - 1) as f32) as usize;
             let x1 = (x0 + 1).min(bw - 1);
             let wx = (fx - fx.floor()).clamp(0.0, 1.0);
@@ -1706,23 +1977,33 @@ fn apply_bloom(hdr: &mut [[f32; 3]], width: usize, height: usize, threshold: f32
     }
 }
 
-fn postprocess_tonemap(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settings) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 4];
+fn postprocess_tonemap_into(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settings, out: &mut Vec<u8>) {
+    out.resize(width * height * 4, 255);
     let inv_w = 1.0 / width.max(1) as f32;
     let inv_h = 1.0 / height.max(1) as f32;
     let ca = s.chromatic_aberration.clamp(0.0, 0.01);
+    let grade_exp = (1.0 / s.contrast.clamp(0.75, 1.4)).clamp(0.78, 1.15);
+    let mut grade_lut = [0.0f32; 513];
+    for (i, slot) in grade_lut.iter_mut().enumerate() {
+        *slot = (i as f32 / 512.0).powf(grade_exp);
+    }
+    let lut_srgb = srgb_lut();
     let sample_ch = |u: f32, v: f32, ch: usize| -> f32 {
         let sx = (u.clamp(0.0, 1.0) * (width - 1) as f32).round() as usize;
         let sy = (v.clamp(0.0, 1.0) * (height - 1) as f32).round() as usize;
         hdr[sy * width + sx][ch]
     };
+    let vig_strength = s.vignette.clamp(0.0, 0.8) * 2.1;
+    let exposure = s.exposure;
+    let saturation = s.saturation;
     for y in 0..height {
         let v = (y as f32 + 0.5) * inv_h;
         let dy = v - 0.5;
+        let dy2 = dy * dy;
         for x in 0..width {
             let u = (x as f32 + 0.5) * inv_w;
             let dx = u - 0.5;
-            let dist2 = dx * dx + dy * dy;
+            let dist2 = dx * dx + dy2;
             let base = hdr[y * width + x];
             let linear = if ca > 0.0001 {
                 let shift = ca * dist2 * 4.0;
@@ -1735,39 +2016,39 @@ fn postprocess_tonemap(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settin
                 base
             };
 
-            let vig = (1.0 - s.vignette.clamp(0.0, 0.8) * dist2 * 2.1).clamp(0.32, 1.0);
+            let vig = (1.0 - vig_strength * dist2).clamp(0.32, 1.0);
+            let gain = exposure * vig;
             let mut mapped = [0.0f32; 3];
-            // Soft-toe filmic contrast preserves deep shadow detail (no #000000 crush).
-            let grade_exp = (1.0 / s.contrast.clamp(0.75, 1.4)).clamp(0.78, 1.15);
             for c in 0..3 {
-                let x_val = (linear[c] * s.exposure * vig).max(0.0);
+                let x_val = (linear[c] * gain).max(0.0);
                 let aces = (x_val * (2.51 * x_val + 0.03) / (x_val * (2.43 * x_val + 0.59) + 0.14))
-                    .clamp(0.0, 1.0);
-                mapped[c] = aces.powf(grade_exp).clamp(0.0, 1.0);
+                    .clamp(0.0, 1.0) * 512.0;
+                let idx = aces as usize;
+                mapped[c] = if idx >= 512 {
+                    grade_lut[512]
+                } else {
+                    let frac = aces - idx as f32;
+                    grade_lut[idx] + (grade_lut[idx + 1] - grade_lut[idx]) * frac
+                };
             }
             let luma = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
             let offset = (y * width + x) * 4;
             for c in 0..3 {
-                let graded = (luma + (mapped[c] - luma) * s.saturation).clamp(0.0, 1.0);
-                let encoded = if graded <= 0.003_130_8 {
-                    12.92 * graded
-                } else {
-                    1.055 * graded.powf(1.0 / 2.4) - 0.055
-                };
-                out[offset + c] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let graded = luma + (mapped[c] - luma) * saturation;
+                out[offset + c] = encode_srgb_fast(graded, lut_srgb);
             }
             out[offset + 3] = 255;
         }
     }
-    out
 }
 
-/// Fast luma-based FXAA edge smoothing pass on an RGBA8 image.
-fn apply_fxaa(src: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut dst = src.to_vec();
-    let luma = |x: usize, y: usize| -> f32 {
+/// Fast integer-luma FXAA edge smoothing pass reusing `dst`.
+fn apply_fxaa_into(src: &[u8], width: usize, height: usize, dst: &mut Vec<u8>) {
+    dst.resize(src.len(), 255);
+    dst.copy_from_slice(src);
+    let luma = |x: usize, y: usize| -> i32 {
         let i = (y * width + x) * 4;
-        0.299 * src[i] as f32 + 0.587 * src[i + 1] as f32 + 0.114 * src[i + 2] as f32
+        (77 * src[i] as i32 + 150 * src[i + 1] as i32 + 29 * src[i + 2] as i32) >> 8
     };
     for y in 1..height - 1 {
         for x in 1..width - 1 {
@@ -1779,24 +2060,23 @@ fn apply_fxaa(src: &[u8], width: usize, height: usize) -> Vec<u8> {
             let l_min = lm.min(ln.min(ls.min(lw.min(le))));
             let l_max = lm.max(ln.max(ls.max(lw.max(le))));
             let range = l_max - l_min;
-            if range < 18.0 {
+            if range < 18 {
                 continue;
             }
-            let horiz = (lw + le - 2.0 * lm).abs();
-            let vert = (ln + ls - 2.0 * lm).abs();
+            let horiz = (lw + le - 2 * lm).abs();
+            let vert = (ln + ls - 2 * lm).abs();
             let (ox, oy) = if horiz > vert { (0isize, 1isize) } else { (1isize, 0isize) };
             let i0 = (y * width + x) * 4;
             let ia = ((y as isize - oy) as usize * width + (x as isize - ox) as usize) * 4;
             let ib = ((y as isize + oy) as usize * width + (x as isize + ox) as usize) * 4;
-            let blend = ((range / 255.0) * 0.65).clamp(0.12, 0.36);
+            let blend = ((range as f32 / 255.0) * 0.65).clamp(0.12, 0.36);
             let keep = 1.0 - blend;
             for c in 0..3 {
                 let neighbor = 0.5 * (src[ia + c] as f32 + src[ib + c] as f32);
-                dst[i0 + c] = (src[i0 + c] as f32 * keep + neighbor * blend).round().clamp(0.0, 255.0) as u8;
+                dst[i0 + c] = (src[i0 + c] as f32 * keep + neighbor * blend + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
     }
-    dst
 }
 
 fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

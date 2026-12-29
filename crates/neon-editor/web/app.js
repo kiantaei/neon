@@ -3,7 +3,10 @@ const invoke = window.__TAURI__.core.invoke
 const editor = $('editor')
 const tabs = new Map()
 const view = $('view')
-const ctx = view.getContext('2d')
+const ctx = view.getContext('2d', { alpha: false, desynchronized: true })
+const previewCanvas = $('preview')
+const previewCtx = previewCanvas.getContext('2d', { alpha: false, desynchronized: true })
+let sceneImgData = null, studioImgData = null, lastF3Update = 0, settleTimer = 0
 let info, active, scene, pane, selected = 0, extra = true, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
@@ -773,12 +776,17 @@ async function edit(action, axis = 0, value = 0) {
 
 // Pure NEON Engine Scene Viewport (no WebGL2 / WebGL1 — renders directly via neon-core::render).
 let pending, drawing = false, lastText
-function draw(motion = '', x = 0, y = 0) {
+function draw(motion = '', x = 0, y = 0, interactive = false) {
   if (pane !== 'scene' || !scene) return
+  const isMoving = interactive || motion === 'orbit' || motion === 'pan' || motion === 'zoom' || motion === 'fly'
   if (pending?.motion === motion) { x += pending.x; y += pending.y }
-  pending = { motion, x, y }
+  pending = { motion, x, y, interactive: isMoving }
   if (!drawing) requestAnimationFrame(paint)
   drawing = true
+  if (isMoving) {
+    clearTimeout(settleTimer)
+    settleTimer = setTimeout(() => { if (!drawing) draw('', 0, 0, false) }, 140)
+  }
 }
 
 async function paint() {
@@ -799,13 +807,18 @@ async function paint() {
       wireframe: vpState.wireframe,
       grid: vpState.grid,
       clouds: vpState.clouds,
+      interactive: !!input.interactive,
     }))
     if (text) lastText = text
     const expectedPixels = targetW * targetH * 4
     if (raw.length >= expectedPixels) {
-      view.width = targetW
-      view.height = targetH
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, expectedPixels), targetW, targetH), 0, 0)
+      if (view.width !== targetW || view.height !== targetH || !sceneImgData) {
+        view.width = targetW
+        view.height = targetH
+        sceneImgData = ctx.createImageData(targetW, targetH)
+      }
+      sceneImgData.data.set(raw.subarray(0, expectedPixels))
+      ctx.putImageData(sceneImgData, 0, 0)
       if (raw.length > expectedPixels) {
         try {
           sceneMeta = JSON.parse(new TextDecoder().decode(raw.subarray(expectedPixels)))
@@ -854,27 +867,27 @@ async function refreshStudioFrame() {
   const version = ++renderVersion
   const bytes = new Uint8Array(await invoke('studio_frame'))
   if (version !== renderVersion) return
-  if (bytes.length < 8) return
+  if (bytes.length < 8) {
+    if (playing) setTimeout(run(refreshStudioFrame), 8)
+    return
+  }
   const viewData = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const w = viewData.getUint32(0, true)
   const h = viewData.getUint32(4, true)
   const size = w * h * 4
   const start = 8
   if (bytes.length < start + size) return
-  const canvas = $('preview')
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w
-    canvas.height = h
+  if (previewCanvas.width !== w || previewCanvas.height !== h || !studioImgData) {
+    previewCanvas.width = w
+    previewCanvas.height = h
+    studioImgData = previewCtx.createImageData(w, h)
   }
-  canvas.getContext('2d').putImageData(
-    new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + start, size), w, h),
-    0,
-    0,
-  )
+  studioImgData.data.set(bytes.subarray(start, start + size))
+  previewCtx.putImageData(studioImgData, 0, 0)
   const now = performance.now()
   const dtMs = Math.max(1, now - lastPlayStamp)
   lastPlayStamp = now
-  playFps = Math.min(999, Math.round(1000 / dtMs))
+  playFps = Math.min(999, Math.round(playFps * 0.65 + (1000 / dtMs) * 0.35))
   if (bytes.length > start + size) {
     const infoText = new TextDecoder().decode(bytes.subarray(start + size))
     if (model?.session) {
@@ -895,8 +908,13 @@ async function refreshStudioFrame() {
       }
     }
   }
-  renderF3()
-  if (playing && version === renderVersion) requestAnimationFrame(run(refreshStudioFrame))
+  if (!playing || now - lastF3Update > 120) {
+    lastF3Update = now
+    renderF3()
+  }
+  if (playing && version === renderVersion) {
+    requestAnimationFrame(run(refreshStudioFrame))
+  }
 }
 
 async function studio(action, index = 0, axis = 0, value = 0) {

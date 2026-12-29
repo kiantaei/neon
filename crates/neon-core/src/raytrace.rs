@@ -10,6 +10,8 @@
 //! total ordering on centres, and triangle hits use Möller-Trumbore, so the same
 //! scene and camera always produce the same image on every worker count.
 
+use std::sync::Arc;
+
 use crate::mesh::Mesh;
 use crate::render::{Instance, Material};
 use crate::viewport::Vec3;
@@ -43,6 +45,7 @@ impl Aabb {
     }
 
     /// Slab test. `t_max` bounds the search so short rays stay cheap.
+    #[inline]
     fn hit(&self, ray: &Ray, t_max: f32) -> bool {
         let x0 = (self.min.x - ray.origin.x) * ray.inverse.x;
         let x1 = (self.max.x - ray.origin.x) * ray.inverse.x;
@@ -53,6 +56,20 @@ impl Aabb {
         let near = x0.min(x1).max(y0.min(y1)).max(z0.min(z1)).max(0.0);
         let far = x0.max(x1).min(y0.max(y1)).min(z0.max(z1)).min(t_max);
         near <= far
+    }
+
+    /// Slab test returning the entry distance, or `f32::INFINITY` on miss.
+    #[inline]
+    fn hit_t(&self, ray: &Ray, t_max: f32) -> f32 {
+        let x0 = (self.min.x - ray.origin.x) * ray.inverse.x;
+        let x1 = (self.max.x - ray.origin.x) * ray.inverse.x;
+        let y0 = (self.min.y - ray.origin.y) * ray.inverse.y;
+        let y1 = (self.max.y - ray.origin.y) * ray.inverse.y;
+        let z0 = (self.min.z - ray.origin.z) * ray.inverse.z;
+        let z1 = (self.max.z - ray.origin.z) * ray.inverse.z;
+        let near = x0.min(x1).max(y0.min(y1)).max(z0.min(z1)).max(0.0);
+        let far = x0.max(x1).min(y0.max(y1)).min(z0.max(z1)).min(t_max);
+        if near <= far { near } else { f32::INFINITY }
     }
 }
 
@@ -132,29 +149,54 @@ impl Tree {
     }
 
     /// Visits every item whose box the ray enters closer than `*t_max`, letting
-    /// `test` shrink `*t_max` as nearer hits are found.
+    /// `test` shrink `*t_max` as nearer hits are found (front-to-back order).
     fn visit(&self, ray: &Ray, t_max: &mut f32, mut test: impl FnMut(usize, &mut f32)) {
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = [0u32; 64];
-        let mut top = 1;
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut top = 1usize;
+        stack[0] = (0, self.nodes[0].bounds.hit_t(ray, *t_max));
+        if !stack[0].1.is_finite() {
+            return;
+        }
         while top > 0 {
             top -= 1;
-            let index = stack[top] as usize;
-            let node = &self.nodes[index];
-            if !node.bounds.hit(ray, *t_max) {
+            let (idx_u32, entry_t) = stack[top];
+            if entry_t > *t_max {
                 continue;
             }
+            let index = idx_u32 as usize;
+            let node = &self.nodes[index];
             if node.count > 0 {
                 let first = node.offset as usize;
                 for &item in &self.order[first..first + node.count as usize] {
                     test(item as usize, t_max);
                 }
             } else {
-                stack[top] = node.offset;
-                stack[top + 1] = index as u32 + 1;
-                top += 2;
+                let left = index + 1;
+                let right = node.offset as usize;
+                let lt = self.nodes[left].bounds.hit_t(ray, *t_max);
+                let rt = self.nodes[right].bounds.hit_t(ray, *t_max);
+                let l_hit = lt.is_finite();
+                let r_hit = rt.is_finite();
+                if l_hit && r_hit {
+                    // Push farther child first so closer child is popped first and prunes it.
+                    if lt < rt {
+                        stack[top] = (right as u32, rt);
+                        stack[top + 1] = (left as u32, lt);
+                    } else {
+                        stack[top] = (left as u32, lt);
+                        stack[top + 1] = (right as u32, rt);
+                    }
+                    top += 2;
+                } else if l_hit {
+                    stack[top] = (left as u32, lt);
+                    top += 1;
+                } else if r_hit {
+                    stack[top] = (right as u32, rt);
+                    top += 1;
+                }
             }
         }
     }
@@ -313,18 +355,61 @@ struct Placed {
     material: Material,
 }
 
-/// Everything in a scene that can block light, built once per frame.
+/// Reusable object-space triangle BVH cache for scenes whose mesh pool is
+/// unchanged across frames (e.g. live playback in Studio or standalone games).
+#[derive(Default)]
+pub struct MeshCache {
+    trees: Vec<Arc<MeshTree>>,
+    sigs: Vec<(usize, usize)>,
+}
+
+impl MeshCache {
+    /// Creates an empty cache.
+    pub fn new() -> Self {
+        Self { trees: Vec::new(), sigs: Vec::new() }
+    }
+
+    /// Clears cached trees (call if meshes are replaced in place).
+    pub fn clear(&mut self) {
+        self.trees.clear();
+        self.sigs.clear();
+    }
+
+    fn sync(&mut self, meshes: &[Mesh]) {
+        let same = self.trees.len() == meshes.len()
+            && self.sigs.iter().zip(meshes).all(|(&(v, i), m)| v == m.vertices.len() && i == m.indices.len());
+        if !same {
+            self.trees.clear();
+            self.sigs.clear();
+            self.trees.reserve(meshes.len());
+            self.sigs.reserve(meshes.len());
+            for mesh in meshes {
+                self.trees.push(Arc::new(MeshTree::build(mesh)));
+                self.sigs.push((mesh.vertices.len(), mesh.indices.len()));
+            }
+        }
+    }
+}
+
+/// Everything in a scene that can block light, built once per frame (with
+/// object-space mesh hierarchies reused when a [`MeshCache`] is supplied).
 pub(crate) struct Occluders {
-    meshes: Vec<MeshTree>,
+    meshes: Vec<Arc<MeshTree>>,
     placed: Vec<Placed>,
     tree: Tree,
 }
 
 impl Occluders {
     pub(crate) fn new(instances: &[Instance], meshes: &[Mesh]) -> Self {
-        let trees: Vec<MeshTree> = meshes.iter().map(MeshTree::build).collect();
-        let mut placed = Vec::new();
-        let mut boxes = Vec::new();
+        let mut cache = MeshCache::new();
+        Self::new_cached(instances, meshes, &mut cache)
+    }
+
+    pub(crate) fn new_cached(instances: &[Instance], meshes: &[Mesh], cache: &mut MeshCache) -> Self {
+        cache.sync(meshes);
+        let trees = cache.trees.clone();
+        let mut placed = Vec::with_capacity(instances.len());
+        let mut boxes = Vec::with_capacity(instances.len());
         let safe = |v: f32| if v.abs() < 1e-5 { 1e-5 } else { v };
         for instance in instances {
             let Some(mesh) = trees.get(instance.mesh) else {
