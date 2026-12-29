@@ -72,7 +72,8 @@ NEON Engine uses a **dual free-personal / paid-commercial license** (see
 - **Third-party components** (Catch2, stb, Tauri and the Rust crates it pulls in, imported Khronos
   sample assets, etc.) stay under their own original licenses.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries,
+[docs/GAME_BUILDER.md](docs/GAME_BUILDER.md) for the real engine viewport, F3 debug HUD, advanced level builder, and standalone `.exe` export workflow, and
 [docs/CLI.md](docs/CLI.md) for the command reference.
 
 ## Requirements

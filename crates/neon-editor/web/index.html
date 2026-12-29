@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>NEON Studio</title>
   <link rel="stylesheet" href="style.css">
-  <script defer src="viewport_gl.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -21,6 +20,7 @@
     <div class="toolbar-group">
       <button data-action="newGame" class="accent-outline" title="Scaffold a complete playable game inside the IDE">＋ New Game</button>
       <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build</button>
+      <button data-action="exportExe" id="exportExe" title="Choose folder and export standalone .exe + DLLs + assets">Export .exe</button>
       <button data-action="play" id="play" class="play-btn" title="Play or pause (F5)">▶ Play</button>
     </div>
     <div class="toolbar-group">
@@ -107,17 +107,22 @@
           <button id="vpMode" title="Toggle Lit / Wireframe">Lit</button>
           <button id="vpGrid" class="active" title="Toggle grid">Grid</button>
           <button id="vpClouds" class="active" title="Toggle procedural sky clouds">Clouds</button>
-          <span id="gpuBadge" class="vp-badge">Auto GPU</span>
+          <button id="vpF3" title="Toggle F3 debug overlay">F3 Debug</button>
+          <span id="gpuBadge" class="vp-badge">NEON Engine</span>
         </div>
-        <div class="overlay vp-hint">LMB Drag Orbit · Shift+Drag Pan · Scroll Zoom · WASD Fly · Click Select</div>
+        <pre id="sceneF3" class="f3-overlay" hidden></pre>
+        <div class="overlay vp-hint">LMB Drag Orbit · Shift+Drag Pan · Scroll Zoom · WASD Fly · Click Select · F3 Debug</div>
       </article>
       <article id="studio" hidden>
         <canvas id="preview" width="640" height="360"></canvas>
         <div class="vp-top studio-bar">
           <span id="studioBadge" class="vp-badge">High · Golden Hour</span>
+          <button id="studioF3Btn" title="Toggle F3 (Full Debug in Edit / FPS Only in Play)">F3</button>
           <button data-action="capture" title="Capture 1280×720 PNG to dist/studio-preview.png">Capture 720p</button>
           <button data-action="export" title="Export OBJ + MTL for the engine">Export OBJ</button>
         </div>
+        <pre id="studioF3" class="f3-overlay" hidden></pre>
+        <div id="playFps" class="fps-only" hidden>FPS: --</div>
         <div class="overlay vp-hud" id="studioHud"></div>
         <div class="overlay" id="debug" hidden>
           <div class="debug-actions">
@@ -125,7 +130,7 @@
             <button id="step" data-action="step" title="Pause then advance one frame">Step F10</button>
             <button data-action="restart">Restart</button>
             <button data-action="end">Stop</button>
-            <span class="controls-hint">WASD move · Space jump · Esc stop</span>
+            <span class="controls-hint">WASD move · Shift sprint · Space jump · F3 FPS · Esc stop</span>
           </div>
           <div id="telemetry"></div>
         </div>

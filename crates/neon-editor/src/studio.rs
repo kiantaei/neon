@@ -172,6 +172,7 @@ impl Studio {
                 forward: self.steer_forward,
                 strafe: self.steer_strafe,
                 jump: self.jump,
+                sprint: false,
             }
         } else {
             Input::default()
@@ -463,6 +464,11 @@ impl Studio {
             }
         }
         s
+    }
+
+    /// World seed from the active play session, or default starter seed.
+    pub fn active_seed(&self) -> u64 {
+        self.game.as_ref().map(|g| g.world_seed).unwrap_or(421_337)
     }
 
     /// Duplicates the selected node.

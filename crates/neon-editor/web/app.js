@@ -3,14 +3,16 @@ const invoke = window.__TAURI__.core.invoke
 const editor = $('editor')
 const tabs = new Map()
 const view = $('view')
-let glView = null
-let ctx2d = null
+const ctx = view.getContext('2d')
 let info, active, scene, pane, selected = 0, extra = true, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
 let levelMode = false
 let levelDoc = null, levelOriginal = '', configDoc = null, configOriginal = ''
 const vpState = { wireframe: false, grid: true, clouds: true, atmosphere: 'golden_hour', quality: 'high' }
+let sceneF3On = false, studioF3On = false, playFpsOn = false
+let sceneMeta = null, studioMeta = null
+let lastPlayStamp = performance.now(), playFps = 0
 const keys = new Set()
 let building = false
 let diagnostics = []
@@ -40,6 +42,7 @@ function fileExtTag(path) {
 function files() {
   $('starter').hidden = hasGame()
   $('buildGame').disabled = building || !hasGame()
+  $('exportExe').disabled = building
   const query = $('filter').value.toLowerCase()
   $('files').replaceChildren(...info.files
     .filter(path => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(path) && path.toLowerCase().includes(query))
@@ -63,8 +66,9 @@ function tabBar() {
       if (scene === tab) {
         scene = undefined
         lastText = undefined
-        if (ctx2d) ctx2d.clearRect(0, 0, view.width, view.height)
-        faces = []
+        ctx.clearRect(0, 0, view.width, view.height)
+        sceneMeta = null
+        renderF3()
       }
       if (active === tab) {
         active = undefined
@@ -78,6 +82,60 @@ function tabBar() {
     return row
   }))
   $('save').disabled = !active
+}
+
+function fmt3(v) {
+  if (!Array.isArray(v)) return '--'
+  return `${Number(v[0]).toFixed(2)}, ${Number(v[1]).toFixed(2)}, ${Number(v[2]).toFixed(2)}`
+}
+
+function renderF3() {
+  $('vpF3').classList.toggle('active', sceneF3On)
+  $('sceneF3').hidden = !sceneF3On || pane !== 'scene'
+  if (sceneF3On && sceneMeta) {
+    const fps = sceneMeta.render_ms > 0 ? Math.min(999, Math.round(1000 / sceneMeta.render_ms)) : 0
+    $('sceneF3').textContent = [
+      `NEON Engine Debug [F3]`,
+      `Renderer : ${sceneMeta.backend}`,
+      `Frame    : ${sceneMeta.w}x${sceneMeta.h} @ ${Math.round(sceneMeta.render_scale * 100)}%  ${sceneMeta.render_ms.toFixed(1)} ms (~${fps} FPS)`,
+      `Geometry : ${sceneMeta.triangles} tris · ${sceneMeta.entities} entities · ${sceneMeta.threads} threads`,
+      `Quality  : ${sceneMeta.quality} · ${sceneMeta.atmosphere}`,
+      `XYZ      : ${fmt3(sceneMeta.eye)}`,
+      `Target   : ${fmt3(sceneMeta.target)}`,
+      `Facing   : ${sceneMeta.facing}  (yaw ${sceneMeta.yaw_deg.toFixed(1)}°  pitch ${sceneMeta.pitch_deg.toFixed(1)}°)`,
+      `Seed     : ${sceneMeta.seed}`,
+      `Selected : ${sceneMeta.selected_name || 'none'}  ${fmt3(sceneMeta.selected_pos)}`,
+      `Code     : ${active?.path || 'none'} · ${diagnostics.length} diagnostics`,
+    ].join('\n')
+  }
+
+  const inPlay = !!model?.session
+  $('studioF3Btn').classList.toggle('active', inPlay ? playFpsOn : studioF3On)
+  $('playFps').hidden = !(pane === 'studio' && inPlay && playFpsOn)
+  $('playFps').textContent = `FPS: ${playFps}`
+
+  $('studioF3').hidden = !(pane === 'studio' && !inPlay && studioF3On)
+  if (!inPlay && studioF3On && studioMeta) {
+    const fps = studioMeta.render_ms > 0 ? Math.min(999, Math.round(1000 / studioMeta.render_ms)) : 0
+    $('studioF3').textContent = [
+      `NEON Studio Debug [F3]`,
+      `Renderer : ${studioMeta.backend}`,
+      `Frame    : 640x360 · ${studioMeta.render_ms.toFixed(1)} ms (~${fps} FPS) · ${studioMeta.triangles} tris`,
+      `Quality  : ${studioMeta.quality} · ${studioMeta.atmosphere}`,
+      `Camera   : ${fmt3(studioMeta.eye)}`,
+      `Facing   : ${studioMeta.facing}  (yaw ${studioMeta.yaw_deg.toFixed(1)}°  pitch ${studioMeta.pitch_deg.toFixed(1)}°)`,
+      `Seed     : ${studioMeta.seed}`,
+      `Node     : ${studioMeta.node || 'none'} (${studioMeta.nodes} total) · rough ${Number(studioMeta.roughness).toFixed(2)} · metal ${Number(studioMeta.metallic).toFixed(2)}`,
+      `Code     : ${active?.path || 'none'} · ${diagnostics.length} diagnostics`,
+    ].join('\n')
+  }
+}
+
+function toggleF3() {
+  if (pane === 'scene') sceneF3On = !sceneF3On
+  else if (pane === 'studio' && model?.session) playFpsOn = !playFpsOn
+  else if (pane === 'studio') studioF3On = !studioF3On
+  renderF3()
 }
 
 async function importModel(path) {
@@ -175,10 +233,7 @@ function highlight() {
 
 let scrollFrame
 editor.onscroll = () => {
-  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
-    scrollFrame = 0
-    scroll()
-  })
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; scroll() })
 }
 editor.onselectionchange = () => {
   const lines = editor.value.slice(0, editor.selectionStart).split('\n')
@@ -242,10 +297,7 @@ function findMatch(backward) {
 }
 $('findNext').onclick = () => findMatch(false)
 $('findPrev').onclick = () => findMatch(true)
-$('findClose').onclick = () => {
-  $('findBar').hidden = true
-  editor.focus()
-}
+$('findClose').onclick = () => { $('findBar').hidden = true; editor.focus() }
 $('findBar').onkeydown = event => {
   if (event.key === 'Escape') $('findClose').click()
   if (event.key === 'Enter' && event.target === $('findText')) findMatch(event.shiftKey)
@@ -266,13 +318,11 @@ function switchPane(id) {
     highlight()
     editor.focus()
   }
-  if (id === 'scene') {
-    initViewport()
-    draw('frame')
-  }
+  if (id === 'scene') draw('frame')
   if (id === 'studio' && !playing) run(() => studio('refresh'))()
   if (id !== 'studio' && playing) run(() => studio('pause'))()
   inspector()
+  renderF3()
 }
 
 function insSection(title) {
@@ -291,11 +341,7 @@ function sliderField(label, min, max, step, value, onChange) {
   const name = document.createElement('span')
   name.textContent = label
   const input = document.createElement('input')
-  input.type = 'range'
-  input.min = min
-  input.max = max
-  input.step = step
-  input.value = value
+  input.type = 'range'; input.min = min; input.max = max; input.step = step; input.value = value
   const readout = document.createElement('span')
   readout.className = 'ins-val'
   readout.textContent = Number(value).toFixed(step < 0.01 ? 4 : step < 0.1 ? 2 : 1)
@@ -308,7 +354,6 @@ function sliderField(label, min, max, step, value, onChange) {
 function toggleChip(label, on, onClick) {
   return button(label, onClick, on, 'ins-chip')
 }
-
 function rgbToHex(rgb) {
   return '#' + rgb.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('')
 }
@@ -360,7 +405,7 @@ function renderLevelInspector(panel) {
   heading.textContent = 'Game & Level Builder'
   panel.replaceChildren(heading)
 
-  const act = insSection('Publish & Test')
+  const act = insSection('Publish & Export')
   const row = document.createElement('div')
   row.className = 'ins-grid-2'
   row.append(
@@ -368,17 +413,33 @@ function renderLevelInspector(panel) {
     button('▶ Save & Play', () => saveLevelAndConfig(true), false, 'play-btn'),
   )
   act.append(row)
+  act.append(button('Export Standalone .exe + DLLs…', actions.exportExe, false, 'accent-outline'))
   panel.append(act)
 
   if (configDoc) {
     const rules = insSection('Game Rules (game.neon.json)')
+    const seedRow = document.createElement('div')
+    seedRow.className = 'ins-field'
+    seedRow.innerHTML = '<span>World Seed</span>'
+    const seedInp = document.createElement('input')
+    seedInp.type = 'number'; seedInp.step = '1'; seedInp.value = configDoc.seed ?? 421337
+    seedInp.onchange = () => {
+      configDoc.seed = Math.max(0, Math.round(Number(seedInp.value)))
+      if (levelDoc) levelDoc.seed = configDoc.seed
+    }
+    seedRow.append(seedInp)
+    rules.append(seedRow)
+
     const fields = [
       ['speed', 'Run Speed', 1, 30, 0.5],
+      ['sprint_mult', 'Sprint ×', 1, 3, 0.05],
       ['jump', 'Jump Force', 2, 25, 0.5],
+      ['max_jumps', 'Max Jumps', 1, 4, 1],
       ['gravity', 'Gravity', 1, 60, 1],
+      ['lives', 'Lives', 1, 10, 1],
       ['friction', 'Friction', 0, 30, 0.5],
-      ['pickup_radius', 'Pickup Radius', 0.2, 4, 0.05],
-      ['time_limit', 'Time Limit (s)', 10, 600, 5],
+      ['pickup_radius', 'Pickup Rad', 0.2, 4, 0.05],
+      ['time_limit', 'Time (s)', 10, 600, 5],
     ]
     for (const [key, label, min, max, step] of fields) {
       rules.append(sliderField(label, min, max, step, configDoc[key] ?? min, v => { configDoc[key] = v }))
@@ -387,24 +448,45 @@ function renderLevelInspector(panel) {
   }
 
   if (levelDoc) {
-    const sp = insSection('Spawn Position')
+    const sp = insSection('Spawn & Goal Portal')
+    const spLbl = document.createElement('div')
+    spLbl.className = 'ins-field'
+    spLbl.innerHTML = '<span>Spawn</span>'
     const spGrid = document.createElement('div')
-    spGrid.className = 'ins-grid-3'
+    spGrid.className = 'ins-grid-3'; spGrid.style.flex = '1'
     levelDoc.spawn = levelDoc.spawn || [0, 0.9, 6]
     for (let a = 0; a < 3; a++) {
       const inp = document.createElement('input')
       inp.type = 'number'; inp.step = '0.2'; inp.value = levelDoc.spawn[a]
-      inp.title = 'Spawn ' + 'XYZ'[a]
       inp.onchange = () => { levelDoc.spawn[a] = Number(inp.value) }
       spGrid.append(inp)
     }
-    sp.append(spGrid)
+    spLbl.append(spGrid)
+    sp.append(spLbl)
+
+    const goalLbl = document.createElement('div')
+    goalLbl.className = 'ins-field'
+    goalLbl.innerHTML = '<span>Goal</span>'
+    const gGrid = document.createElement('div')
+    gGrid.className = 'ins-grid-3'; gGrid.style.flex = '1'
+    const goalPos = levelDoc.goal || [0, 3.8, -11.5]
+    for (let a = 0; a < 3; a++) {
+      const inp = document.createElement('input')
+      inp.type = 'number'; inp.step = '0.5'; inp.value = goalPos[a]
+      inp.onchange = () => {
+        levelDoc.goal = levelDoc.goal || [...goalPos]
+        levelDoc.goal[a] = Number(inp.value)
+      }
+      gGrid.append(inp)
+    }
+    goalLbl.append(gGrid)
+    sp.append(goalLbl)
     panel.append(sp)
 
     const blocks = insSection(`Platforms (${(levelDoc.blocks || []).length})`)
     levelDoc.blocks = levelDoc.blocks || []
     blocks.append(button('＋ Add Platform', () => {
-      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5] })
+      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5], kind: 'solid' })
       inspector()
     }, false, 'ins-chip'))
     levelDoc.blocks.forEach((b, i) => {
@@ -413,11 +495,16 @@ function renderLevelInspector(panel) {
       const top = document.createElement('div')
       top.className = 'ins-row'
       const lbl = document.createElement('strong')
-      lbl.textContent = 'Platform ' + (i + 1)
-      lbl.style.fontSize = '11.5px'
+      lbl.textContent = '#' + (i + 1)
+      lbl.style.fontSize = '11px'
+      const kindSel = document.createElement('select')
+      kindSel.style.padding = '2px 5px'; kindSel.style.fontSize = '11px'
+      for (const k of ['solid', 'moving', 'bounce', 'checkpoint', 'hazard']) kindSel.add(new Option(k, k))
+      kindSel.value = b.kind || 'solid'
+      kindSel.onchange = () => { b.kind = kindSel.value; inspector() }
       const del = button('×', () => { levelDoc.blocks.splice(i, 1); inspector() }, false, 'ins-danger')
       del.style.marginLeft = 'auto'
-      top.append(lbl, del)
+      top.append(lbl, kindSel, del)
       const cRow = document.createElement('div')
       cRow.className = 'ins-grid-3'
       for (let a = 0; a < 3; a++) {
@@ -437,6 +524,13 @@ function renderLevelInspector(panel) {
         sRow.append(inp)
       }
       card.append(top, cRow, sRow)
+      if (b.kind === 'moving') {
+        card.append(sliderField('Amp', 0.5, 10, 0.5, b.move_amp ?? 3.0, v => { b.move_amp = v }))
+        card.append(sliderField('Speed', 0.2, 6, 0.2, b.move_speed ?? 1.5, v => { b.move_speed = v }))
+      }
+      if (b.kind === 'bounce') {
+        card.append(sliderField('Bounce', 6, 30, 1, b.bounce_force ?? 15.0, v => { b.bounce_force = v }))
+      }
       blocks.append(card)
     })
     panel.append(blocks)
@@ -451,8 +545,7 @@ function renderLevelInspector(panel) {
       const card = document.createElement('div')
       card.className = 'ins-row'
       const g = document.createElement('div')
-      g.className = 'ins-grid-3'
-      g.style.flex = '1'
+      g.className = 'ins-grid-3'; g.style.flex = '1'
       for (let a = 0; a < 3; a++) {
         const inp = document.createElement('input')
         inp.type = 'number'; inp.step = '0.2'; inp.value = p[a]
@@ -469,10 +562,7 @@ function renderLevelInspector(panel) {
 
 function inspector() {
   const panel = $('inspector')
-  if (levelMode) {
-    renderLevelInspector(panel)
-    return
-  }
+  if (levelMode) { renderLevelInspector(panel); return }
   const heading = document.createElement('h2')
   heading.textContent = pane === 'studio' ? 'Studio Details' : pane === 'code' ? 'Project Tools' : 'Outliner & Details'
   panel.replaceChildren(heading)
@@ -485,6 +575,7 @@ function inspector() {
       }
       s.append(button('Build Game  F7', () => buildGame(false), false, 'ins-chip'))
       s.append(button('▶ Build & Play  F5', actions.play, false, 'play-btn'))
+      s.append(button('Export .exe + DLLs…', actions.exportExe, false, 'accent-outline'))
     } else {
       s.append(button('＋ New Playable Game', actions.newGame, false, 'accent-outline'))
     }
@@ -544,12 +635,10 @@ function inspector() {
           lbl.className = 'ins-field'
           lbl.innerHTML = `<span>${prop}</span>`
           const grid = document.createElement('div')
-          grid.className = 'ins-grid-3'
-          grid.style.flex = '1'
+          grid.className = 'ins-grid-3'; grid.style.flex = '1'
           for (let a = 0; a < 3; a++) {
             const inp = document.createElement('input')
-            inp.type = 'number'
-            inp.step = prop === 'scale' ? '0.1' : '0.2'
+            inp.type = 'number'; inp.step = prop === 'scale' ? '0.1' : '0.2'
             inp.value = Number(n[prop][a]).toFixed(2)
             inp.onchange = run(() => updateNode(prop, a, Number(inp.value)))
             grid.append(inp)
@@ -570,11 +659,8 @@ function inspector() {
         const mat = insSection('PBR Material')
         const colRow = document.createElement('div')
         colRow.className = 'ins-field'
-        const colLbl = document.createElement('span')
-        colLbl.textContent = 'Albedo'
-        const picker = document.createElement('input')
-        picker.type = 'color'
-        picker.value = rgbToHex(n.color)
+        const colLbl = document.createElement('span'); colLbl.textContent = 'Albedo'
+        const picker = document.createElement('input'); picker.type = 'color'; picker.value = rgbToHex(n.color)
         picker.onchange = run(async () => {
           const rgb = hexToRgb(picker.value)
           await updateNode('color', 0, rgb[0])
@@ -631,12 +717,10 @@ function inspector() {
     title.className = 'ins-field'
     title.innerHTML = `<span>${action}</span>`
     const grid = document.createElement('div')
-    grid.className = 'ins-grid-3'
-    grid.style.flex = '1'
+    grid.className = 'ins-grid-3'; grid.style.flex = '1'
     for (let axis = 0; axis < 3; axis++) {
       const input = document.createElement('input')
-      input.type = 'number'
-      input.step = '0.1'
+      input.type = 'number'; input.step = '0.1'
       input.value = entities[selected].transform?.[action]?.[axis] ?? (action === 'scale' ? 1 : 0)
       input.onchange = run(() => edit(action, axis, Number(input.value)))
       grid.append(input)
@@ -651,10 +735,7 @@ function inspector() {
 async function setGraphics(kind, name, value = 0) {
   model = JSON.parse(await invoke('set_graphics', { kind, name, value }))
   syncGraphicsBadges()
-  if (pane === 'studio') {
-    inspector()
-    await refreshStudioFrame()
-  }
+  if (pane === 'studio') { inspector(); await refreshStudioFrame() }
   if (pane === 'scene') draw()
 }
 
@@ -684,38 +765,16 @@ async function edit(action, axis = 0, value = 0) {
   scene.text = await invoke('edit_scene', { text: scene.text, action, index: selected, axis, value })
   if (action === 'add') selected = JSON.parse(scene.text).entities.length - 1
   if (action === 'remove') selected = 0
-  if (active === scene) {
-    editor.value = scene.text
-    highlight()
-  }
-  tabBar()
-  inspector()
+  if (active === scene) { editor.value = scene.text; highlight() }
+  tabBar(); inspector()
   if (pane === 'scene') draw()
 }
 
-function initViewport() {
-  if (glView !== null || ctx2d !== null) return
-  if (window.createNeonViewport) {
-    glView = window.createNeonViewport(view)
-  }
-  if (glView) {
-    const label = glView.info()
-    $('gpuBadge').textContent = label
-    $('gpuStatus').textContent = label
-  } else {
-    ctx2d = view.getContext('2d')
-    $('gpuBadge').textContent = 'Software 2D'
-    $('gpuStatus').textContent = 'Software 2D (Fallback)'
-  }
-}
-
-let faces = [], pending, drawing = false, lastText
+// Pure NEON Engine Scene Viewport (no WebGL2 / WebGL1 — renders directly via neon-core::render).
+let pending, drawing = false, lastText
 function draw(motion = '', x = 0, y = 0) {
   if (pane !== 'scene' || !scene) return
-  if (pending?.motion === motion) {
-    x += pending.x
-    y += pending.y
-  }
+  if (pending?.motion === motion) { x += pending.x; y += pending.y }
   pending = { motion, x, y }
   if (!drawing) requestAnimationFrame(paint)
   drawing = true
@@ -725,60 +784,40 @@ async function paint() {
   const input = pending
   pending = undefined
   try {
-    initViewport()
-    if (glView) {
-      let entities = []
-      try { entities = JSON.parse(scene.text).entities || [] } catch {}
-      if (input.motion === 'orbit') glView.orbit(input.x, input.y)
-      if (input.motion === 'pan') glView.pan(input.x, input.y)
-      if (input.motion === 'zoom') glView.zoom(input.x)
-      if (input.motion === 'fly') glView.fly(input.x, input.y)
-      if (input.motion === 'frame') glView.frame(entities)
-      const renderScale = vpState.quality === 'low' ? 0.65 : vpState.quality === 'medium' ? 0.85 : 1.0
-      const ok = glView.draw({
-        entities,
-        selected,
-        atmosphere: vpState.atmosphere,
-        wireframe: vpState.wireframe,
-        grid: vpState.grid,
-        clouds: vpState.clouds,
-        renderScale,
-      })
-      if (ok) return
-      glView = null
-      ctx2d = view.getContext('2d')
-      $('gpuBadge').textContent = 'Software 2D'
-      $('gpuStatus').textContent = 'Software 2D (Fallback)'
-    }
-    const width = view.clientWidth, height = view.clientHeight
+    const targetW = Math.min(960, Math.max(320, Math.round(view.clientWidth * 0.8)))
+    const targetH = Math.min(540, Math.max(200, Math.round(view.clientHeight * 0.8)))
     const text = scene.text === lastText ? null : scene.text
-    const frame = JSON.parse(await invoke('viewport_frame', { width, height, text, ...input }))
+    const raw = new Uint8Array(await invoke('viewport_render', {
+      text,
+      width: targetW,
+      height: targetH,
+      motion: input.motion,
+      x: input.x,
+      y: input.y,
+      selected,
+      wireframe: vpState.wireframe,
+      grid: vpState.grid,
+      clouds: vpState.clouds,
+    }))
     if (text) lastText = text
-    const ratio = window.devicePixelRatio
-    view.width = width * ratio
-    view.height = height * ratio
-    ctx2d.scale(ratio, ratio)
-    for (const [x, y, a, b, major] of frame.grid) {
-      ctx2d.strokeStyle = major ? '#61799670' : '#61799635'
-      ctx2d.beginPath()
-      ctx2d.moveTo(x, y)
-      ctx2d.lineTo(a, b)
-      ctx2d.stroke()
+    const expectedPixels = targetW * targetH * 4
+    if (raw.length >= expectedPixels) {
+      view.width = targetW
+      view.height = targetH
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, expectedPixels), targetW, targetH), 0, 0)
+      if (raw.length > expectedPixels) {
+        try {
+          sceneMeta = JSON.parse(new TextDecoder().decode(raw.subarray(expectedPixels)))
+          const label = `NEON CPU BVH · ${sceneMeta.render_ms.toFixed(0)} ms · ${sceneMeta.triangles} tris`
+          $('gpuBadge').textContent = label
+          $('gpuStatus').textContent = `NEON Engine (${sceneMeta.threads}T)`
+        } catch {}
+      }
+      renderF3()
     }
-    faces = frame.faces.map(([index, tint, shade, ...points]) => {
-      const path = new Path2D()
-      path.moveTo(points[0], points[1])
-      for (let i = 2; i < 8; i += 2) path.lineTo(points[i], points[i + 1])
-      path.closePath()
-      ctx2d.fillStyle = 'hsl(' + (190 + tint * 48) + ' 54% ' + (22 + shade * 42) + '%)'
-      ctx2d.fill(path)
-      ctx2d.strokeStyle = selected === index ? '#38bdf8' : '#0b152d99'
-      ctx2d.stroke(path)
-      return { path, index }
-    })
   } catch (error) {
     report(error)
-    if (ctx2d) ctx2d.clearRect(0, 0, view.width, view.height)
+    ctx.clearRect(0, 0, view.width, view.height)
   } finally {
     if (pending) requestAnimationFrame(paint)
     else drawing = false
@@ -796,28 +835,18 @@ view.onpointermove = event => {
   dragged = true
   draw(event.shiftKey ? 'pan' : 'orbit', event.movementX, event.movementY)
 }
-view.onpointerup = event => {
+view.onpointerup = run(async event => {
   if (event.button !== 0 || dragged) return
-  if (glView) {
-    const idx = glView.pick(event.clientX, event.clientY)
-    if (idx >= 0) {
-      selected = idx
-      inspector()
-      draw()
-    }
-    return
-  }
-  const hit = faces.findLast(face => ctx2d.isPointInPath(face.path, event.offsetX * devicePixelRatio, event.offsetY * devicePixelRatio))
-  if (hit) {
-    selected = hit.index
-    inspector()
-    draw()
-  }
-}
-view.onwheel = event => {
-  event.preventDefault()
-  draw('zoom', event.deltaY / 100)
-}
+  const rect = view.getBoundingClientRect()
+  const idx = await invoke('viewport_pick', {
+    width: rect.width,
+    height: rect.height,
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+  })
+  if (idx >= 0) { selected = idx; inspector(); draw() }
+})
+view.onwheel = event => { event.preventDefault(); draw('zoom', event.deltaY / 100) }
 new ResizeObserver(() => draw()).observe(view)
 
 async function refreshStudioFrame() {
@@ -825,10 +854,15 @@ async function refreshStudioFrame() {
   const bytes = new Uint8Array(await invoke('studio_frame'))
   if (version !== renderVersion) return
   const size = 640 * 360 * 4
-  $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, 0, size), 640, 360), 0, 0)
+  $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, size), 640, 360), 0, 0)
+  const now = performance.now()
+  const dtMs = Math.max(1, now - lastPlayStamp)
+  lastPlayStamp = now
+  playFps = Math.min(999, Math.round(1000 / dtMs))
   if (bytes.length > size) {
     const infoText = new TextDecoder().decode(bytes.subarray(size))
     if (model?.session) {
+      studioMeta = null
       $('telemetry').textContent = infoText
       $('studioHud').textContent = ''
       if (!infoText.startsWith('running') && playing) {
@@ -837,9 +871,15 @@ async function refreshStudioFrame() {
         $('play').textContent = '▶ Play'
       }
     } else {
-      $('studioHud').textContent = infoText
+      try {
+        studioMeta = JSON.parse(infoText)
+        $('studioHud').textContent = `${studioMeta.quality} · ${studioMeta.atmosphere} · ${studioMeta.render_ms.toFixed(0)} ms · ${studioMeta.triangles} tris`
+      } catch {
+        $('studioHud').textContent = infoText
+      }
     }
   }
+  renderF3()
   if (playing && version === renderVersion) requestAnimationFrame(run(refreshStudioFrame))
 }
 
@@ -920,9 +960,7 @@ function showProblems() {
 
 async function buildGame(play) {
   if (building) return
-  building = true
-  files()
-  $('play').disabled = true
+  building = true; files(); $('play').disabled = true
   status('Building C/C++ game…')
   try {
     for (const tab of tabs.values()) if (isSource(tab.path) || (play && ['game.neon.json', 'level.neon.json'].includes(tab.path))) await save(tab)
@@ -935,24 +973,14 @@ async function buildGame(play) {
     }
     showProblems()
     $('problems').hidden = !diagnostics.length
-    if (!result.ok) {
-      status('Fix the highlighted errors before playing.')
-      return
-    }
+    if (!result.ok) { status('Fix the highlighted errors before playing.'); return }
     status('Game built successfully')
-    if (play) {
-      keys.clear()
-      switchPane('studio')
-    }
+    if (play) { keys.clear(); switchPane('studio') }
   } catch (error) {
     diagnostics = [{ severity: 'error', message: String(error) }]
-    showProblems()
-    $('problems').hidden = false
-    report(error)
+    showProblems(); $('problems').hidden = false; report(error)
   } finally {
-    building = false
-    $('play').disabled = false
-    files()
+    building = false; $('play').disabled = false; files()
   }
 }
 
@@ -971,12 +999,39 @@ const actions = {
     else if (info.files.includes('assets/level.scene.json')) await open('assets/level.scene.json')
     status(created.length ? `Created game files: ${created.join(', ')}` : 'Game workspace ready — open Level Builder or press Play!')
   },
-  levelBuilder: openLevelBuilder,
-  gameCode: () => createSource(''),
-  newSource: () => {
-    $('sourceDialog').showModal()
-    $('sourceName').focus()
+  exportExe: async () => {
+    if (building) return
+    building = true; files()
+    status('Select output folder to export executable & DLLs…')
+    try {
+      for (const tab of tabs.values()) {
+        if (isSource(tab.path) || ['game.neon.json', 'level.neon.json'].includes(tab.path)) await save(tab)
+      }
+      const raw = await invoke('export_executable')
+      if (!raw) { status('Export canceled'); return }
+      const result = JSON.parse(raw)
+      $('console').hidden = false
+      log([result.log || ''])
+      diagnostics = result.problems || []
+      showProblems()
+      $('problems').hidden = !diagnostics.length
+      if (!result.ok) {
+        status('Export failed — check Problems or Output Log.')
+        return
+      }
+      const summary = `Exported ${result.exe} (+${result.dlls_copied} DLLs, +${result.assets_copied} assets) → ${result.folder}`
+      log([summary])
+      status(summary)
+    } catch (error) {
+      report(error)
+    } finally {
+      building = false; files()
+    }
   },
+  levelBuilder: openLevelBuilder,
+  toggleF3,
+  gameCode: () => createSource(''),
+  newSource: () => { $('sourceDialog').showModal(); $('sourceName').focus() },
   problems: () => $('problems').hidden = !$('problems').hidden,
   buildGame: () => buildGame(false),
   capture: () => studio('capture'),
@@ -1021,31 +1076,21 @@ const actions = {
   },
   frame: () => draw('frame'),
   console: () => $('console').hidden = !$('console').hidden,
-  theme: () => {
-    info.light = !info.light
-    document.documentElement.classList.toggle('light', info.light)
-    highlight()
-  },
+  theme: () => { info.light = !info.light; document.documentElement.classList.toggle('light', info.light); highlight() },
   new: async () => {
     const path = await invoke('new_scene')
     info.files.unshift(path)
     await open(path)
     switchPane('scene')
   },
-  palette: () => {
-    $('palette').showModal()
-    $('query').value = ''
-    commands()
-    $('query').focus()
-  }
+  palette: () => { $('palette').showModal(); $('query').value = ''; commands(); $('query').focus() }
 }
 
 function snapshotViewport() {
   const source = pane === 'scene' ? view : pane === 'studio' ? $('preview') : null
   if (!source || !source.width || !source.height) throw Error('Open a viewport first')
   const copy = document.createElement('canvas')
-  copy.width = source.width
-  copy.height = source.height
+  copy.width = source.width; copy.height = source.height
   const context = copy.getContext('2d')
   context.fillStyle = getComputedStyle(source.parentElement).backgroundColor
   context.fillRect(0, 0, copy.width, copy.height)
@@ -1071,8 +1116,7 @@ viewportMenu.addEventListener('click', () => { viewportMenu.hidden = true })
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !viewportMenu.hidden) {
     viewportMenu.hidden = true
-    event.preventDefault()
-    event.stopImmediatePropagation()
+    event.preventDefault(); event.stopImmediatePropagation()
   }
 })
 
@@ -1114,16 +1158,10 @@ $('vpMode').onclick = () => {
   $('vpMode').classList.toggle('active', vpState.wireframe)
   draw()
 }
-$('vpGrid').onclick = () => {
-  vpState.grid = !vpState.grid
-  $('vpGrid').classList.toggle('active', vpState.grid)
-  draw()
-}
-$('vpClouds').onclick = () => {
-  vpState.clouds = !vpState.clouds
-  $('vpClouds').classList.toggle('active', vpState.clouds)
-  draw()
-}
+$('vpGrid').onclick = () => { vpState.grid = !vpState.grid; $('vpGrid').classList.toggle('active', vpState.grid); draw() }
+$('vpClouds').onclick = () => { vpState.clouds = !vpState.clouds; $('vpClouds').classList.toggle('active', vpState.clouds); draw() }
+$('vpF3').onclick = toggleF3
+$('studioF3Btn').onclick = toggleF3
 
 $('quality').onclick = () => {
   extra = !extra
@@ -1137,6 +1175,11 @@ for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclic
 
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
+  if (key === 'f3') {
+    event.preventDefault()
+    if (!event.repeat) toggleF3()
+    return
+  }
   const shortcuts = { s: 'save', p: 'print', b: 'build', t: 'test', j: 'console', n: 'new', 1: 'code', 2: 'scene', 3: 'studio', 4: 'mcp', '.': 'stop' }
   const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? { p: 'palette', r: 'render', v: 'validate' }[key] : shortcuts[key])
   if (pane === 'studio' && model?.session && !playing && key === 'f10') {
@@ -1145,12 +1188,9 @@ document.onkeydown = event => {
   } else if (name) {
     event.preventDefault()
     run(actions[name])()
-  } else if (pane === 'studio' && model?.session && ['w', 'a', 's', 'd', ' '].includes(key)) {
+  } else if (pane === 'studio' && model?.session && ['w', 'a', 's', 'd', ' ', 'shift'].includes(key)) {
     event.preventDefault()
-    if (!event.repeat) {
-      keys.add(key)
-      sendInput(key === ' ')
-    }
+    if (!event.repeat) { keys.add(key); sendInput(key === ' ') }
   } else if (pane === 'studio' && model?.session && key === 'escape') {
     run(actions.end)()
   } else if (pane === 'scene' && !event.target.matches('input,textarea,select')) {
@@ -1164,14 +1204,12 @@ function sendInput(jump = false) {
   invoke('game_input', {
     forward: Number(keys.has('w')) - Number(keys.has('s')),
     strafe: Number(keys.has('d')) - Number(keys.has('a')),
-    jump
+    jump,
+    sprint: keys.has('shift'),
   }).catch(report)
 }
 document.onkeyup = event => { if (keys.delete(event.key.toLowerCase())) sendInput() }
-window.onblur = () => {
-  keys.clear()
-  if (model?.session) sendInput()
-}
+window.onblur = () => { keys.clear(); if (model?.session) sendInput() }
 window.onbeforeunload = event => {
   if (Array.from(tabs.values()).some(tab => tab.text !== tab.original)) event.preventDefault()
 }
@@ -1181,6 +1219,7 @@ run(async () => {
   document.documentElement.classList.toggle('light', info.light)
   $('project').textContent = info.name
   $('engine').textContent = info.cli ? '● Engine Online' : '○ CLI Offline'
+  $('gpuStatus').textContent = 'NEON Engine (CPU BVH PBR)'
   for (const tool of info.tools) $('tool').add(new Option(tool.name, tool.name))
   files()
   const first = hasGame() && info.files.includes('src/game.cpp')
@@ -1195,12 +1234,8 @@ run(async () => {
     const text = await invoke('reload_scene', { path: tab.path })
     if (text === null || text === original || tab !== scene || tab.text !== original || tab.original !== original) return
     tab.original = tab.text = text
-    if (active === tab) {
-      editor.value = text
-      highlight()
-    }
-    inspector()
-    draw()
+    if (active === tab) { editor.value = text; highlight() }
+    inspector(); draw()
     status('Reloaded ' + tab.path)
   }), 1500)
 })()

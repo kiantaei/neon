@@ -43,6 +43,14 @@ pub struct GameConfig {
     pub pickup_radius: f32,
     /// Session length in seconds.
     pub time_limit: f32,
+    /// Deterministic world seed used for procedural props and debug telemetry.
+    pub seed: u64,
+    /// Starting lives before losing on hazards.
+    pub lives: u32,
+    /// Sprint speed multiplier when holding Shift.
+    pub sprint_mult: f32,
+    /// Number of jumps before landing (2 = double jump).
+    pub max_jumps: u32,
 }
 
 impl Default for GameConfig {
@@ -55,6 +63,10 @@ impl Default for GameConfig {
             friction: 12.0,
             pickup_radius: 0.75,
             time_limit: 90.0,
+            seed: 421_337,
+            lives: 3,
+            sprint_mult: 1.55,
+            max_jumps: 1,
         }
     }
 }
@@ -78,6 +90,10 @@ impl GameConfig {
             ("friction", Json::number(self.friction as f64)),
             ("pickup_radius", Json::number(self.pickup_radius as f64)),
             ("time_limit", Json::number(self.time_limit as f64)),
+            ("seed", Json::number(self.seed as f64)),
+            ("lives", Json::number(self.lives as f64)),
+            ("sprint_mult", Json::number(self.sprint_mult as f64)),
+            ("max_jumps", Json::number(self.max_jumps as f64)),
         ])
     }
 
@@ -105,6 +121,18 @@ impl GameConfig {
         if let Some(limit) = value.get("time_limit").and_then(Json::as_f32) {
             config.time_limit = limit.clamp(5.0, 3600.0);
         }
+        if let Some(seed) = value.get("seed").and_then(Json::as_i64) {
+            config.seed = seed.unsigned_abs();
+        }
+        if let Some(lives) = value.get("lives").and_then(Json::as_usize) {
+            config.lives = lives.clamp(1, 20) as u32;
+        }
+        if let Some(mult) = value.get("sprint_mult").and_then(Json::as_f32) {
+            config.sprint_mult = mult.clamp(1.0, 3.0);
+        }
+        if let Some(jumps) = value.get("max_jumps").and_then(Json::as_usize) {
+            config.max_jumps = jumps.clamp(1, 5) as u32;
+        }
         config
     }
 
@@ -127,6 +155,8 @@ pub struct Input {
     pub strafe: f32,
     /// Jump requested this tick.
     pub jump: bool,
+    /// Sprint held this tick (Shift).
+    pub sprint: bool,
 }
 
 impl Input {
@@ -136,6 +166,7 @@ impl Input {
             forward: self.forward.clamp(-1.0, 1.0),
             strafe: self.strafe.clamp(-1.0, 1.0),
             jump: self.jump,
+            sprint: self.sprint,
         }
     }
 
@@ -145,19 +176,84 @@ impl Input {
     }
 }
 
-/// An axis-aligned box obstacle.
+/// Interactive platform behaviour type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlockKind {
+    /// Standard architectural platform.
+    #[default]
+    Solid,
+    /// Oscillates along `move_axis` and carries the player on top.
+    Moving,
+    /// Jump pad that launches the player upward.
+    Bounce,
+    /// Hazard that costs a life and respawns at the last checkpoint.
+    Hazard,
+    /// Saves the player's respawn checkpoint on contact.
+    Checkpoint,
+}
+
+impl BlockKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "moving" => Self::Moving,
+            "bounce" | "jump" | "pad" => Self::Bounce,
+            "hazard" | "lava" | "spike" => Self::Hazard,
+            "checkpoint" | "save" => Self::Checkpoint,
+            _ => Self::Solid,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Moving => "moving",
+            Self::Bounce => "bounce",
+            Self::Hazard => "hazard",
+            Self::Checkpoint => "checkpoint",
+        }
+    }
+}
+
+/// An axis-aligned box platform or hazard.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
-    /// Centre.
+    /// Current world centre.
     pub center: Vec3,
+    /// Rest/origin centre for moving platforms.
+    pub base_center: Vec3,
     /// Half extents.
     pub half: Vec3,
+    /// Behaviour kind.
+    pub kind: BlockKind,
+    /// Oscillation axis (`0` = X, `1` = Y, `2` = Z).
+    pub move_axis: u8,
+    /// Oscillation amplitude in world units.
+    pub move_amp: f32,
+    /// Oscillation speed in radians/second.
+    pub move_speed: f32,
+    /// Upward launch velocity for `Bounce` pads.
+    pub bounce_force: f32,
 }
 
 impl Block {
-    /// A block from a centre and half extents.
+    /// A solid block from a centre and half extents.
     pub fn new(center: Vec3, half: Vec3) -> Self {
-        Self { center, half }
+        Self {
+            center,
+            base_center: center,
+            half,
+            kind: BlockKind::Solid,
+            move_axis: 0,
+            move_amp: 0.0,
+            move_speed: 1.4,
+            bounce_force: 14.5,
+        }
+    }
+
+    /// Builder: sets platform kind.
+    pub fn with_kind(mut self, kind: BlockKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Overlap test against another box.
@@ -166,6 +262,64 @@ impl Block {
             && (self.center.y - center.y).abs() < self.half.y + half.y
             && (self.center.z - center.z).abs() < self.half.z + half.z
     }
+
+    /// Computes platform position at time `t`.
+    pub fn position_at(&self, t: f32) -> Vec3 {
+        if self.kind != BlockKind::Moving || self.move_amp.abs() < 1e-4 {
+            return self.base_center;
+        }
+        let offset = (t * self.move_speed).sin() * self.move_amp;
+        let mut p = self.base_center;
+        match self.move_axis {
+            0 => p.x += offset,
+            1 => p.y += offset,
+            _ => p.z += offset,
+        }
+        p
+    }
+}
+
+/// Deterministic SplitMix64 generator used for repeatable world seeds.
+pub struct SeedRng {
+    state: u64,
+}
+
+impl SeedRng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed ^ 0x9e37_79b9_7f4a_7c15 }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+/// Generates deterministic surrounding pillars/monoliths from a world seed.
+pub fn seed_props(seed: u64, count: usize) -> Vec<(Vec3, Vec3, bool)> {
+    let mut rng = SeedRng::new(seed);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU
+            + (rng.next_f32() - 0.5) * 0.35;
+        let radius = 14.0 + rng.next_f32() * 14.0;
+        let height = 2.0 + rng.next_f32() * 9.5;
+        let width = 0.8 + rng.next_f32() * 1.4;
+        let beacon = rng.next_f32() > 0.65;
+        out.push((
+            Vec3::new(angle.cos() * radius, height * 0.5, angle.sin() * radius),
+            Vec3::new(width, height, width),
+            beacon,
+        ));
+    }
+    out
 }
 
 /// A collectible.
@@ -182,10 +336,12 @@ pub struct Pickup {
 pub enum Status {
     /// Still playing.
     Running,
-    /// Every pick-up collected.
+    /// Every pick-up collected (or goal reached).
     Won,
     /// The time limit expired.
     TimedOut,
+    /// Ran out of lives on hazards.
+    Lost,
 }
 
 impl Status {
@@ -195,6 +351,7 @@ impl Status {
             Status::Running => "running",
             Status::Won => "won",
             Status::TimedOut => "timed out",
+            Status::Lost => "lost",
         }
     }
 
@@ -215,12 +372,24 @@ pub struct Runtime {
     pub velocity: Vec3,
     /// Whether the player stands on something.
     pub on_ground: bool,
-    /// Static obstacles.
+    /// Platforms and hazards.
     pub blocks: Vec<Block>,
     /// Collectibles.
     pub pickups: Vec<Pickup>,
-    /// Collected count.
+    /// Optional finish gate position.
+    pub goal: Option<Vec3>,
+    /// Active deterministic seed driving props and debug overlay.
+    pub world_seed: u64,
+    /// Collected score.
     pub score: usize,
+    /// Remaining lives.
+    pub lives_left: u32,
+    /// Current combo multiplier (`1..=4`).
+    pub combo: u32,
+    /// Remaining jumps before touching ground.
+    pub jumps_left: u32,
+    /// Active checkpoint respawn point.
+    pub checkpoint: Vec3,
     /// Simulated seconds.
     pub elapsed: f32,
     /// Session state.
@@ -232,6 +401,8 @@ pub struct Runtime {
     spawn: Vec3,
     jump_buffer: f32,
     grace: f32,
+    combo_timer: f32,
+    invuln_timer: f32,
 }
 
 impl Runtime {
@@ -255,6 +426,9 @@ impl Runtime {
             position: Vec3::new(0.0, 3.4, -6.0),
             taken: false,
         });
+        let world_seed = config.seed;
+        let lives_left = config.lives;
+        let max_jumps = config.max_jumps;
         Self {
             config,
             position: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
@@ -262,7 +436,13 @@ impl Runtime {
             on_ground: true,
             blocks,
             pickups,
+            goal: None,
+            world_seed,
             score: 0,
+            lives_left,
+            combo: 1,
+            jumps_left: max_jumps,
+            checkpoint: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
             elapsed: 0.0,
             status: Status::Running,
             input: Input::default(),
@@ -270,6 +450,8 @@ impl Runtime {
             spawn: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
             jump_buffer: 0.0,
             grace: 0.0,
+            combo_timer: 0.0,
+            invuln_timer: 0.0,
         }
     }
 
@@ -311,12 +493,31 @@ impl Runtime {
             if size.x.min(size.y).min(size.z) <= 0.0 {
                 return Err(format!("blocks[{i}].size must be positive"));
             }
-            let block = Block::new(center, Vec3::new(size.x * 0.5, size.y * 0.5, size.z * 0.5));
+            let mut block = Block::new(center, Vec3::new(size.x * 0.5, size.y * 0.5, size.z * 0.5));
+            if let Some(kind) = item.get("kind").and_then(Json::as_str) {
+                block.kind = BlockKind::parse(kind);
+            }
+            if let Some(axis) = item.get("move_axis").and_then(Json::as_usize) {
+                block.move_axis = axis.min(2) as u8;
+            }
+            if let Some(amp) = item.get("move_amp").and_then(Json::as_f32) {
+                block.move_amp = amp.clamp(-40.0, 40.0);
+            }
+            if let Some(spd) = item.get("move_speed").and_then(Json::as_f32) {
+                block.move_speed = spd.clamp(0.1, 12.0);
+            }
+            if let Some(bf) = item.get("bounce_force").and_then(Json::as_f32) {
+                block.bounce_force = bf.clamp(4.0, 40.0);
+            }
             if block.overlaps(spawn, PLAYER_HALF) {
                 return Err(format!("spawn intersects blocks[{i}]"));
             }
             blocks.push(block);
         }
+        if let Some(seed) = level.get("seed").and_then(Json::as_i64) {
+            self.world_seed = seed.unsigned_abs();
+        }
+        self.goal = level.get("goal").and_then(|g| point(Some(g), "goal").ok());
         let mut pickups = Vec::new();
         for (i, item) in list("pickups")?.iter().enumerate() {
             let position = point(Some(item), &format!("pickups[{i}]"))?;
@@ -351,8 +552,9 @@ impl Runtime {
 
         let steps = ((dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 24);
         let step = dt / steps as f32;
-        for _ in 0..steps {
-            self.step(input, step);
+        for s in 0..steps {
+            let sub_time = self.elapsed + (s as f32 + 1.0) * step;
+            self.step(input, step, sub_time);
             if self.status.is_over() { break; }
         }
         self.elapsed += dt;
@@ -362,25 +564,54 @@ impl Runtime {
         }
     }
 
-    fn step(&mut self, input: Input, dt: f32) {
-        // Horizontal control: direct velocity, damped by friction when idle.
+    fn step(&mut self, input: Input, dt: f32, world_time: f32) {
+        self.invuln_timer = (self.invuln_timer - dt).max(0.0);
+        if self.combo_timer > 0.0 {
+            self.combo_timer = (self.combo_timer - dt).max(0.0);
+            if self.combo_timer == 0.0 {
+                self.combo = 1;
+            }
+        }
+
+        // Advance moving platforms before collision resolution.
+        for block in &mut self.blocks {
+            if block.kind == BlockKind::Moving {
+                let prev = block.center;
+                let next = block.position_at(world_time);
+                let delta = next.sub(prev);
+                block.center = next;
+                let feet_on = self.position.y - PLAYER_HALF.y >= prev.y + block.half.y - 0.16
+                    && self.position.y - PLAYER_HALF.y <= prev.y + block.half.y + 0.18
+                    && (self.position.x - prev.x).abs() < block.half.x + PLAYER_HALF.x
+                    && (self.position.z - prev.z).abs() < block.half.z + PLAYER_HALF.z;
+                if feet_on {
+                    self.position = self.position.add(delta);
+                }
+            }
+        }
+
+        // Horizontal control: direct velocity (with sprint), damped by friction when idle.
         if input.is_idle() {
             let damping = (1.0 - self.config.friction * dt).clamp(0.0, 1.0);
             self.velocity.x *= damping;
             self.velocity.z *= damping;
         } else {
-            let speed = self.config.speed / input.strafe.hypot(input.forward).max(1.0);
+            let mult = if input.sprint { self.config.sprint_mult } else { 1.0 };
+            let speed = (self.config.speed * mult) / input.strafe.hypot(input.forward).max(1.0);
             self.velocity.x = input.strafe * speed;
             self.velocity.z = -input.forward * speed;
         }
 
         if self.on_ground {
             self.grace = 0.09;
+            self.jumps_left = self.config.max_jumps;
         }
-        if self.jump_buffer > 0.0 && self.grace > 0.0 {
+        if self.jump_buffer > 0.0 && (self.grace > 0.0 || self.jumps_left > 0) {
+            let boost = if self.grace > 0.0 { 1.0 } else { 0.94 };
             self.jump_buffer = 0.0;
             self.grace = 0.0;
-            self.velocity.y = self.config.jump;
+            self.jumps_left = self.jumps_left.saturating_sub(1);
+            self.velocity.y = self.config.jump * boost;
             self.on_ground = false;
         }
         self.grace = (self.grace - dt).max(0.0);
@@ -400,9 +631,56 @@ impl Runtime {
                 self.velocity.y = 0.0;
             }
             self.on_ground = true;
+            self.jumps_left = self.config.max_jumps;
         }
 
+        self.check_special_blocks();
         self.collect();
+        if let Some(goal) = self.goal {
+            let dx = goal.x - self.position.x;
+            let dz = goal.z - self.position.z;
+            let dy = goal.y - self.position.y;
+            if dx * dx + dz * dz <= 1.8 * 1.8 && dy.abs() <= 2.4 {
+                self.status = Status::Won;
+            }
+        }
+    }
+
+    fn check_special_blocks(&mut self) {
+        let feet = Vec3::new(self.position.x, self.position.y - 0.08, self.position.z);
+        for block in &self.blocks {
+            if !block.overlaps(feet, Vec3::new(PLAYER_HALF.x * 1.05, PLAYER_HALF.y + 0.08, PLAYER_HALF.z * 1.05)) {
+                continue;
+            }
+            match block.kind {
+                BlockKind::Bounce => {
+                    self.velocity.y = block.bounce_force;
+                    self.on_ground = false;
+                    self.jumps_left = self.config.max_jumps.saturating_sub(1);
+                }
+                BlockKind::Checkpoint => {
+                    self.checkpoint = Vec3::new(
+                        block.center.x,
+                        block.center.y + block.half.y + PLAYER_HALF.y + 0.05,
+                        block.center.z,
+                    );
+                }
+                BlockKind::Hazard if self.invuln_timer <= 0.0 => {
+                    self.lives_left = self.lives_left.saturating_sub(1);
+                    self.combo = 1;
+                    self.combo_timer = 0.0;
+                    if self.lives_left == 0 {
+                        self.status = Status::Lost;
+                    } else {
+                        self.position = self.checkpoint;
+                        self.velocity = Vec3::default();
+                        self.invuln_timer = 1.2;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn move_axis(&mut self, axis: usize, delta: f32) {
@@ -467,9 +745,11 @@ impl Runtime {
         }
         if collected > 0 {
             for _ in 0..collected {
-                self.score += 10;
+                self.score += 10 * self.combo as usize;
+                self.combo = (self.combo + 1).min(4);
+                self.combo_timer = 3.5;
             }
-            if self.pickups.iter().all(|pickup| pickup.taken) {
+            if self.goal.is_none() && self.pickups.iter().all(|pickup| pickup.taken) {
                 self.status = Status::Won;
             }
         }
@@ -478,26 +758,37 @@ impl Runtime {
     /// Restarts the level.
     pub fn restart(&mut self) {
         self.position = self.spawn;
+        self.checkpoint = self.spawn;
         self.velocity = Vec3::new(0.0, 0.0, 0.0);
         self.on_ground = self.position.y == PLAYER_HALF.y;
+        for block in &mut self.blocks {
+            block.center = block.base_center;
+        }
         for pickup in &mut self.pickups {
             pickup.taken = false;
         }
         self.score = 0;
+        self.lives_left = self.config.lives;
+        self.combo = 1;
+        self.jumps_left = self.config.max_jumps;
         self.elapsed = 0.0;
         self.status = Status::Running;
         self.input = Input::default();
         self.ticks = 0;
         self.jump_buffer = 0.0;
         self.grace = 0.0;
+        self.combo_timer = 0.0;
+        self.invuln_timer = 0.0;
     }
 
     /// One-line HUD text for the IDE status bar.
     pub fn hud(&self) -> String {
         format!(
-            "{} · score {} · {}/{} pick-ups · {:.1}s / {:.0}s",
+            "{} · score {} (×{}) · lives {} · {}/{} pick-ups · {:.1}s / {:.0}s",
             self.status.as_str(),
             self.score,
+            self.combo,
+            self.lives_left,
             self.pickups.iter().filter(|pickup| pickup.taken).count(),
             self.pickup_total(),
             self.elapsed,
@@ -523,18 +814,38 @@ impl Runtime {
 
     fn level_scene(&self, include_collected: bool) -> render::Scene {
         let mut scene = render::Scene::new();
-        let ground = scene.add_mesh(mesh::plane(60.0));
+        let ground = scene.add_mesh(mesh::plane(120.0));
         let cube = scene.add_mesh(mesh::box_mesh());
         let ball = scene.add_mesh(mesh::sphere(0.28, 16, 10));
 
         scene.add_instance(
             Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
-                Material::new([0.20, 0.23, 0.27])
-                    .with_roughness(0.92)
-                    .with_metallic(0.0),
+                Material::new([0.08, 0.095, 0.13])
+                    .with_roughness(0.36)
+                    .with_metallic(0.26),
             ),
         );
         for block in &self.blocks {
+            let material = match block.kind {
+                BlockKind::Solid => Material::new([0.14, 0.17, 0.24])
+                    .with_roughness(0.42)
+                    .with_metallic(0.48),
+                BlockKind::Moving => Material::new([0.18, 0.42, 0.72])
+                    .with_roughness(0.26)
+                    .with_metallic(0.68),
+                BlockKind::Bounce => Material::new([0.12, 0.92, 0.48])
+                    .with_roughness(0.20)
+                    .with_metallic(0.35)
+                    .with_emissive(0.75),
+                BlockKind::Hazard => Material::new([0.96, 0.16, 0.22])
+                    .with_roughness(0.24)
+                    .with_metallic(0.20)
+                    .with_emissive(0.95),
+                BlockKind::Checkpoint => Material::new([0.98, 0.74, 0.16])
+                    .with_roughness(0.18)
+                    .with_metallic(0.72)
+                    .with_emissive(0.55),
+            };
             scene.add_instance(
                 Instance::new(cube, block.center)
                     .with_scale(Vec3::new(
@@ -542,10 +853,36 @@ impl Runtime {
                         block.half.y * 2.0,
                         block.half.z * 2.0,
                     ))
+                    .with_material(material),
+            );
+        }
+        for (pos, size, beacon) in seed_props(self.world_seed, 14) {
+            scene.add_instance(
+                Instance::new(cube, pos).with_scale(size).with_material(
+                    Material::new(if beacon { [0.16, 0.24, 0.34] } else { [0.10, 0.12, 0.16] })
+                        .with_roughness(if beacon { 0.30 } else { 0.72 })
+                        .with_metallic(if beacon { 0.65 } else { 0.15 }),
+                ),
+            );
+            if beacon {
+                scene.add_instance(
+                    Instance::new(ball, Vec3::new(pos.x, pos.y * 2.0 + 0.35, pos.z)).with_material(
+                        Material::new([0.22, 0.86, 1.0])
+                            .with_roughness(0.12)
+                            .with_emissive(1.1),
+                    ),
+                );
+            }
+        }
+        if let Some(goal) = self.goal {
+            scene.add_instance(
+                Instance::new(cube, Vec3::new(goal.x, goal.y + 0.5, goal.z))
+                    .with_scale(Vec3::new(2.2, 3.0, 0.35))
                     .with_material(
-                        Material::new([0.14, 0.17, 0.24])
-                            .with_roughness(0.42)
-                            .with_metallic(0.48),
+                        Material::new([0.14, 0.96, 0.78])
+                            .with_roughness(0.12)
+                            .with_metallic(0.8)
+                            .with_emissive(1.05),
                     ),
             );
         }
@@ -630,7 +967,8 @@ pub struct ModelViewport {
 impl ModelViewport {
     pub fn new(game: &Runtime, model: &ModelDocument) -> Self {
         let mut scene = game.level_scene(true);
-        let pickups = scene.instances.split_off(1 + game.blocks.len());
+        let pickup_start = scene.instances.len().saturating_sub(game.pickups.len());
+        let pickups = scene.instances.split_off(pickup_start);
         let tile = scene.add_mesh(mesh::plane(2.0));
         for x in -5..=5 {
             for z in -5..=5 {
@@ -683,13 +1021,20 @@ impl ModelViewport {
         settings: Settings,
     ) -> Frame {
         self.scene.light = light;
+        for (i, block) in game.blocks.iter().enumerate() {
+            if let Some(inst) = self.scene.instances.get_mut(1 + i) {
+                inst.position = block.center;
+            }
+        }
         self.scene.instances.truncate(self.player_start + self.player_count);
         for instance in &mut self.scene.instances[self.player_start..] {
             instance.position = game.position;
         }
-        for (pickup, instance) in game.pickups.iter().zip(&self.pickups) {
+        for (i, (pickup, instance)) in game.pickups.iter().zip(&self.pickups).enumerate() {
             if !pickup.taken {
-                self.scene.instances.push(*instance);
+                let mut animated = *instance;
+                animated.position.y += (game.elapsed * 3.0 + i as f32 * 0.9).sin() * 0.14;
+                self.scene.instances.push(animated);
             }
         }
         let mut camera = game.chase_camera();
@@ -934,8 +1279,51 @@ mod tests {
         }
         assert!(runtime.pickups.iter().all(|pickup| pickup.taken));
         assert_eq!(runtime.status, Status::Won);
-        assert_eq!(runtime.score, runtime.pickup_total() * 10);
+        assert!(runtime.score >= runtime.pickup_total() * 10);
         assert!(runtime.hud().contains("won"));
+    }
+
+    #[test]
+    fn moving_bounce_hazard_checkpoint_and_seed_props_work() {
+        assert_eq!(seed_props(12345, 8), seed_props(12345, 8));
+        assert_ne!(seed_props(12345, 8), seed_props(67890, 8));
+
+        let mut cfg = GameConfig::default();
+        cfg.lives = 2;
+        let mut rt = Runtime::starter(cfg);
+        rt.goal = Some(Vec3::new(0.0, 1.0, -12.0));
+        let mut mover = Block::new(Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.5, 0.5, 1.5))
+            .with_kind(BlockKind::Moving);
+        mover.move_axis = 0;
+        mover.move_amp = 3.0;
+        mover.move_speed = 2.0;
+        let bounce = Block::new(Vec3::new(0.0, 0.25, 3.0), Vec3::new(1.0, 0.25, 1.0))
+            .with_kind(BlockKind::Bounce);
+        let cp = Block::new(Vec3::new(5.0, 0.25, 5.0), Vec3::new(1.0, 0.25, 1.0))
+            .with_kind(BlockKind::Checkpoint);
+        let hazard = Block::new(Vec3::new(-5.0, 0.25, 5.0), Vec3::new(1.0, 0.25, 1.0))
+            .with_kind(BlockKind::Hazard);
+        rt.blocks = vec![mover, bounce, cp, hazard];
+
+        rt.update(0.1);
+        assert!(rt.blocks[0].center.x.abs() > 0.1, "moving platform must shift");
+
+        rt.position = Vec3::new(5.0, 1.2, 5.0);
+        rt.update(0.02);
+        assert_eq!(rt.checkpoint.x, 5.0);
+
+        rt.position = Vec3::new(0.0, 1.2, 3.0);
+        rt.update(0.02);
+        assert!(rt.velocity.y > 10.0, "bounce pad must launch upward");
+
+        rt.position = Vec3::new(-5.0, 1.2, 5.0);
+        rt.update(0.02);
+        assert_eq!(rt.lives_left, 1);
+        assert_eq!(rt.position.x, 5.0, "hazard respawns at active checkpoint");
+
+        rt.position = Vec3::new(0.0, 1.0, -12.0);
+        rt.update(0.02);
+        assert_eq!(rt.status, Status::Won);
     }
 
     #[test]

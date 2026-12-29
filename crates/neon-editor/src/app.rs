@@ -2,9 +2,9 @@ use crate::studio::Studio;
 use crate::game_code;
 use neon_core::{
     highlight::{Highlighter, Language},
-    mesh::PrimitiveKind,
+    mesh::{self, PrimitiveKind},
     process::Job,
-    render::{AtmospherePreset, QualityPreset},
+    render::{self, AtmospherePreset, Instance, Material, QualityPreset},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
@@ -270,6 +270,320 @@ fn edit_scene(
     Ok(result)
 }
 
+fn compass_label(forward: Vec3) -> &'static str {
+    // Standard 3D game convention: -Z is North, +X is East, +Z is South, -X is West.
+    let deg = forward.x.atan2(-forward.z).to_degrees().rem_euclid(360.0);
+    match deg {
+        d if !(22.5..337.5).contains(&d) => "North (-Z)",
+        d if d < 67.5 => "North-East (+X/-Z)",
+        d if d < 112.5 => "East (+X)",
+        d if d < 157.5 => "South-East (+X/+Z)",
+        d if d < 202.5 => "South (+Z)",
+        d if d < 247.5 => "South-West (-X/+Z)",
+        d if d < 292.5 => "West (-X)",
+        _ => "North-West (-X/-Z)",
+    }
+}
+
+fn draw_line_rgba(pixels: &mut [u8], w: usize, h: usize, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 4]) {
+    let mut ix0 = x0.round() as i32;
+    let mut iy0 = y0.round() as i32;
+    let ix1 = x1.round() as i32;
+    let iy1 = y1.round() as i32;
+    let wi = w as i32;
+    let hi = h as i32;
+    if (ix0 < -wi && ix1 < -wi) || (ix0 > 2 * wi && ix1 > 2 * wi)
+        || (iy0 < -hi && iy1 < -hi) || (iy0 > 2 * hi && iy1 > 2 * hi) {
+        return;
+    }
+    let dx = (ix1 - ix0).abs();
+    let dy = -(iy1 - iy0).abs();
+    let sx = if ix0 < ix1 { 1 } else { -1 };
+    let sy = if iy0 < iy1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let alpha = color[3] as f32 / 255.0;
+    let keep = 1.0 - alpha;
+    for _ in 0..(w + h) * 2 {
+        if ix0 >= 0 && iy0 >= 0 && (ix0 as usize) < w && (iy0 as usize) < h {
+            let idx = (iy0 as usize * w + ix0 as usize) * 4;
+            pixels[idx] = (pixels[idx] as f32 * keep + color[0] as f32 * alpha) as u8;
+            pixels[idx + 1] = (pixels[idx + 1] as f32 * keep + color[1] as f32 * alpha) as u8;
+            pixels[idx + 2] = (pixels[idx + 2] as f32 * keep + color[2] as f32 * alpha) as u8;
+            pixels[idx + 3] = 255;
+        }
+        if ix0 == ix1 && iy0 == iy1 { break; }
+        let e2 = 2 * err;
+        if e2 >= dy { err += dy; ix0 += sx; }
+        if e2 <= dx { err += dx; iy0 += sy; }
+    }
+}
+
+fn draw_box_wire(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    camera: &Camera,
+    center: Vec3,
+    scale: Vec3,
+    color: [u8; 4],
+) {
+    let half = scale.scale(0.5);
+    let mut pts = [None; 8];
+    for i in 0..8 {
+        let p = Vec3::new(
+            center.x + if i & 1 == 0 { -half.x } else { half.x },
+            center.y + if i & 2 == 0 { -half.y } else { half.y },
+            center.z + if i & 4 == 0 { -half.z } else { half.z },
+        );
+        pts[i] = viewport::project(camera, w as f32, h as f32, p);
+    }
+    const EDGES: [(usize, usize); 12] = [
+        (0,1),(2,3),(4,5),(6,7),
+        (0,2),(1,3),(4,6),(5,7),
+        (0,4),(1,5),(2,6),(3,7),
+    ];
+    for (a, b) in EDGES {
+        if let (Some(pa), Some(pb)) = (pts[a], pts[b]) {
+            draw_line_rgba(pixels, w, h, pa.x, pa.y, pb.x, pb.y, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn viewport_render(
+    state: Editor<'_>,
+    text: Option<String>,
+    width: u32,
+    height: u32,
+    motion: String,
+    x: f32,
+    y: f32,
+    selected: usize,
+    wireframe: bool,
+    grid: bool,
+    clouds: bool,
+) -> Result<tauri::ipc::Response, String> {
+    let mut ws = state.lock().unwrap();
+    if let Some(text) = text {
+        ws.scene = Some(Scene::parse(&text)?);
+    }
+    match motion.as_str() {
+        "orbit" => ws.camera.orbit(x, y),
+        "pan" => ws.camera.pan(x, y),
+        "zoom" => ws.camera.zoom(x),
+        "fly" => ws.camera.fly(x, y),
+        "frame" => ws.frame(),
+        _ => {}
+    }
+    let scene = ws
+        .scene
+        .as_ref()
+        .ok_or("Open a NEON scene to inspect its entities")?;
+    let camera = ws.camera;
+    let tw = (width.clamp(160, 960)) as usize;
+    let th = (height.clamp(120, 540)) as usize;
+
+    let mut rscene = render::Scene::new();
+    rscene.light = ws.studio.light;
+    let ground = rscene.add_mesh(mesh::plane(140.0));
+    rscene.add_instance(
+        Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
+            Material::new([0.075, 0.088, 0.12])
+                .with_roughness(0.32)
+                .with_metallic(0.34),
+        ),
+    );
+    let cube = rscene.add_mesh(mesh::box_mesh());
+    let sphere = rscene.add_mesh(mesh::sphere(0.5, 18, 12));
+
+    for (i, entity) in scene.entities.iter().enumerate() {
+        let pos = Vec3::new(
+            entity.transform.position[0],
+            entity.transform.position[1],
+            entity.transform.position[2],
+        );
+        let scale = Vec3::new(
+            entity.transform.scale[0].max(0.05),
+            entity.transform.scale[1].max(0.05),
+            entity.transform.scale[2].max(0.05),
+        );
+        let lower = entity.name.to_ascii_lowercase();
+        let (mesh_id, mut mat) = if lower.contains("spawn") || lower.contains("player") {
+            (cube, Material::new([0.96, 0.56, 0.16]).with_roughness(0.26).with_emissive(0.55))
+        } else if lower.contains("goal") || lower.contains("summit") {
+            (cube, Material::new([0.14, 0.96, 0.78]).with_roughness(0.18).with_metallic(0.75).with_emissive(0.95))
+        } else if lower.contains("orb") || lower.contains("sphere") || lower.contains("light") {
+            (sphere, Material::new([0.24, 0.86, 1.0]).with_roughness(0.16).with_metallic(0.7).with_emissive(0.65))
+        } else {
+            let hue = ((i as f32 * 0.17) + 0.56) % 1.0;
+            let tint = [
+                0.16 + 0.28 * (hue * 6.28).cos().abs(),
+                0.20 + 0.28 * (hue * 6.28 + 2.1).cos().abs(),
+                0.28 + 0.32 * (hue * 6.28 + 4.2).cos().abs(),
+            ];
+            (cube, Material::new(tint).with_roughness(0.36).with_metallic(0.42))
+        };
+        if i == selected {
+            mat.emissive = mat.emissive.max(0.18);
+        }
+        rscene.add_instance(Instance::new(mesh_id, pos).with_scale(scale).with_material(mat));
+    }
+
+    let mut settings = ws.studio.build_settings(tw, th, true);
+    settings.clouds = clouds;
+    settings.sampling = 1;
+    let started = std::time::Instant::now();
+    let mut frame = render::render(&rscene, &camera, settings);
+    let render_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+    if wireframe {
+        frame.pixels.fill(14);
+        for chunk in frame.pixels.chunks_exact_mut(4) {
+            chunk[0] = 10; chunk[1] = 14; chunk[2] = 22; chunk[3] = 255;
+        }
+    }
+    if grid {
+        let lines = viewport::grid_lines(&camera, tw as f32, th as f32, 24.0, 2.0);
+        for line in lines {
+            let col = match line.axis {
+                Some(0) => [235, 70, 82, 210],
+                Some(1) => [66, 152, 250, 210],
+                _ if line.major => [130, 155, 190, 95],
+                _ => [95, 118, 150, 48],
+            };
+            draw_line_rgba(&mut frame.pixels, tw, th, line.start[0], line.start[1], line.end[0], line.end[1], col);
+        }
+    }
+    for (i, entity) in scene.entities.iter().enumerate() {
+        let p = Vec3::new(entity.transform.position[0], entity.transform.position[1], entity.transform.position[2]);
+        let s = Vec3::new(entity.transform.scale[0].max(0.05), entity.transform.scale[1].max(0.05), entity.transform.scale[2].max(0.05));
+        if wireframe || i == selected {
+            let col = if i == selected { [56, 214, 255, 245] } else { [130, 165, 210, 165] };
+            draw_box_wire(&mut frame.pixels, tw, th, &camera, p, s, col);
+        }
+        if i == selected {
+            if let Some(origin) = viewport::project(&camera, tw as f32, th as f32, p) {
+                for (axis, col) in [
+                    (Vec3::new(1.5, 0.0, 0.0), [255, 72, 82, 255]),
+                    (Vec3::new(0.0, 1.5, 0.0), [52, 232, 118, 255]),
+                    (Vec3::new(0.0, 0.0, 1.5), [68, 148, 255, 255]),
+                ] {
+                    if let Some(tip) = viewport::project(&camera, tw as f32, th as f32, p.add(axis)) {
+                        draw_line_rgba(&mut frame.pixels, tw, th, origin.x, origin.y, tip.x, tip.y, col);
+                    }
+                }
+            }
+        }
+    }
+
+    let eye = camera.eye();
+    let (_, _, forward) = camera.basis();
+    let sel_entity = scene.entities.get(selected);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let meta = Json::obj([
+        ("w", Json::number(tw as f64)),
+        ("h", Json::number(th as f64)),
+        ("backend", "neon-core::render (CPU BVH PBR)".into()),
+        ("render_ms", Json::number(render_ms as f64)),
+        ("triangles", Json::number(frame.triangles as f64)),
+        ("entities", Json::number(scene.entities.len() as f64)),
+        ("seed", Json::number(ws.studio.active_seed() as f64)),
+        ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
+        ("target", Json::Array(vec![camera.target.x.into(), camera.target.y.into(), camera.target.z.into()])),
+        ("yaw_deg", Json::number(camera.yaw.to_degrees() as f64)),
+        ("pitch_deg", Json::number(camera.pitch.to_degrees() as f64)),
+        ("facing", compass_label(forward).into()),
+        ("quality", ws.studio.quality.label().into()),
+        ("atmosphere", ws.studio.atmosphere.label().into()),
+        ("render_scale", Json::number(settings.render_scale as f64)),
+        ("threads", Json::number(threads as f64)),
+        ("selected_name", sel_entity.map(|e| e.name.clone()).unwrap_or_default().into()),
+        ("selected_pos", sel_entity.map(|e| Json::Array(e.transform.position.iter().map(|v| (*v).into()).collect())).unwrap_or(Json::Null)),
+    ])
+    .to_compact_string();
+
+    let mut payload = frame.pixels;
+    payload.extend_from_slice(meta.as_bytes());
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+#[tauri::command]
+fn viewport_pick(state: Editor, width: f32, height: f32, x: f32, y: f32) -> i32 {
+    let ws = state.lock().unwrap();
+    let Some(scene) = &ws.scene else { return -1 };
+    if width <= 1.0 || height <= 1.0 { return -1; }
+    let nx = (x / width) * 2.0 - 1.0;
+    let ny = 1.0 - (y / height) * 2.0;
+    let eye = ws.camera.eye();
+    let (right, up, forward) = ws.camera.basis();
+    let th = (ws.camera.fov_y * 0.5).tan();
+    let aspect = width / height;
+    let dir = forward
+        .add(right.scale(nx * th * aspect))
+        .add(up.scale(ny * th))
+        .normalized();
+    let mut best = -1i32;
+    let mut best_t = f32::INFINITY;
+    for (i, e) in scene.entities.iter().enumerate() {
+        let p = e.transform.position;
+        let s = e.transform.scale;
+        let o = [eye.x, eye.y, eye.z];
+        let d = [dir.x, dir.y, dir.z];
+        let mut tmin = f32::NEG_INFINITY;
+        let mut tmax = f32::INFINITY;
+        for a in 0..3 {
+            let half = s[a].abs().max(0.1) * 0.5;
+            let inv = if d[a].abs() > 1e-6 { 1.0 / d[a] } else { 1e6 };
+            let mut t1 = (p[a] - half - o[a]) * inv;
+            let mut t2 = (p[a] + half - o[a]) * inv;
+            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+        }
+        if tmax >= tmin.max(0.0) && tmin < best_t {
+            best_t = tmin;
+            best = i as i32;
+        }
+    }
+    best
+}
+
+#[tauri::command]
+async fn export_executable(state: Editor<'_>) -> Result<Option<String>, String> {
+    let project = {
+        let ws = state.lock().unwrap();
+        if ws.game_building {
+            return Err("A build or export is already running".into());
+        }
+        ws.project.clone()
+    };
+    let folder = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Choose output folder for game executable & DLLs")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(target_dir) = folder else {
+        return Ok(None);
+    };
+    {
+        let mut ws = state.lock().unwrap();
+        ws.game_building = true;
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        game_code::export_standalone(&project, &target_dir)
+    })
+    .await;
+    {
+        let mut ws = state.lock().unwrap();
+        ws.game_building = false;
+    }
+    let report = result.map_err(|e| e.to_string())??;
+    Ok(Some(report.to_compact_string()))
+}
+
 #[tauri::command]
 fn viewport_frame(
     state: Editor,
@@ -458,7 +772,8 @@ fn create_game_setup(state: Editor, name: String) -> Result<Vec<String>, String>
     let mut created = Vec::new();
     let config_path = root.join("game.neon.json");
     if !config_path.exists() {
-        let config = neon_core::game::GameConfig::named(&game_name);
+        let mut config = neon_core::game::GameConfig::named(&game_name);
+        config.max_jumps = 2;
         let mut doc = config.to_json();
         doc.set("format", Json::from("neon.game"));
         doc.set("version", Json::number(1.0));
@@ -469,20 +784,26 @@ fn create_game_setup(state: Editor, name: String) -> Result<Vec<String>, String>
     let level_path = root.join("level.neon.json");
     if !level_path.exists() {
         let starter_level = r#"{
-  "spawn": [0.0, 0.9, 6.0],
+  "seed": 421337,
+  "spawn": [0.0, 0.9, 7.0],
+  "goal": [0.0, 3.8, -11.5],
   "blocks": [
-    { "center": [0.0, 0.6, 1.8], "size": [3.2, 1.2, 2.2] },
-    { "center": [0.0, 1.5, -2.0], "size": [3.0, 1.0, 2.4] },
-    { "center": [0.0, 2.4, -6.0], "size": [3.6, 1.0, 3.0] },
-    { "center": [-4.2, 0.8, 0.0], "size": [1.8, 1.6, 4.0] },
-    { "center": [4.2, 0.8, 0.0], "size": [1.8, 1.6, 4.0] }
+    { "center": [0.0, 0.5, 2.2], "size": [3.2, 1.0, 2.2], "kind": "solid" },
+    { "center": [0.0, 0.6, -1.6], "size": [2.8, 0.8, 2.0], "kind": "moving", "move_axis": 0, "move_amp": 3.0, "move_speed": 1.6 },
+    { "center": [0.0, 0.4, -5.2], "size": [2.4, 0.6, 2.2], "kind": "checkpoint" },
+    { "center": [-3.6, 0.3, -5.2], "size": [2.0, 0.4, 2.0], "kind": "bounce", "bounce_force": 15.0 },
+    { "center": [3.8, 0.25, -3.5], "size": [2.4, 0.3, 2.4], "kind": "hazard" },
+    { "center": [0.0, 2.6, -10.5], "size": [4.2, 1.2, 3.8], "kind": "solid" },
+    { "center": [-4.2, 1.8, -8.5], "size": [2.4, 0.8, 2.8], "kind": "solid" },
+    { "center": [4.2, 1.4, -8.0], "size": [2.4, 0.8, 2.8], "kind": "solid" }
   ],
   "pickups": [
-    [0.0, 1.7, 1.8],
-    [0.0, 2.5, -2.0],
-    [-4.2, 2.1, 0.0],
-    [4.2, 2.1, 0.0],
-    [0.0, 3.4, -6.0]
+    [0.0, 1.6, 2.2],
+    [0.0, 1.7, -1.6],
+    [-3.6, 3.2, -5.2],
+    [-4.2, 2.9, -8.5],
+    [4.2, 2.5, -8.0],
+    [0.0, 3.9, -9.8]
   ]
 }
 "#;
@@ -675,10 +996,15 @@ fn studio_state(studio: &Studio) -> String {
 }
 
 #[tauri::command]
-fn game_input(state: Editor, forward: f32, strafe: f32, jump: bool) {
+fn game_input(state: Editor, forward: f32, strafe: f32, jump: bool, sprint: Option<bool>) {
     let mut ws = state.lock().unwrap();
     if ws.studio.game.is_some() {
-        ws.studio.set_input(neon_core::game::Input { forward, strafe, jump });
+        ws.studio.set_input(neon_core::game::Input {
+            forward,
+            strafe,
+            jump,
+            sprint: sprint.unwrap_or(false),
+        });
     }
 }
 
@@ -691,15 +1017,35 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     let mut pixels = studio.render_frame(settings).pixels;
     let footer = if let Some(game) = &studio.game {
         let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
-        let debug = format!("{state}{} · tick {} · {}× · {:.0} ms · {} tris\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
-            game.hud(), game.ticks, studio.time_scale, studio.last_render_ms, studio.last_triangles,
+        let debug = format!("{state}{} · tick {} · {}× · {:.0} ms · {} tris · seed {}\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
+            game.hud(), game.ticks, studio.time_scale, studio.last_render_ms, studio.last_triangles, game.world_seed,
             game.position.x, game.position.y, game.position.z,
             game.velocity.x, game.velocity.y, game.velocity.z,
             if game.on_ground { "grounded" } else { "airborne" });
         studio.script_error.clone().unwrap_or(debug)
     } else {
-        format!("{} · {} · {:.0} ms · {} tris",
-            studio.quality.label(), studio.atmosphere.label(), studio.last_render_ms, studio.last_triangles)
+        let mut cam = Camera::default();
+        if let Some((lo, hi)) = studio.model.bounds() { cam.frame(lo, hi); }
+        let eye = cam.eye();
+        let (_, _, fwd) = cam.basis();
+        let node = studio.model.nodes.get(studio.selected);
+        Json::obj([
+            ("backend", "neon-core::render (CPU BVH PBR)".into()),
+            ("quality", studio.quality.label().into()),
+            ("atmosphere", studio.atmosphere.label().into()),
+            ("render_ms", Json::number(studio.last_render_ms as f64)),
+            ("triangles", Json::number(studio.last_triangles as f64)),
+            ("seed", Json::number(studio.active_seed() as f64)),
+            ("eye", Json::Array(vec![eye.x.into(), eye.y.into(), eye.z.into()])),
+            ("yaw_deg", Json::number(cam.yaw.to_degrees() as f64)),
+            ("pitch_deg", Json::number(cam.pitch.to_degrees() as f64)),
+            ("facing", compass_label(fwd).into()),
+            ("node", node.map(|n| n.name.clone()).unwrap_or_default().into()),
+            ("roughness", Json::number(node.map(|n| n.roughness as f64).unwrap_or(0.0))),
+            ("metallic", Json::number(node.map(|n| n.metallic as f64).unwrap_or(0.0))),
+            ("nodes", Json::number(studio.model.nodes.len() as f64)),
+        ])
+        .to_compact_string()
     };
     pixels.extend_from_slice(footer.as_bytes());
     Ok(tauri::ipc::Response::new(pixels))
@@ -732,6 +1078,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             highlight,
             edit_scene,
             viewport_frame,
+            viewport_render,
+            viewport_pick,
+            export_executable,
             task,
             poll,
             mcp,

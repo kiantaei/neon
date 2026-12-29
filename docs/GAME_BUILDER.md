@@ -1,0 +1,126 @@
+# NEON IDE Game Builder & Standalone Export
+
+This guide describes how to build, preview, debug, and export a complete playable 3D game entirely inside **NEON IDE**, using the engine's real renderer with no WebGL dependency.
+
+## 1. Real Engine Viewport (No WebGL)
+
+Both the **Scene Viewport** and the **Studio Modeler / Play Viewport** render frames directly through `neon-core::render` on the Rust side and blit the resulting RGBA8 framebuffer into the IDE canvas:
+
+- **BVH-accelerated ray-traced soft shadows and glossy reflections** (`neon-core::raytrace`)
+- **Metallic/roughness PBR shading** (GGX distribution, Smith-Schlick geometry, Schlick Fresnel)
+- **Procedural atmospheric sky** with Mie sun corona, sun disk, and layered fBM clouds (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
+- **Linear HDR bloom**, **ACES filmic tonemapping**, contrast/saturation grading, vignette, and **FXAA**
+- **Interleaved Gradient Noise** rotation for smooth soft shadow penumbrae
+- **Scalable quality presets** (`Low`, `Medium`, `High`, `Very High`, `Extra High`) with internal `render_scale` so previewing works smoothly on any GPU or CPU-only machine
+- **Real ray-AABB entity selection** (`viewport_pick`), software world grid with X (red) and Z (blue) axes, optional wireframe overlay, and RGB XYZ gizmo arrows drawn directly into the engine framebuffer
+
+No WebGL1 or WebGL2 context is created or required inside the IDE.
+
+## 2. F3 Debug Overlay (IDE vs. Real Game)
+
+Pressing **F3** behaves differently depending on whether you are editing inside the IDE or playing the game:
+
+| Context | What `F3` Displays |
+| --- | --- |
+| **IDE Scene Viewport** | Full diagnostics overlay: backend, frame time & estimated FPS, internal resolution & `render_scale`, triangles, entities, thread count, quality & atmosphere preset, camera `XYZ` and target `XYZ`, compass facing (`North` / `East` / `South` / `West` + intercardinals, yaw/pitch°), active world `seed`, selected entity name/position, active source file, and diagnostics count. |
+| **IDE Studio (Edit mode)** | Full diagnostics overlay: backend, frame time & estimated FPS, triangles, quality & atmosphere preset, camera `XYZ`, compass facing (yaw/pitch°), active world `seed`, selected node material (`roughness`, `metallic`), active source file, and diagnostics count. |
+| **IDE Studio (Play mode)** | **FPS only** (`FPS: <N>` in the top-left corner). |
+| **Exported Standalone Game (`.exe`)** | **FPS only** (`FPS: <N>` in the top-left corner). |
+
+## 3. Building a Complete Game Inside the IDE
+
+Click **＋ New Game** in the top toolbar to scaffold all project files without overwriting existing ones:
+
+- `game.neon.json` — gameplay tuning, world seed, lives, sprint multiplier, double jump
+- `level.neon.json` — spawn point, optional goal portal, interactive platforms, pickups
+- `assets/level.model.json` — editable hero/level 3D model
+- `assets/level.scene.json` — editable 3D scene document
+- `src/neon_game.h`, `src/game.cpp`, `src/collect.c` — native C/C++ gameplay logic compiled into both live play and the exported executable
+
+Open the **Level** activity bar tab to edit every parameter visually and click **Save & Play**.
+
+### Gameplay Features
+
+- **World Seed (`seed`)**: Deterministic SplitMix64 generator creates repeatable surrounding pillars and glowing beacons (`seed_props`) and is surfaced in the IDE `F3` debug overlay.
+- **Platform Types (`kind`)**:
+  - `solid` — standard architectural platform
+  - `moving` — oscillates smoothly along `move_axis` (`0` = X, `1` = Y, `2` = Z) using `move_amp` and `move_speed`, carrying the player on top
+  - `bounce` — jump pad launching the player upward at `bounce_force`
+  - `checkpoint` — saves the player's active respawn position on contact
+  - `hazard` — deducts one life, resets the combo, and respawns at the last checkpoint (brief invulnerability flash); reaching `0` lives triggers `Game Over`
+- **Controls**: `WASD` / Arrow keys to move, `Shift` to sprint, `Space` to jump (double jump + coyote time + jump buffer), `R` to restart, `F3` for FPS, `Esc` to quit.
+- **Scoring & Goal**: Pickups award `pickup_value * combo` (combo increases up to `4×` on consecutive pickups within 3.5 seconds). If `goal` is set, reaching the goal portal wins the run; otherwise collecting all pickups wins.
+
+### Example `game.neon.json`
+
+```json
+{
+  "format": "neon.game",
+  "version": 1,
+  "name": "Sky Runner",
+  "seed": 421337,
+  "speed": 6.5,
+  "sprint_mult": 1.55,
+  "jump": 8.4,
+  "max_jumps": 2,
+  "gravity": 22.0,
+  "lives": 3,
+  "friction": 12.0,
+  "pickup_radius": 0.8,
+  "time_limit": 90.0,
+  "level": "level.neon.json"
+}
+```
+
+### Example `level.neon.json`
+
+```json
+{
+  "seed": 421337,
+  "spawn": [0.0, 0.9, 7.0],
+  "goal": [0.0, 3.8, -11.5],
+  "blocks": [
+    { "center": [0.0, 0.5, 2.2], "size": [3.2, 1.0, 2.2], "kind": "solid" },
+    { "center": [0.0, 0.6, -1.6], "size": [2.8, 0.8, 2.0], "kind": "moving", "move_axis": 0, "move_amp": 3.0, "move_speed": 1.6 },
+    { "center": [0.0, 0.4, -5.2], "size": [2.4, 0.6, 2.2], "kind": "checkpoint" },
+    { "center": [-3.6, 0.3, -5.2], "size": [2.0, 0.4, 2.0], "kind": "bounce", "bounce_force": 15.0 },
+    { "center": [3.8, 0.25, -3.5], "size": [2.4, 0.3, 2.4], "kind": "hazard" },
+    { "center": [0.0, 2.6, -10.5], "size": [4.2, 1.2, 3.8], "kind": "solid" }
+  ],
+  "pickups": [
+    [0.0, 1.6, 2.2],
+    [0.0, 1.7, -1.6],
+    [-3.6, 3.2, -5.2],
+    [0.0, 3.9, -9.8]
+  ]
+}
+```
+
+## 4. Exporting a Standalone Executable (`.exe` + DLLs + Assets)
+
+Click **Export .exe** in the IDE top toolbar (or inside **Game & Level Builder** / **Command Palette**):
+
+1. A native OS **folder picker dialog** asks where to save the exported game folder.
+2. Any unsaved C/C++ source files, `game.neon.json`, and `level.neon.json` are saved automatically.
+3. The IDE builds `standalone.cpp` together with your project's `src/*.c` and `src/*.cpp` in **Release** mode using CMake and static CRT (`/MT` on Windows).
+4. The following files are copied into the folder you chose:
+   - `<ProjectName>.exe` — native Win32 standalone game with a built-in 3D software PBR renderer (works on any Windows GPU or CPU)
+   - All runtime `.dll` files found alongside the build output (`TARGET_RUNTIME_DLLS`) or inside the project root, `bin/`, and `lib/`
+   - `game.neon.json`, `level.neon.json`, and the full `assets/` directory
+5. Build diagnostics appear in the **Problems** panel and **Output Log**, followed by a summary of the copied `.exe`, DLL count, and asset count.
+
+You can validate any exported executable headlessly from the terminal:
+
+```bash
+./MyGame.exe --selftest
+```
+
+It parses `game.neon.json` and `level.neon.json`, executes 60 simulation ticks calling `neon_tick`, renders a 640×360 frame, verifies varied pixels, and prints a JSON pass/fail report.
+
+## 5. Verification Commands
+
+```bash
+cargo test --workspace
+cargo run --bin neon-editor -- --smoke-test
+cargo run --bin neon-mcp -- --selftest
+```

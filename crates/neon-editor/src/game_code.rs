@@ -338,6 +338,137 @@ impl Script {
     }
 }
 
+fn sanitize_exe_stem(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() { "neon_game".to_string() } else { trimmed.to_string() }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, copied: &mut usize) -> Result<(), String> {
+    if !src.exists() { return Ok(()); }
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target, copied)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target).map_err(|e| e.to_string())?;
+            *copied += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Builds a standalone Release executable containing the project's C/C++ game
+/// code, copies the `.exe`, every runtime `.dll`, and game data (`game.neon.json`,
+/// `level.neon.json`, `assets/`) into `dest_dir`.
+pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
+    if !project.root().join("src/neon_game.h").is_file() {
+        create(project, "")?;
+    }
+    let build = BuildDir::prepare(project)?;
+    let exe_stem = sanitize_exe_stem(&project.name());
+    fs::write(
+        build.0.join("CMakeLists.txt"),
+        include_str!("native/standalone_CMakeLists.txt"),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        build.0.join("standalone.cpp"),
+        include_str!("native/standalone.cpp"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let cmake = cmake();
+    let mut log = String::new();
+    let def = format!("-DNEON_EXE_NAME={exe_stem}");
+    for args in [
+        vec!["-S".into(), ".".into(), "-B".into(), "out".into(), "-DCMAKE_BUILD_TYPE=Release".into(), def],
+        vec!["--build".into(), "out".into(), "--config".into(), "Release".into(), "--parallel".into(), "3".into()],
+    ] {
+        let output = process::run(&cmake, &args, &build.0, Some(Duration::from_secs(120)))
+            .map_err(|e| format!("Could not run CMake to export executable: {e}"))?;
+        log.push_str(&output.stdout);
+        log.push_str(&output.stderr);
+        if output.timed_out {
+            return Err("Standalone export build timed out".into());
+        }
+        if !output.success() {
+            let problems: Vec<Json> = log.lines().filter_map(diagnostic).collect();
+            return Ok(Json::obj([
+                ("ok", Json::Bool(false)),
+                ("folder", dest_dir.to_string_lossy().into_owned().into()),
+                ("problems", Json::Array(problems)),
+                ("log", log.into()),
+            ]));
+        }
+    }
+
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Cannot create output folder: {e}"))?;
+    let exe_name = format!("{exe_stem}{}", std::env::consts::EXE_SUFFIX);
+    let built_exe = build.0.join("out/bin").join(&exe_name);
+    if !built_exe.is_file() {
+        return Err(format!("Expected built executable at {}", built_exe.display()));
+    }
+    let out_exe = dest_dir.join(&exe_name);
+    fs::copy(&built_exe, &out_exe).map_err(|e| e.to_string())?;
+
+    let mut dlls_copied = 0usize;
+    let mut dll_names = Vec::new();
+    for search_dir in [
+        build.0.join("out/bin"),
+        build.0.join("out/Release"),
+        project.root().to_path_buf(),
+        project.root().join("bin"),
+        project.root().join("lib"),
+    ] {
+        let Ok(entries) = fs::read_dir(search_dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dll = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+            if path.is_file() && is_dll {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let dst = dest_dir.join(&name);
+                if fs::copy(&path, &dst).is_ok() {
+                    dlls_copied += 1;
+                    if !dll_names.contains(&name) {
+                        dll_names.push(name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut assets_copied = 0usize;
+    for data_file in ["game.neon.json", "level.neon.json"] {
+        let src = project.root().join(data_file);
+        if src.is_file() {
+            fs::copy(&src, dest_dir.join(data_file)).map_err(|e| e.to_string())?;
+            assets_copied += 1;
+        }
+    }
+    copy_dir_recursive(&project.root().join("assets"), &dest_dir.join("assets"), &mut assets_copied)?;
+
+    Ok(Json::obj([
+        ("ok", Json::Bool(true)),
+        ("exe", exe_name.into()),
+        ("folder", dest_dir.to_string_lossy().into_owned().into()),
+        ("dlls_copied", Json::number(dlls_copied as f64)),
+        ("dlls", Json::Array(dll_names.into_iter().map(Json::from).collect())),
+        ("assets_copied", Json::number(assets_copied as f64)),
+        ("problems", Json::Array(vec![])),
+        ("log", log.into()),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +518,38 @@ mod tests {
         assert_eq!(game.config.speed, 9.0);
         drop(script);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exports_standalone_executable_with_dlls_and_assets() {
+        let root = std::env::temp_dir().join(format!("neon-export-src-{}", std::process::id()));
+        let dist = std::env::temp_dir().join(format!("neon-export-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dist);
+        fs::create_dir_all(root.join("assets")).unwrap();
+        let project = Project::open(&root).unwrap();
+        create(&project, "").unwrap();
+        fs::write(root.join("sample_dep.dll"), b"stub").unwrap();
+        fs::write(root.join("game.neon.json"), r#"{"name":"DemoExport","seed":777,"lives":3}"#).unwrap();
+        fs::write(root.join("level.neon.json"), r#"{"seed":777,"spawn":[0,0.9,6],"blocks":[{"center":[0,0.5,1],"size":[2,1,2],"kind":"bounce"}],"pickups":[[0,1.6,1]]}"#).unwrap();
+        fs::write(root.join("assets/note.txt"), "asset").unwrap();
+
+        let report = export_standalone(&project, &dist).unwrap();
+        assert_eq!(report.get("ok").and_then(Json::as_bool), Some(true), "{}", report.to_pretty_string());
+        let exe_name = report.get("exe").and_then(Json::as_str).unwrap();
+        let exe_path = dist.join(exe_name);
+        assert!(exe_path.is_file());
+        assert!(dist.join("sample_dep.dll").is_file(), "runtime DLLs must be copied");
+        assert!(dist.join("game.neon.json").is_file());
+        assert!(dist.join("level.neon.json").is_file());
+        assert!(dist.join("assets/note.txt").is_file());
+
+        let out = process::run(&exe_path, &["--selftest".to_string()], &dist, Some(Duration::from_secs(10))).unwrap();
+        assert!(out.success(), "stdout={} stderr={}", out.stdout, out.stderr);
+        assert!(out.stdout.contains("\"passed\": true"), "{}", out.stdout);
+        assert!(out.stdout.contains("\"seed\": 777"), "{}", out.stdout);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dist);
     }
 }
