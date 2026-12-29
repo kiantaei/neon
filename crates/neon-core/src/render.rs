@@ -26,6 +26,8 @@
 use std::io::{self, Write as _};
 use std::path::Path;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::mesh::Mesh;
 use crate::raytrace::Occluders;
 use crate::viewport::{Camera, Vec3};
@@ -399,16 +401,14 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
     // do per ray. Both shadows and ambient occlusion read from them.
     let occluders = (shadows || settings.ambient_occlusion > 0)
         .then(|| Occluders::new(&scene.instances, &scene.meshes));
-    let bands = split_rows(render_height, threads);
-
-    let mut band_pixels: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bands.len());
-        for &(row_start, row_end) in &bands {
-            let triangles = &prepared;
-            let occluders = occluders.as_ref();
-            handles.push(scope.spawn(move || {
-                render_band(
+    // Sky rows are cheap and ground rows are not, so equal slices leave cores
+    // idle. Threads instead take the next short band as they finish.
+    let bands = split_rows(render_height, threads * 6);
+    let next = AtomicUsize::new(0);
+    let draw = || {
+        let mut done = Vec::new();
+        while let Some(&(row_start, row_end)) = bands.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let pixels = render_band(
                     Band {
                         width: render_width,
                         height: render_height,
@@ -423,21 +423,25 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         sampling,
                         ambient_occlusion: settings.ambient_occlusion.min(16),
                     },
-                    triangles,
-                    occluders,
-                )
-            }));
+                    &prepared,
+                    occluders.as_ref(),
+            );
+            done.push((row_start, pixels));
         }
-        for handle in handles {
-            match handle.join() {
-                Ok(band) => band_pixels.push(band),
-                Err(_) => band_pixels.push(Vec::new()),
-            }
+        done
+    };
+    let mut band_pixels: Vec<(usize, Vec<f32>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads).map(|_| scope.spawn(&draw)).collect();
+        let mut all = draw();
+        for worker in workers {
+            all.extend(worker.join().unwrap_or_default());
         }
+        all
     });
+    band_pixels.sort_unstable_by_key(|band| band.0);
 
     let mut resolved = Vec::with_capacity(render_width * render_height * 3);
-    for band in &band_pixels {
+    for (_, band) in &band_pixels {
         resolved.extend_from_slice(band);
     }
     if resolved.len() < render_width * render_height * 3 {
@@ -576,12 +580,7 @@ pub fn tonemap(color: [f32; 3], exposure: f32) -> [u8; 4] {
         let d = 0.59;
         let e = 0.14;
         let mapped = (x * (a * x + b) / (x * (c * x + d) + e)).clamp(0.0, 1.0);
-        let encoded = if mapped <= 0.003_130_8 {
-            12.92 * mapped
-        } else {
-            1.055 * mapped.powf(1.0 / 2.4) - 0.055
-        };
-        out[channel] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+        out[channel] = encode_srgb(mapped);
     }
     out
 }
@@ -596,6 +595,26 @@ pub fn sky_linear(light: &Light, vertical: f32) -> [f32; 3] {
     ]
 }
 
+/// Linear values at which the rounded sRGB byte steps up by one.
+fn srgb_steps() -> &'static [f32; 255] {
+    static STEPS: std::sync::OnceLock<[f32; 255]> = std::sync::OnceLock::new();
+    STEPS.get_or_init(|| {
+        std::array::from_fn(|byte| {
+            let encoded = (byte as f64 + 0.5) / 255.0;
+            (if encoded <= 0.040_449_936 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            }) as f32
+        })
+    })
+}
+
+/// sRGB transfer function and rounding in one search, far cheaper than `powf`.
+fn encode_srgb(linear: f32) -> u8 {
+    srgb_steps().partition_point(|&step| step <= linear) as u8
+}
+
 /// The sky colour for a vertical position in `0..=1`, tone mapped and encoded.
 pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
     tonemap(sky_linear(light, vertical), exposure)
@@ -604,18 +623,25 @@ pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
 /// Tone maps a whole linear image and encodes it to RGBA8.
 fn tonemap_frame(linear: &[f32], width: usize, height: usize, exposure: f32) -> Vec<u8> {
     let mut pixels = vec![0u8; width * height * 4];
-    for index in 0..width * height {
-        let source = index * 3;
-        if source + 2 >= linear.len() {
-            break;
+    let threads = resolve_threads(0, height);
+    let rows = height.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (out, input) in pixels
+            .chunks_mut(rows * width * 4)
+            .zip(linear.chunks(rows * width * 3))
+        {
+            let mut encode = move || {
+                for (pixel, color) in out.chunks_exact_mut(4).zip(input.chunks_exact(3)) {
+                    pixel.copy_from_slice(&tonemap([color[0], color[1], color[2]], exposure));
+                }
+            };
+            if threads == 1 {
+                encode();
+            } else {
+                scope.spawn(encode);
+            }
         }
-        let encoded = tonemap(
-            [linear[source], linear[source + 1], linear[source + 2]],
-            exposure,
-        );
-        let target = index * 4;
-        pixels[target..target + 4].copy_from_slice(&encoded);
-    }
+    });
     pixels
 }
 
