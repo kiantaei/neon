@@ -361,6 +361,17 @@ impl Status {
     }
 }
 
+/// A glowing HDR particle spark emitted on pickups, bounces, checkpoints, hazards, and win.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Particle {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub color: [f32; 3],
+    pub life: f32,
+    pub max_life: f32,
+    pub size: f32,
+}
+
 /// A playable session.
 #[derive(Clone, Debug)]
 pub struct Runtime {
@@ -376,6 +387,8 @@ pub struct Runtime {
     pub blocks: Vec<Block>,
     /// Collectibles.
     pub pickups: Vec<Pickup>,
+    /// Active HDR particle sparks.
+    pub particles: Vec<Particle>,
     /// Optional finish gate position.
     pub goal: Option<Vec3>,
     /// Active deterministic seed driving props and debug overlay.
@@ -436,6 +449,7 @@ impl Runtime {
             on_ground: true,
             blocks,
             pickups,
+            particles: Vec::new(),
             goal: None,
             world_seed,
             score: 0,
@@ -564,7 +578,34 @@ impl Runtime {
         }
     }
 
+    fn emit_burst(&mut self, origin: Vec3, color: [f32; 3], count: usize, speed: f32) {
+        let mut rng = SeedRng::new(self.world_seed.wrapping_add(self.ticks as u64 * 997 + self.particles.len() as u64));
+        for _ in 0..count {
+            if self.particles.len() >= 96 {
+                break;
+            }
+            let angle = rng.next_f32() * std::f32::consts::TAU;
+            let elev = 0.25 + rng.next_f32() * 0.9;
+            let spd = speed * (0.55 + rng.next_f32() * 0.75);
+            self.particles.push(Particle {
+                position: origin,
+                velocity: Vec3::new(angle.cos() * spd, elev * spd, angle.sin() * spd),
+                color,
+                life: 0.55 + rng.next_f32() * 0.35,
+                max_life: 0.85,
+                size: 0.08 + rng.next_f32() * 0.07,
+            });
+        }
+    }
+
     fn step(&mut self, input: Input, dt: f32, world_time: f32) {
+        for p in &mut self.particles {
+            p.life -= dt;
+            p.velocity.y -= 14.0 * dt;
+            p.position = p.position.add(p.velocity.scale(dt));
+        }
+        self.particles.retain(|p| p.life > 0.0);
+
         self.invuln_timer = (self.invuln_timer - dt).max(0.0);
         if self.combo_timer > 0.0 {
             self.combo_timer = (self.combo_timer - dt).max(0.0);
@@ -648,7 +689,8 @@ impl Runtime {
 
     fn check_special_blocks(&mut self) {
         let feet = Vec3::new(self.position.x, self.position.y - 0.08, self.position.z);
-        for block in &self.blocks {
+        for i in 0..self.blocks.len() {
+            let block = self.blocks[i];
             if !block.overlaps(feet, Vec3::new(PLAYER_HALF.x * 1.05, PLAYER_HALF.y + 0.08, PLAYER_HALF.z * 1.05)) {
                 continue;
             }
@@ -657,15 +699,21 @@ impl Runtime {
                     self.velocity.y = block.bounce_force;
                     self.on_ground = false;
                     self.jumps_left = self.config.max_jumps.saturating_sub(1);
+                    self.emit_burst(self.position, [0.16, 0.98, 0.52], 12, 5.2);
                 }
                 BlockKind::Checkpoint => {
-                    self.checkpoint = Vec3::new(
+                    let next = Vec3::new(
                         block.center.x,
                         block.center.y + block.half.y + PLAYER_HALF.y + 0.05,
                         block.center.z,
                     );
+                    if self.checkpoint.sub(next).length() > 0.2 {
+                        self.checkpoint = next;
+                        self.emit_burst(next, [1.0, 0.78, 0.20], 14, 4.4);
+                    }
                 }
                 BlockKind::Hazard if self.invuln_timer <= 0.0 => {
+                    self.emit_burst(self.position, [1.0, 0.18, 0.25], 16, 6.0);
                     self.lives_left = self.lives_left.saturating_sub(1);
                     self.combo = 1;
                     self.combo_timer = 0.0;
@@ -729,6 +777,7 @@ impl Runtime {
 
     fn collect(&mut self) {
         let mut collected = 0;
+        let mut collected_positions = Vec::new();
         for pickup in &mut self.pickups {
             if pickup.taken {
                 continue;
@@ -740,10 +789,14 @@ impl Runtime {
                 && dy.abs() <= 1.6
             {
                 pickup.taken = true;
+                collected_positions.push(pickup.position);
                 collected += 1;
             }
         }
         if collected > 0 {
+            for pos in collected_positions {
+                self.emit_burst(pos, [0.18, 0.96, 0.92], 12, 4.8);
+            }
             for _ in 0..collected {
                 self.score += 10 * self.combo as usize;
                 self.combo = (self.combo + 1).min(4);
@@ -768,6 +821,7 @@ impl Runtime {
             pickup.taken = false;
         }
         self.score = 0;
+        self.particles.clear();
         self.lives_left = self.config.lives;
         self.combo = 1;
         self.jumps_left = self.config.max_jumps;
@@ -961,6 +1015,7 @@ pub struct ModelViewport {
     scene: render::Scene,
     player_start: usize,
     player_count: usize,
+    spark_mesh: usize,
     pickups: Vec<Instance>,
 }
 
@@ -969,6 +1024,7 @@ impl ModelViewport {
         let mut scene = game.level_scene(true);
         let pickup_start = scene.instances.len().saturating_sub(game.pickups.len());
         let pickups = scene.instances.split_off(pickup_start);
+        let spark_mesh = scene.add_mesh(mesh::sphere(1.0, 8, 6));
         let tile = scene.add_mesh(mesh::plane(2.0));
         for x in -5..=5 {
             for z in -5..=5 {
@@ -1006,7 +1062,7 @@ impl ModelViewport {
             scene.add_instance(Instance::new(id, game.position).with_scale(PLAYER_HALF.scale(2.0)));
         }
         let player_count = scene.instances.len() - player_start;
-        Self { scene, player_start, player_count, pickups }
+        Self { scene, player_start, player_count, spark_mesh, pickups }
     }
 
     pub fn render(&mut self, game: &Runtime, settings: Settings) -> Frame {
@@ -1018,6 +1074,21 @@ impl ModelViewport {
     pub fn render_lit(
         &mut self,
         game: &Runtime,
+        light: render::Light,
+        settings: Settings,
+    ) -> Frame {
+        let mut camera = game.chase_camera();
+        camera.distance = 6.5;
+        camera.pitch = 0.38;
+        self.render_lit_with_camera(game, &camera, light, settings)
+    }
+
+    /// Renders the live game session through a caller-controlled camera (used
+    /// by both Studio Play and the exported standalone game via `neon_render.dll`).
+    pub fn render_lit_with_camera(
+        &mut self,
+        game: &Runtime,
+        camera: &Camera,
         light: render::Light,
         settings: Settings,
     ) -> Frame {
@@ -1038,10 +1109,15 @@ impl ModelViewport {
                 self.scene.instances.push(animated);
             }
         }
-        let mut camera = game.chase_camera();
-        camera.distance = 6.5;
-        camera.pitch = 0.38;
-        render::render(&self.scene, &camera, settings)
+        for spark in &game.particles {
+            let fade = (spark.life / spark.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.scene.instances.push(
+                Instance::new(self.spark_mesh, spark.position)
+                    .with_scale(Vec3::new(spark.size * fade, spark.size * fade, spark.size * fade))
+                    .with_material(Material::new(spark.color).with_emissive(1.8 * fade)),
+            );
+        }
+        render::render(&self.scene, camera, settings)
     }
 }
 

@@ -536,9 +536,60 @@ fn copy_dir_recursive(src: &Path, dst: &Path, copied: &mut usize) -> Result<(), 
     Ok(())
 }
 
+fn find_neon_render_dll(project: &Project) -> Option<PathBuf> {
+    let name = format!("{}neon_render.{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_EXTENSION);
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&name));
+            candidates.push(dir.join("../release").join(&name));
+            candidates.push(dir.join("../../target/release").join(&name));
+            candidates.push(dir.join("../debug").join(&name));
+        }
+    }
+    candidates.push(project.root().join(&name));
+    candidates.push(project.root().join("target/release").join(&name));
+    candidates.push(project.root().join("target/debug").join(&name));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn ensure_neon_render_dll(project: &Project, log: &mut String) -> Option<PathBuf> {
+    if let Some(found) = find_neon_render_dll(project) {
+        return Some(found);
+    }
+    // Try building neon-render if running from a NEON workspace containing Cargo.toml.
+    if project.root().join("crates/neon-render/Cargo.toml").is_file() {
+        let args = vec!["build".into(), "--release".into(), "-p".into(), "neon-render".into()];
+        if let Ok(out) = process::run(Path::new("cargo"), &args, project.root(), Some(Duration::from_secs(180))) {
+            log.push_str(&out.stdout);
+            log.push_str(&out.stderr);
+            if let Some(found) = find_neon_render_dll(project) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_game_exe_stem(project: &Project) -> String {
+    let cfg = project.root().join("game.neon.json");
+    if let Ok(text) = fs::read_to_string(cfg) {
+        if let Ok(json) = Json::parse(&text) {
+            if let Some(name) = json.get("name").and_then(Json::as_str) {
+                let clean = sanitize_exe_stem(name);
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+    }
+    sanitize_exe_stem(&project.name())
+}
+
 /// Builds a standalone Release executable containing the project's C/C++ game
-/// code, copies the `.exe`, every runtime `.dll`, and game data (`game.neon.json`,
-/// `level.neon.json`, `assets/`) into `dest_dir`.
+/// code, copies the `.exe`, `neon_render.dll` (so the exported game renders with
+/// the EXACT SAME PBR / BVH / HDR-bloom engine as Studio!), every runtime `.dll`,
+/// and game data (`game.neon.json`, `level.neon.json`, `assets/`) into `dest_dir`.
 pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
     let status = check_toolchain();
     if status.get("ok").and_then(Json::as_bool) != Some(true) {
@@ -555,7 +606,7 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
         create(project, "")?;
     }
     let build = BuildDir::prepare(project)?;
-    let exe_stem = sanitize_exe_stem(&project.name());
+    let exe_stem = resolve_game_exe_stem(project);
     fs::write(
         build.0.join("CMakeLists.txt"),
         include_str!("native/standalone_CMakeLists.txt"),
@@ -603,6 +654,13 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
 
     let mut dlls_copied = 0usize;
     let mut dll_names = Vec::new();
+    if let Some(render_dll) = ensure_neon_render_dll(project, &mut log) {
+        let name = render_dll.file_name().unwrap().to_string_lossy().into_owned();
+        if fs::copy(&render_dll, dest_dir.join(&name)).is_ok() {
+            dlls_copied += 1;
+            dll_names.push(name);
+        }
+    }
     for search_dir in [
         build.0.join("out/bin"),
         build.0.join("out/Release"),
@@ -723,13 +781,15 @@ mod tests {
         let exe_path = dist.join(exe_name);
         assert!(exe_path.is_file());
         assert!(dist.join("sample_dep.dll").is_file(), "runtime DLLs must be copied");
+        assert!(dist.join("neon_render.dll").is_file(), "shared neon_render.dll must be bundled");
         assert!(dist.join("game.neon.json").is_file());
         assert!(dist.join("level.neon.json").is_file());
         assert!(dist.join("assets/note.txt").is_file());
 
-        let out = process::run(&exe_path, &["--selftest".to_string()], &dist, Some(Duration::from_secs(10))).unwrap();
+        let out = process::run(&exe_path, &["--selftest".to_string()], &dist, Some(Duration::from_secs(15))).unwrap();
         assert!(out.success(), "stdout={} stderr={}", out.stdout, out.stderr);
         assert!(out.stdout.contains("\"passed\": true"), "{}", out.stdout);
+        assert!(out.stdout.contains("\"renderer\": \"neon_render.dll\""), "{}", out.stdout);
         assert!(out.stdout.contains("\"seed\": 777"), "{}", out.stdout);
 
         let _ = fs::remove_dir_all(&root);

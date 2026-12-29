@@ -1,10 +1,14 @@
 // =============================================================================
-// NEON Standalone Native Game Executable (Win32 + 3D Software PBR Renderer)
+// NEON Standalone Native Game Executable (Win32 + Shared neon_render.dll PBR)
 // =============================================================================
-// Runs on ANY Windows PC and ANY GPU (or pure CPU) with zero external DLLs
-// required beyond standard system libraries. Reads game.neon.json and
-// level.neon.json beside the .exe and executes the project's own C/C++
-// neon_tick() / pickup_value() logic compiled directly into this binary.
+// Loads `neon_render.dll` beside the executable so exported games render with
+// the EXACT SAME PBR / BVH / ray-traced glossy reflection / soft shadow /
+// smooth sphere / .model.json hero / HDR bloom / fBM cloud / FXAA pipeline as
+// the NEON IDE Studio viewport.
+//
+// Also includes zero-dependency procedural Win32 audio FX, camera orbit (Q/E),
+// live quality switching (1-5), atmosphere cycling (T), HDR particle bursts,
+// and an honest built-in software fallback if `neon_render.dll` is removed.
 //
 // In the real exported game, F3 ONLY toggles the FPS counter.
 // =============================================================================
@@ -22,18 +26,18 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <mmsystem.h>
 #endif
 
 namespace {
 
-constexpr int kW = 640;
-constexpr int kH = 360;
 constexpr float kPi = 3.14159265359f;
 
 struct V3 {
@@ -50,7 +54,107 @@ V3 cross(const V3& a, const V3& b) {
 float len(const V3& v) { return std::sqrt(dot(v, v)); }
 V3 norm(const V3& v) { float l = len(v); return l > 1e-6f ? v * (1.0f / l) : V3{0, 1, 0}; }
 
-// Minimal JSON helpers tailored to game.neon.json and level.neon.json.
+// ---- Dynamic C ABI bindings for neon_render.dll -----------------------------
+struct NeonBlockState { float x, y, z; };
+struct NeonParticleState { float x, y, z, r, g, b, size, fade; };
+struct NeonGameFrameParams {
+    float player_x, player_y, player_z;
+    float cam_yaw, cam_pitch, cam_distance;
+    float elapsed, invuln;
+    uint32_t atmosphere, quality;
+    uint32_t width, height;
+    uint32_t block_count, pickup_count, particle_count;
+    const NeonBlockState* blocks;
+    const uint8_t* pickups_taken;
+    const NeonParticleState* particles;
+};
+
+using CreateFn = void* (*)(const char*);
+using RenderFn = int (*)(void*, const NeonGameFrameParams*, uint8_t*);
+using DestroyFn = void (*)(void*);
+
+struct SharedRenderer {
+#ifdef _WIN32
+    HMODULE dll = nullptr;
+#endif
+    void* ctx = nullptr;
+    CreateFn create = nullptr;
+    RenderFn render = nullptr;
+    DestroyFn destroy = nullptr;
+
+    bool load(const std::filesystem::path& exe_dir) {
+#ifdef _WIN32
+        auto path = exe_dir / "neon_render.dll";
+        if (!std::filesystem::is_regular_file(path)) return false;
+        dll = LoadLibraryW(path.wstring().c_str());
+        if (!dll) return false;
+        create = reinterpret_cast<CreateFn>(GetProcAddress(dll, "neon_game_renderer_create"));
+        render = reinterpret_cast<RenderFn>(GetProcAddress(dll, "neon_game_renderer_render"));
+        destroy = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "neon_game_renderer_destroy"));
+        if (!create || !render || !destroy) { FreeLibrary(dll); dll = nullptr; return false; }
+        auto u8 = exe_dir.u8string();
+        std::string dir_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+        ctx = create(dir_utf8.c_str());
+        if (!ctx) { FreeLibrary(dll); dll = nullptr; return false; }
+        return true;
+#else
+        (void)exe_dir;
+        return false;
+#endif
+    }
+
+    bool active() const { return ctx != nullptr && render != nullptr; }
+
+    ~SharedRenderer() {
+        if (ctx && destroy) destroy(ctx);
+#ifdef _WIN32
+        if (dll) FreeLibrary(dll);
+#endif
+    }
+};
+
+// ---- Procedural Async Audio FX (zero external assets) -----------------------
+void play_tone(float freq_start, float freq_end, float seconds, float volume, bool enabled) {
+#ifdef _WIN32
+    if (!enabled) return;
+    std::thread([=]() {
+        const int rate = 22050;
+        const int samples = std::max(64, int(rate * seconds));
+        std::vector<int16_t> pcm(samples);
+        float phase = 0.0f;
+        for (int i = 0; i < samples; ++i) {
+            float t = float(i) / float(samples);
+            float f = freq_start + (freq_end - freq_start) * t;
+            phase += 2.0f * kPi * f / float(rate);
+            float env = (1.0f - t) * std::min(1.0f, t * 22.0f);
+            float wave = std::sin(phase) * 0.7f + std::sin(phase * 2.0f) * 0.2f;
+            pcm[i] = static_cast<int16_t>(std::clamp(wave * env * volume, -1.0f, 1.0f) * 30000.0f);
+        }
+        WAVEFORMATEX fmt{};
+        fmt.wFormatTag = WAVE_FORMAT_PCM;
+        fmt.nChannels = 1;
+        fmt.nSamplesPerSec = rate;
+        fmt.wBitsPerSample = 16;
+        fmt.nBlockAlign = 2;
+        fmt.nAvgBytesPerSec = rate * 2;
+        HWAVEOUT hwo = nullptr;
+        if (waveOutOpen(&hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+            WAVEHDR hdr{};
+            hdr.lpData = reinterpret_cast<LPSTR>(pcm.data());
+            hdr.dwBufferLength = DWORD(pcm.size() * sizeof(int16_t));
+            waveOutPrepareHeader(hwo, &hdr, sizeof(hdr));
+            waveOutWrite(hwo, &hdr, sizeof(hdr));
+            Sleep(DWORD(seconds * 1000.0f) + 35);
+            waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
+            waveOutClose(hwo);
+        }
+    }).detach();
+#else
+    (void)freq_start; (void)freq_end; (void)seconds; (void)volume; (void)enabled;
+#endif
+}
+
+// ---- Minimal JSON helpers ---------------------------------------------------
 std::string read_file(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) return {};
@@ -138,7 +242,7 @@ struct Block {
 };
 
 struct Pickup { V3 pos; bool taken = false; };
-struct Prop { V3 center; V3 size; bool beacon = false; };
+struct Particle { V3 pos, vel; float r, g, b, life, max_life, size; };
 
 struct GameState {
     std::string title = "NEON Game";
@@ -153,32 +257,31 @@ struct GameState {
     V3 goal{0, 1.5f, -10.0f};
     std::vector<Block> blocks;
     std::vector<Pickup> pickups;
-    std::vector<Prop> props;
+    std::vector<Particle> particles;
 
     V3 pos{0, 0.9f, 6.0f};
     V3 vel{0, 0, 0};
     bool grounded = true;
+    bool sound_enabled = true;
     int lives = 3, jumps_left = 2, score = 0, combo = 1, ticks = 0;
     float elapsed = 0, grace = 0, jump_buf = 0, combo_timer = 0, invuln = 0;
     int status = 0; // 0=running, 1=won, 2=timeout, 3=lost
 
-    void build_props() {
-        props.clear();
-        uint64_t st = seed ^ 0x9e3779b97f4a7c15ULL;
-        auto next_u = [&]() {
+    void emit_burst(const V3& o, float r, float g, float b, int count, float spd) {
+        uint64_t st = seed ^ (uint64_t(ticks) * 997ULL + particles.size());
+        auto next_f = [&]() {
             st += 0x9e3779b97f4a7c15ULL;
             uint64_t z = st;
             z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
             z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            return z ^ (z >> 31);
+            return float((z ^ (z >> 31)) >> 40) / float(1u << 24);
         };
-        auto next_f = [&]() { return float(next_u() >> 40) / float(1u << 24); };
-        for (int i = 0; i < 16; ++i) {
-            float a = (float(i) / 16.0f) * 2.0f * kPi + (next_f() - 0.5f) * 0.35f;
-            float r = 15.0f + next_f() * 14.0f;
-            float h = 2.0f + next_f() * 9.5f;
-            float w = 0.8f + next_f() * 1.4f;
-            props.push_back({{std::cos(a) * r, h * 0.5f, std::sin(a) * r}, {w, h, w}, next_f() > 0.65f});
+        for (int i = 0; i < count && particles.size() < 96; ++i) {
+            float a = next_f() * 2.0f * kPi;
+            float el = 0.25f + next_f() * 0.9f;
+            float sp = spd * (0.55f + next_f() * 0.75f);
+            particles.push_back({o, {std::cos(a) * sp, el * sp, std::sin(a) * sp}, r, g, b,
+                                 0.55f + next_f() * 0.35f, 0.85f, 0.08f + next_f() * 0.07f});
         }
     }
 
@@ -197,7 +300,6 @@ struct GameState {
         has_goal = true;
         goal = {0, 3.8f, -11.5f};
         spawn = {0, 0.9f, 7.0f};
-        build_props();
         restart();
     }
 
@@ -267,13 +369,13 @@ struct GameState {
                 }
             }
         }
-        build_props();
         restart();
     }
 
     void restart() {
         pos = checkpoint = spawn;
         vel = {};
+        particles.clear();
         grounded = (pos.y <= 0.91f);
         lives = lives_max;
         jumps_left = max_jumps;
@@ -295,11 +397,7 @@ struct GameState {
             if (!b.overlaps(next, half)) continue;
             float top = b.center.y + b.half.y;
             if (axis == 1 && vel.y <= 0 && pos.y - 0.9f >= top - 0.16f) {
-                next.y = top + 0.9f;
-                vel.y = 0;
-                grounded = true;
-                jumps_left = max_jumps;
-                continue;
+                next.y = top + 0.9f; vel.y = 0; grounded = true; jumps_left = max_jumps; continue;
             }
             if (axis == 0) { next.x = pos.x; vel.x = 0; }
             else if (axis == 1) { next.y = pos.y; vel.y = 0; }
@@ -308,9 +406,15 @@ struct GameState {
         pos = next;
     }
 
-    void update(float dt, float fwd, float str, bool jump_edge, bool sprint) {
+    void update(float dt, float fwd, float str, bool jump_edge, bool sprint, float cam_yaw) {
         if (status != 0) return;
         dt = std::clamp(dt, 0.0f, 0.05f);
+        for (auto& pt : particles) {
+            pt.life -= dt; pt.vel.y -= 14.0f * dt; pt.pos = pt.pos + pt.vel * dt;
+        }
+        particles.erase(std::remove_if(particles.begin(), particles.end(),
+                        [](const Particle& pt) { return pt.life <= 0.0f; }), particles.end());
+
         int taken_count = 0;
         for (const auto& p : pickups) if (p.taken) ++taken_count;
         NeonFrame nf{pos.x, pos.y, pos.z, elapsed, fwd, str, grounded ? 1 : 0, jump_edge ? 1 : 0,
@@ -328,8 +432,7 @@ struct GameState {
 
         for (auto& b : blocks) {
             if (b.kind != BlockKind::Moving) continue;
-            V3 prev = b.center;
-            V3 next = b.base;
+            V3 prev = b.center, next = b.base;
             float off = std::sin((elapsed + dt) * b.move_speed) * b.move_amp;
             if (b.move_axis == 0) next.x += off;
             else if (b.move_axis == 1) next.y += off;
@@ -349,15 +452,16 @@ struct GameState {
         } else {
             float mult = sprint ? sprint_mult : 1.0f;
             float s = (eff_speed * mult) / std::max(1.0f, mlen);
-            vel.x = str * s;
-            vel.z = -fwd * s;
+            float cy = std::cos(cam_yaw), sy = std::sin(cam_yaw);
+            vel.x = (str * cy - fwd * sy) * s;
+            vel.z = (-fwd * cy - str * sy) * s;
         }
         if (grounded) { grace = 0.09f; jumps_left = max_jumps; }
         if (jump_buf > 0 && (grace > 0 || jumps_left > 0)) {
             vel.y = eff_jump * (grace > 0 ? 1.0f : 0.94f);
-            jump_buf = grace = 0;
-            grounded = false;
+            jump_buf = grace = 0; grounded = false;
             jumps_left = std::max(0, jumps_left - 1);
+            play_tone(240.0f, 520.0f, 0.09f, 0.25f, sound_enabled);
         }
         grace = std::max(0.0f, grace - dt);
         jump_buf = std::max(0.0f, jump_buf - dt);
@@ -375,9 +479,20 @@ struct GameState {
         const V3 feet{pos.x, pos.y - 0.08f, pos.z};
         for (const auto& b : blocks) {
             if (!b.overlaps(feet, {0.42f, 0.98f, 0.42f})) continue;
-            if (b.kind == BlockKind::Bounce) { vel.y = b.bounce_force; grounded = false; }
-            else if (b.kind == BlockKind::Checkpoint) checkpoint = {b.center.x, b.center.y + b.half.y + 0.95f, b.center.z};
-            else if (b.kind == BlockKind::Hazard && invuln <= 0) {
+            if (b.kind == BlockKind::Bounce) {
+                vel.y = b.bounce_force; grounded = false;
+                emit_burst(pos, 0.16f, 0.98f, 0.52f, 14, 5.2f);
+                play_tone(220.0f, 820.0f, 0.14f, 0.30f, sound_enabled);
+            } else if (b.kind == BlockKind::Checkpoint) {
+                V3 next{b.center.x, b.center.y + b.half.y + 0.95f, b.center.z};
+                if (len(next - checkpoint) > 0.2f) {
+                    checkpoint = next;
+                    emit_burst(next, 1.0f, 0.78f, 0.20f, 16, 4.4f);
+                    play_tone(523.0f, 784.0f, 0.18f, 0.28f, sound_enabled);
+                }
+            } else if (b.kind == BlockKind::Hazard && invuln <= 0) {
+                emit_burst(pos, 1.0f, 0.18f, 0.25f, 18, 6.0f);
+                play_tone(190.0f, 75.0f, 0.20f, 0.38f, sound_enabled);
                 --lives; combo = 1; combo_timer = 0;
                 if (lives <= 0) status = 3;
                 else { pos = checkpoint; vel = {}; invuln = 1.2f; }
@@ -390,6 +505,8 @@ struct GameState {
             float dx = pk.pos.x - pos.x, dz = pk.pos.z - pos.z, dy = pk.pos.y - pos.y;
             if (dx * dx + dz * dz <= eff_rad * eff_rad && std::fabs(dy) <= 1.6f) {
                 pk.taken = true;
+                emit_burst(pk.pos, 0.18f, 0.96f, 0.92f, 14, 4.8f);
+                play_tone(520.0f + combo * 110.0f, 760.0f + combo * 140.0f, 0.12f, 0.28f, sound_enabled);
                 score += pts * combo;
                 combo = std::min(4, combo + 1);
                 combo_timer = 3.5f;
@@ -397,16 +514,22 @@ struct GameState {
         }
         if (has_goal) {
             float dx = goal.x - pos.x, dz = goal.z - pos.z, dy = goal.y - pos.y;
-            if (dx * dx + dz * dz <= 3.24f && std::fabs(dy) <= 2.4f) status = 1;
+            if (dx * dx + dz * dz <= 3.24f && std::fabs(dy) <= 2.4f) {
+                status = 1;
+                emit_burst(pos, 0.2f, 0.98f, 0.85f, 28, 6.5f);
+                play_tone(523.0f, 1046.0f, 0.30f, 0.35f, sound_enabled);
+            }
         } else if (all && !pickups.empty()) {
             status = 1;
+            emit_burst(pos, 0.2f, 0.98f, 0.85f, 28, 6.5f);
+            play_tone(523.0f, 1046.0f, 0.30f, 0.35f, sound_enabled);
         }
         elapsed += dt; ++ticks;
         if (status == 0 && elapsed >= time_limit) status = 2;
     }
 };
 
-// Simple crisp 5x7 uppercase bitmap font for minimal HUD & FPS counter.
+// Crisp 5x7 bitmap font for minimal HUD & FPS counter.
 const uint8_t* glyph5x7(char c) {
     static const uint8_t blank[7] = {0,0,0,0,0,0,0};
     struct Entry { char ch; uint8_t rows[7]; };
@@ -421,222 +544,115 @@ const uint8_t* glyph5x7(char c) {
         {'G',{14,17,16,23,17,17,14}},{'H',{17,17,17,31,17,17,17}},{'I',{14,4,4,4,4,4,14}},
         {'K',{17,18,20,24,20,18,17}},{'L',{16,16,16,16,16,16,31}},{'M',{17,27,21,21,17,17,17}},
         {'N',{17,25,21,19,17,17,17}},{'O',{14,17,17,17,17,17,14}},{'P',{30,17,17,30,16,16,16}},
-        {'R',{30,17,17,30,20,18,17}},{'S',{15,16,16,14,1,1,30}},{'T',{31,4,4,4,4,4,4}},
-        {'U',{17,17,17,17,17,17,14}},{'V',{17,17,17,17,17,10,4}},{'W',{17,17,17,21,21,27,17}},
-        {'Y',{17,17,10,4,4,4,4}},{'!',{4,4,4,4,4,0,4}},
+        {'Q',{14,17,17,17,21,18,13}},{'R',{30,17,17,30,20,18,17}},{'S',{15,16,16,14,1,1,30}},
+        {'T',{31,4,4,4,4,4,4}},{'U',{17,17,17,17,17,17,14}},{'V',{17,17,17,17,17,10,4}},
+        {'W',{17,17,17,21,21,27,17}},{'Y',{17,17,10,4,4,4,4}},{'!',{4,4,4,4,4,0,4}},
     };
     if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
     for (const auto& e : table) if (e.ch == c) return e.rows;
     return blank;
 }
 
-uint32_t pack_bgra(float r, float g, float b) {
-    auto srgb = [](float x) -> uint32_t {
-        x = std::clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
-        x = std::pow(x, 1.0f / 2.2f);
-        return static_cast<uint32_t>(std::lround(x * 255.0f));
-    };
-    return (srgb(r) << 16) | (srgb(g) << 8) | srgb(b) | 0xFF000000u;
+void draw_text_bgra(std::vector<uint32_t>& fb, int w, int h, int x, int y, const std::string& text, uint32_t color, int scale = 2) {
+    int bg_w = int(text.size()) * 6 * scale + 12;
+    int bg_h = 7 * scale + 10;
+    for (int ry = std::max(0, y - 5); ry < std::min(h, y - 5 + bg_h); ++ry) {
+        for (int rx = std::max(0, x - 6); rx < std::min(w, x - 6 + bg_w); ++rx) {
+            uint32_t p = fb[ry * w + rx];
+            uint32_t r = ((p >> 16) & 255) / 4, g = ((p >> 8) & 255) / 4, b = (p & 255) / 4;
+            fb[ry * w + rx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+    int cx = x;
+    for (char ch : text) {
+        const uint8_t* rows = glyph5x7(ch);
+        for (int r = 0; r < 7; ++r)
+            for (int c = 0; c < 5; ++c)
+                if (rows[r] & (1 << (4 - c)))
+                    for (int sy = 0; sy < scale; ++sy)
+                        for (int sx = 0; sx < scale; ++sx) {
+                            int px = cx + c * scale + sx, py = y + r * scale + sy;
+                            if (px >= 0 && py >= 0 && px < w && py < h) fb[py * w + px] = color;
+                        }
+        cx += 6 * scale;
+    }
 }
 
-struct Renderer3D {
-    std::vector<uint32_t> fb = std::vector<uint32_t>(kW * kH, 0);
-    std::vector<float> zbuf = std::vector<float>(kW * kH, 1e9f);
-    V3 eye{}, right{}, up{}, fwd{};
-    float focal = 0.52f;
-    V3 sun = norm({-0.56f, 0.42f, 0.71f});
+struct FrameHost {
+    int width = 800;
+    int height = 450;
+    std::vector<uint32_t> fb;
+    SharedRenderer shared;
+    uint32_t quality = 2;    // High
+    uint32_t atmosphere = 0; // Golden Hour
+    float cam_yaw = 0.0f;
 
-    void draw_text(int x, int y, const std::string& text, uint32_t color, int scale = 2) {
-        int bg_w = int(text.size()) * 6 * scale + 8;
-        int bg_h = 7 * scale + 8;
-        for (int ry = std::max(0, y - 4); ry < std::min(kH, y - 4 + bg_h); ++ry) {
-            for (int rx = std::max(0, x - 4); rx < std::min(kW, x - 4 + bg_w); ++rx) {
-                uint32_t p = fb[ry * kW + rx];
-                uint32_t r = ((p >> 16) & 255) / 3, g = ((p >> 8) & 255) / 3, b = (p & 255) / 3;
-                fb[ry * kW + rx] = 0xFF000000u | (r << 16) | (g << 8) | b;
-            }
-        }
-        int cx = x;
-        for (char ch : text) {
-            const uint8_t* rows = glyph5x7(ch);
-            for (int r = 0; r < 7; ++r)
-                for (int c = 0; c < 5; ++c)
-                    if (rows[r] & (1 << (4 - c)))
-                        for (int sy = 0; sy < scale; ++sy)
-                            for (int sx = 0; sx < scale; ++sx) {
-                                int px = cx + c * scale + sx, py = y + r * scale + sy;
-                                if (px >= 0 && py >= 0 && px < kW && py < kH) fb[py * kW + px] = color;
-                            }
-            cx += 6 * scale;
-        }
-    }
+    FrameHost() : fb(width * height, 0) {}
 
-    void draw_sky(float t) {
-        float aspect = float(kW) / float(kH);
-        for (int y = 0; y < kH; ++y) {
-            float ny = (1.0f - 2.0f * (y + 0.5f) / kH) * focal;
-            for (int x = 0; x < kW; ++x) {
-                float nx = (2.0f * (x + 0.5f) / kW - 1.0f) * focal * aspect;
-                V3 d = norm(fwd + right * nx + up * ny);
-                float r, g, b;
-                if (d.y < 0.0f) {
-                    // Procedural checkered slate horizon ground.
-                    float dist = -eye.y / std::min(-0.0005f, d.y);
-                    float wx = eye.x + d.x * dist, wz = eye.z + d.z * dist;
-                    bool even = ((int(std::floor(wx * 0.5f)) + int(std::floor(wz * 0.5f))) & 1) == 0;
-                    float fog = std::clamp(1.0f - std::exp(-0.0009f * dist * dist), 0.0f, 1.0f);
-                    float base_r = even ? 0.075f : 0.115f, base_g = even ? 0.092f : 0.138f, base_b = even ? 0.13f : 0.19f;
-                    r = base_r * (1 - fog) + 0.54f * fog;
-                    g = base_g * (1 - fog) + 0.34f * fog;
-                    b = base_b * (1 - fog) + 0.24f * fog;
-                    zbuf[y * kW + x] = dist < 400.0f ? dist : 400.0f;
-                } else {
-                    float elev = std::pow(std::clamp(d.y, 0.0f, 1.0f), 0.55f);
-                    float sd = std::max(0.0f, dot(d, sun));
-                    float mie = std::pow(sd, 12.0f) * 0.4f + std::pow(sd, 64.0f) * 1.1f;
-                    float disk = std::pow(std::clamp((sd - 0.998f) / 0.0019f, 0.0f, 1.0f), 2.0f) * 4.0f;
-                    float cloud = 0.0f;
-                    if (d.y > 0.04f) {
-                        float u = d.x / (d.y + 0.15f) * 1.2f + t * 0.04f;
-                        float v = d.z / (d.y + 0.15f) * 1.2f;
-                        float w = 0.5f + 0.5f * std::sin(u * 2.1f + std::sin(v * 1.9f)) * std::cos(v * 2.3f);
-                        cloud = std::clamp((w - 0.58f) * 2.2f, 0.0f, 0.55f) * std::clamp((d.y - 0.04f) * 4.0f, 0.0f, 1.0f);
-                    }
-                    r = 0.68f * (1 - elev) + 0.03f * elev + (mie + disk) * 1.0f + cloud * 0.72f;
-                    g = 0.38f * (1 - elev) + 0.09f * elev + (mie + disk) * 0.74f + cloud * 0.58f;
-                    b = 0.22f * (1 - elev) + 0.28f * elev + (mie + disk) * 0.45f + cloud * 0.46f;
-                    zbuf[y * kW + x] = 1e9f;
-                }
-                fb[y * kW + x] = pack_bgra(r * 0.85f, g * 0.85f, b * 0.85f);
-            }
+    void fallback_render(const GameState& g) {
+        // Honest fallback only if neon_render.dll is missing beside the .exe.
+        for (int y = 0; y < height; ++y) {
+            float t = float(y) / float(height);
+            uint32_t r = uint32_t(120 * (1 - t) + 28 * t);
+            uint32_t gg = uint32_t(102 * (1 - t) + 34 * t);
+            uint32_t b = uint32_t(128 * (1 - t) + 52 * t);
+            for (int x = 0; x < width; ++x) fb[y * width + x] = 0xFF000000u | (r << 16) | (gg << 8) | b;
         }
-    }
-
-    bool project(const V3& p, float& sx, float& sy, float& sz) const {
-        V3 rel = p - eye;
-        float z = dot(rel, fwd);
-        if (z < 0.2f) return false;
-        float aspect = float(kW) / float(kH);
-        float px = dot(rel, right) / (z * focal * aspect);
-        float py = dot(rel, up) / (z * focal);
-        sx = (px * 0.5f + 0.5f) * kW;
-        sy = (0.5f - py * 0.5f) * kH;
-        sz = z;
-        return true;
-    }
-
-    void draw_tri(const V3& a, const V3& b, const V3& c, const V3& n, float cr, float cg, float cb, float emissive) {
-        float ax, ay, az, bx, by, bz, cx, cy, cz;
-        if (!project(a, ax, ay, az) || !project(b, bx, by, bz) || !project(c, cx, cy, cz)) return;
-        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        if (std::fabs(area) < 0.5f) return;
-        V3 mid = (a + b + c) * (1.0f / 3.0f);
-        V3 vd = norm(eye - mid);
-        float nl = std::max(0.0f, dot(n, sun));
-        V3 hv = norm(sun + vd);
-        float spec = std::pow(std::max(0.0f, dot(n, hv)), 26.0f) * 0.45f;
-        float hemi = 0.5f * n.y + 0.5f;
-        float dist = len(eye - mid);
-        float fog = std::clamp(1.0f - std::exp(-0.00055f * dist * dist), 0.0f, 1.0f);
-        float lr = cr * (0.14f + 0.22f * hemi + 2.3f * nl) + spec * 1.0f + cr * emissive * 1.9f;
-        float lg = cg * (0.16f + 0.24f * hemi + 1.8f * nl) + spec * 0.78f + cg * emissive * 1.9f;
-        float lb = cb * (0.24f + 0.30f * hemi + 1.2f * nl) + spec * 0.50f + cb * emissive * 1.9f;
-        uint32_t col = pack_bgra((lr * (1 - fog) + 0.54f * fog) * 0.85f,
-                                 (lg * (1 - fog) + 0.34f * fog) * 0.85f,
-                                 (lb * (1 - fog) + 0.24f * fog) * 0.85f);
-        int x0 = std::max(0, int(std::floor(std::min({ax, bx, cx}))));
-        int x1 = std::min(kW - 1, int(std::ceil(std::max({ax, bx, cx}))));
-        int y0 = std::max(0, int(std::floor(std::min({ay, by, cy}))));
-        int y1 = std::min(kH - 1, int(std::ceil(std::max({ay, by, cy}))));
-        float inv = 1.0f / area;
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                float px = x + 0.5f, py = y + 0.5f;
-                float w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv;
-                float w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv;
-                float w2 = 1.0f - w0 - w1;
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                float z = 1.0f / (w0 / az + w1 / bz + w2 / cz);
-                int idx = y * kW + x;
-                if (z < zbuf[idx]) { zbuf[idx] = z; fb[idx] = col; }
-            }
-        }
-    }
-
-    void draw_box(const V3& c, const V3& h, float r, float g, float b, float em = 0.0f) {
-        V3 v[8] = {
-            {c.x - h.x, c.y - h.y, c.z - h.z}, {c.x + h.x, c.y - h.y, c.z - h.z},
-            {c.x + h.x, c.y + h.y, c.z - h.z}, {c.x - h.x, c.y + h.y, c.z - h.z},
-            {c.x - h.x, c.y - h.y, c.z + h.z}, {c.x + h.x, c.y - h.y, c.z + h.z},
-            {c.x + h.x, c.y + h.y, c.z + h.z}, {c.x - h.x, c.y + h.y, c.z + h.z},
-        };
-        struct Face { int a, b, c, d; V3 n; };
-        static const Face faces[6] = {
-            {4,5,6,7,{0,0,1}}, {1,0,3,2,{0,0,-1}},
-            {5,1,2,6,{1,0,0}}, {0,4,7,3,{-1,0,0}},
-            {7,6,2,3,{0,1,0}}, {0,1,5,4,{0,-1,0}},
-        };
-        for (const auto& f : faces) {
-            draw_tri(v[f.a], v[f.b], v[f.c], f.n, r, g, b, em);
-            draw_tri(v[f.a], v[f.c], v[f.d], f.n, r, g, b, em);
-        }
+        draw_text_bgra(fb, width, height, 20, height / 2 - 12, "NEON_RENDER.DLL MISSING - FALLBACK VIEW", 0xFFF59E0Bu, 2);
+        (void)g;
     }
 
     void render(const GameState& g, bool show_fps, int fps) {
-        V3 target{g.pos.x, g.pos.y + 0.6f, g.pos.z};
-        eye = {target.x, target.y + 3.4f, target.z + 7.8f};
-        fwd = norm(target - eye);
-        right = norm(cross(fwd, {0, 1, 0}));
-        up = cross(right, fwd);
-        draw_sky(g.elapsed);
-
-        for (const auto& pr : g.props) {
-            draw_box(pr.center, {pr.size.x * 0.5f, pr.size.y * 0.5f, pr.size.z * 0.5f},
-                     pr.beacon ? 0.16f : 0.10f, pr.beacon ? 0.24f : 0.12f, pr.beacon ? 0.34f : 0.17f, 0.0f);
-            if (pr.beacon) draw_box({pr.center.x, pr.size.y + 0.35f, pr.center.z}, {0.25f, 0.25f, 0.25f}, 0.2f, 0.88f, 1.0f, 1.0f);
-        }
-        for (const auto& b : g.blocks) {
-            if (b.kind == BlockKind::Moving) draw_box(b.center, b.half, 0.18f, 0.44f, 0.76f, 0.12f);
-            else if (b.kind == BlockKind::Bounce) draw_box(b.center, b.half, 0.14f, 0.94f, 0.50f, 0.55f);
-            else if (b.kind == BlockKind::Hazard) draw_box(b.center, b.half, 0.96f, 0.16f, 0.22f, 0.75f);
-            else if (b.kind == BlockKind::Checkpoint) draw_box(b.center, b.half, 0.98f, 0.76f, 0.18f, 0.45f);
-            else draw_box(b.center, b.half, 0.16f, 0.20f, 0.28f, 0.0f);
-        }
-        if (g.has_goal) draw_box({g.goal.x, g.goal.y + 0.5f, g.goal.z}, {1.1f, 1.5f, 0.2f}, 0.15f, 0.96f, 0.78f, 0.85f);
-        for (size_t i = 0; i < g.pickups.size(); ++i) {
-            if (g.pickups[i].taken) continue;
-            float bob = std::sin(g.elapsed * 3.0f + float(i) * 0.9f) * 0.14f;
-            draw_box({g.pickups[i].pos.x, g.pickups[i].pos.y + bob, g.pickups[i].pos.z}, {0.26f, 0.26f, 0.26f}, 0.15f, 0.95f, 0.88f, 0.95f);
-        }
-        // Player shadow + glowing hero character
-        draw_box({g.pos.x, 0.02f, g.pos.z}, {0.42f, 0.01f, 0.42f}, 0.01f, 0.01f, 0.02f, 0.0f);
-        bool blink = (g.invuln > 0.0f) && (int(g.invuln * 16.0f) & 1);
-        if (!blink) {
-            draw_box(g.pos, {0.38f, 0.82f, 0.38f}, 0.95f, 0.58f, 0.20f, 0.25f);
-            draw_box({g.pos.x, g.pos.y + 0.62f, g.pos.z}, {0.46f, 0.12f, 0.46f}, 0.26f, 0.86f, 1.0f, 0.45f);
+        if (shared.active()) {
+            std::vector<NeonBlockState> bstates;
+            bstates.reserve(g.blocks.size());
+            for (const auto& b : g.blocks) bstates.push_back({b.center.x, b.center.y, b.center.z});
+            std::vector<uint8_t> ptaken;
+            ptaken.reserve(g.pickups.size());
+            for (const auto& p : g.pickups) ptaken.push_back(p.taken ? 1 : 0);
+            std::vector<NeonParticleState> sparks;
+            sparks.reserve(g.particles.size());
+            for (const auto& pt : g.particles) {
+                float fade = std::clamp(pt.life / std::max(0.01f, pt.max_life), 0.0f, 1.0f);
+                sparks.push_back({pt.pos.x, pt.pos.y, pt.pos.z, pt.r, pt.g, pt.b, pt.size, fade});
+            }
+            NeonGameFrameParams params{
+                g.pos.x, g.pos.y, g.pos.z,
+                cam_yaw, 0.38f, 6.8f,
+                g.elapsed, g.invuln,
+                atmosphere, quality,
+                uint32_t(width), uint32_t(height),
+                uint32_t(bstates.size()), uint32_t(ptaken.size()), uint32_t(sparks.size()),
+                bstates.empty() ? nullptr : bstates.data(),
+                ptaken.empty() ? nullptr : ptaken.data(),
+                sparks.empty() ? nullptr : sparks.data()
+            };
+            shared.render(shared.ctx, &params, reinterpret_cast<uint8_t*>(fb.data()));
+        } else {
+            fallback_render(g);
         }
 
-        // Real-game minimal HUD.
         int taken = 0;
         for (const auto& pk : g.pickups) if (pk.taken) ++taken;
         std::string hud = "SCORE " + std::to_string(g.score) +
+                          " X" + std::to_string(g.combo) +
                           "  LIVES " + std::to_string(g.lives) +
                           "  " + std::to_string(taken) + "/" + std::to_string(g.pickups.size()) +
                           "  TIME " + std::to_string(std::max(0, int(g.time_limit - g.elapsed)));
-        draw_text(14, kH - 28, hud, 0xFFE8F1FAu, 2);
+        draw_text_bgra(fb, width, height, 14, height - 30, hud, 0xFFEBF3FCu, 2);
 
         // In the real exported game, F3 ONLY shows FPS!
         if (show_fps) {
-            draw_text(14, 14, "FPS: " + std::to_string(fps), 0xFF38F2A2u, 2);
+            draw_text_bgra(fb, width, height, 14, 14, "FPS: " + std::to_string(fps), 0xFF34D399u, 2);
         }
-        if (g.status == 1) draw_text(kW / 2 - 110, kH / 2 - 12, "YOU WIN! R TO RESTART", 0xFF38F2A2u, 2);
-        else if (g.status == 2) draw_text(kW / 2 - 120, kH / 2 - 12, "TIME OUT! R TO RESTART", 0xFFF59E0Bu, 2);
-        else if (g.status == 3) draw_text(kW / 2 - 120, kH / 2 - 12, "GAME OVER! R TO RESTART", 0xFFFB7185u, 2);
+        if (g.status == 1) draw_text_bgra(fb, width, height, width / 2 - 140, height / 2 - 12, "YOU WIN! R TO RESTART", 0xFF34D399u, 2);
+        else if (g.status == 2) draw_text_bgra(fb, width, height, width / 2 - 150, height / 2 - 12, "TIME OUT! R TO RESTART", 0xFFF59E0Bu, 2);
+        else if (g.status == 3) draw_text_bgra(fb, width, height, width / 2 - 155, height / 2 - 12, "GAME OVER! R TO RESTART", 0xFFFB7185u, 2);
     }
 };
 
 #ifdef _WIN32
-Renderer3D* g_ren = nullptr;
+FrameHost* g_host = nullptr;
 bool g_show_fps = false;
 bool g_jump_queued = false;
 bool g_restart_queued = false;
@@ -648,23 +664,26 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_F3 && !(lp & (1 << 30))) g_show_fps = !g_show_fps;
         if (wp == VK_SPACE && !(lp & (1 << 30))) g_jump_queued = true;
         if (wp == 'R' && !(lp & (1 << 30))) g_restart_queued = true;
+        if (wp == 'T' && !(lp & (1 << 30)) && g_host) g_host->atmosphere = (g_host->atmosphere + 1) % 4;
+        if (wp >= '1' && wp <= '5' && g_host) g_host->quality = uint32_t(wp - '1');
         if (wp == VK_ESCAPE) { g_quit = true; PostQuitMessage(0); }
         return 0;
     }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (g_ren) {
+        if (g_host) {
             RECT rc{}; GetClientRect(hwnd, &rc);
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = kW;
-            bmi.bmiHeader.biHeight = -kH;
+            bmi.bmiHeader.biWidth = g_host->width;
+            bmi.bmiHeader.biHeight = -g_host->height;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                          0, 0, kW, kH, g_ren->fb.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                          0, 0, g_host->width, g_host->height,
+                          g_host->fb.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -683,29 +702,30 @@ int main(int argc, char** argv) {
     }
     GameState game;
     game.load_from_dir(exe_dir);
-    Renderer3D renderer;
+    FrameHost host;
+    const bool using_shared = host.shared.load(exe_dir);
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") {
-            for (int t = 0; t < 60; ++t) game.update(1.0f / 60.0f, 1.0f, 0.0f, t == 10, false);
-            renderer.render(game, true, 60);
+            game.sound_enabled = false;
+            for (int t = 0; t < 60; ++t) game.update(1.0f / 60.0f, 1.0f, 0.0f, t == 10, false, 0.0f);
+            host.render(game, true, 60);
             int varied = 0;
-            uint32_t first = renderer.fb[0];
-            for (size_t k = 0; k < renderer.fb.size(); k += 97) if (renderer.fb[k] != first) ++varied;
-            bool ok = varied > 20 && game.ticks >= 1;
+            uint32_t first = host.fb[0];
+            for (size_t k = 0; k < host.fb.size(); k += 97) if (host.fb[k] != first) ++varied;
+            bool ok = varied > 20 && game.ticks >= 1 && using_shared;
             std::cout << "{\"passed\": " << (ok ? "true" : "false")
-                      << ", \"title\": \"" << game.title
+                      << ", \"renderer\": \"" << (using_shared ? "neon_render.dll" : "fallback")
+                      << "\", \"title\": \"" << game.title
                       << "\", \"seed\": " << game.seed
                       << ", \"ticks\": " << game.ticks
-                      << ", \"status\": " << game.status
-                      << ", \"score\": " << game.score
                       << ", \"varied_pixels\": " << varied << "}\n";
             return ok ? 0 : 1;
         }
     }
 
 #ifdef _WIN32
-    g_ren = &renderer;
+    g_host = &host;
     WNDCLASSW wc{};
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -736,13 +756,15 @@ int main(int argc, char** argv) {
                     ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ? 1.0f : 0.0f);
         float str = ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000) ? 1.0f : 0.0f) -
                     ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000) ? 1.0f : 0.0f);
+        if (GetAsyncKeyState('Q') & 0x8000) host.cam_yaw += 1.6f * dt;
+        if (GetAsyncKeyState('E') & 0x8000) host.cam_yaw -= 1.6f * dt;
         bool sprint = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         bool j = g_jump_queued; g_jump_queued = false;
-        game.update(dt, fwd, str, j, sprint);
-        renderer.render(game, g_show_fps, fps_display);
+        game.update(dt, fwd, str, j, sprint, host.cam_yaw);
+        host.render(game, g_show_fps, fps_display);
         InvalidateRect(hwnd, nullptr, FALSE);
         UpdateWindow(hwnd);
-        Sleep(16);
+        Sleep(1);
     }
     return 0;
 #else

@@ -20,8 +20,10 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::time::Instant;
 
+use neon_core::game::{self, Block, BlockKind, GameConfig, Pickup, Runtime};
 use neon_core::mesh;
-use neon_core::render::{self, Frame, Instance, Light, Material, Scene, Settings};
+use neon_core::model::ModelDocument;
+use neon_core::render::{self, AtmospherePreset, Frame, Instance, Light, Material, QualityPreset, Scene, Settings};
 use neon_core::viewport::{Camera, Vec3};
 
 /// The scene the showcase image is made of.
@@ -286,6 +288,199 @@ pub fn render_showcase_c(path: &str, width: usize, height: usize) -> i32 {
     let height = (height as u32).clamp(36, 4096);
     // SAFETY: `text` is a valid NUL-terminated string alive for the call.
     unsafe { neon_render_showcase(text.as_ptr(), width, height) }
+}
+
+// -- WYSIWYG Game Renderer C ABI (loaded by exported standalone .exe) --------
+
+/// Opaque live renderer context loaded from `neon_render.dll`.
+pub struct NeonGameRenderer {
+    viewport: game::ModelViewport,
+    game: Runtime,
+}
+
+/// C-compatible block snapshot for animated moving platforms.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NeonBlockState {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+/// C-compatible particle spark snapshot.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NeonParticleState {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub size: f32,
+    pub fade: f32,
+}
+
+/// C-compatible per-frame game render parameters.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NeonGameFrameParams {
+    pub player_x: f32,
+    pub player_y: f32,
+    pub player_z: f32,
+    pub cam_yaw: f32,
+    pub cam_pitch: f32,
+    pub cam_distance: f32,
+    pub elapsed: f32,
+    pub invuln: f32,
+    pub atmosphere: u32, // 0=GoldenHour, 1=HighNoon, 2=CyberDusk, 3=Midnight
+    pub quality: u32,    // 0=Low, 1=Medium, 2=High, 3=VeryHigh, 4=ExtraHigh
+    pub width: u32,
+    pub height: u32,
+    pub block_count: u32,
+    pub pickup_count: u32,
+    pub particle_count: u32,
+    pub blocks: *const NeonBlockState,
+    pub pickups_taken: *const u8,
+    pub particles: *const NeonParticleState,
+}
+
+/// Creates a live NEON PBR game renderer from a project directory containing
+/// `game.neon.json`, `level.neon.json`, and optional `assets/level.model.json`.
+///
+/// # Safety
+/// `project_dir` must be a valid NUL-terminated UTF-8 path (or null for starter).
+#[no_mangle]
+pub unsafe extern "C" fn neon_game_renderer_create(project_dir: *const c_char) -> *mut NeonGameRenderer {
+    let dir = if project_dir.is_null() {
+        None
+    } else {
+        CStr::from_ptr(project_dir).to_str().ok().map(Path::new)
+    };
+    let mut game = match dir.and_then(|d| Runtime::from_project(d).ok()) {
+        Some(loaded) => loaded,
+        None => {
+            let mut rt = Runtime::starter(GameConfig::default());
+            rt.goal = Some(Vec3::new(0.0, 3.8, -11.5));
+            rt
+        }
+    };
+    let model = dir
+        .and_then(|d| {
+            let p = d.join("assets/level.model.json");
+            if p.is_file() { ModelDocument::open(&p).ok().map(|(m, _)| m) } else { None }
+        })
+        .unwrap_or_else(|| ModelDocument::starter("Hero"));
+    if game.blocks.is_empty() {
+        game.blocks.push(Block::new(Vec3::new(0.0, 0.5, 2.2), Vec3::new(1.6, 0.5, 1.1)).with_kind(BlockKind::Solid));
+    }
+    if game.pickups.is_empty() {
+        game.pickups.push(Pickup { position: Vec3::new(0.0, 1.6, 2.2), taken: false });
+    }
+    let viewport = game::ModelViewport::new(&game, &model);
+    Box::into_raw(Box::new(NeonGameRenderer { viewport, game }))
+}
+
+/// Renders one real PBR / BVH / HDR-bloom frame directly into `out_bgra`
+/// (BGRA8 top-down buffer ready for Win32 `StretchDIBits`).
+///
+/// # Safety
+/// `ctx`, `params`, and `out_bgra` (`width * height * 4` bytes) must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn neon_game_renderer_render(
+    ctx: *mut NeonGameRenderer,
+    params: *const NeonGameFrameParams,
+    out_bgra: *mut u8,
+) -> i32 {
+    if ctx.is_null() || params.is_null() || out_bgra.is_null() {
+        return ERR_NULL_PATH;
+    }
+    let r = &mut *ctx;
+    let p = &*params;
+    let w = (p.width as usize).clamp(160, 1920);
+    let h = (p.height as usize).clamp(90, 1080);
+
+    r.game.position = Vec3::new(p.player_x, p.player_y, p.player_z);
+    r.game.elapsed = p.elapsed;
+
+    if !p.blocks.is_null() {
+        let count = (p.block_count as usize).min(r.game.blocks.len());
+        let slice = std::slice::from_raw_parts(p.blocks, count);
+        for (block, state) in r.game.blocks.iter_mut().zip(slice.iter()) {
+            block.center = Vec3::new(state.x, state.y, state.z);
+        }
+    }
+    if !p.pickups_taken.is_null() {
+        let count = (p.pickup_count as usize).min(r.game.pickups.len());
+        let slice = std::slice::from_raw_parts(p.pickups_taken, count);
+        for (pickup, &taken) in r.game.pickups.iter_mut().zip(slice.iter()) {
+            pickup.taken = taken != 0;
+        }
+    }
+    r.game.particles.clear();
+    if !p.particles.is_null() && p.particle_count > 0 {
+        let count = (p.particle_count as usize).min(96);
+        let slice = std::slice::from_raw_parts(p.particles, count);
+        for sp in slice {
+            r.game.particles.push(game::Particle {
+                position: Vec3::new(sp.x, sp.y, sp.z),
+                velocity: Vec3::default(),
+                color: [sp.r, sp.g, sp.b],
+                life: sp.fade.clamp(0.0, 1.0),
+                max_life: 1.0,
+                size: sp.size.clamp(0.02, 0.5),
+            });
+        }
+    }
+
+    let mood = match p.atmosphere {
+        1 => AtmospherePreset::HighNoon,
+        2 => AtmospherePreset::CyberDusk,
+        3 => AtmospherePreset::Midnight,
+        _ => AtmospherePreset::GoldenHour,
+    };
+    let preset = match p.quality {
+        0 => QualityPreset::Low,
+        1 => QualityPreset::Medium,
+        2 => QualityPreset::High,
+        3 => QualityPreset::VeryHigh,
+        _ => QualityPreset::ExtraHigh,
+    };
+    let mut settings = Settings::for_preset(preset, w, h);
+    settings.sampling = 1;
+    if preset == QualityPreset::High {
+        settings.ambient_occlusion = 0;
+        settings.render_scale = 0.78;
+    } else if matches!(preset, QualityPreset::VeryHigh | QualityPreset::ExtraHigh) {
+        settings.ambient_occlusion = 1;
+        settings.render_scale = 0.90;
+    }
+    let light = Light::atmosphere(mood);
+    let mut camera = r.game.chase_camera();
+    camera.yaw = p.cam_yaw;
+    camera.pitch = p.cam_pitch.clamp(0.12, 1.1);
+    camera.distance = p.cam_distance.clamp(4.0, 16.0);
+
+    let frame = r.viewport.render_lit_with_camera(&r.game, &camera, light, settings);
+    let dst = std::slice::from_raw_parts_mut(out_bgra, w * h * 4);
+    for (d, s) in dst.chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 255;
+    }
+    OK
+}
+
+/// Releases a renderer created by [`neon_game_renderer_create`].
+///
+/// # Safety
+/// `ctx` must come from [`neon_game_renderer_create`] and be freed only once.
+#[no_mangle]
+pub unsafe extern "C" fn neon_game_renderer_destroy(ctx: *mut NeonGameRenderer) {
+    if !ctx.is_null() {
+        drop(Box::from_raw(ctx));
+    }
 }
 
 #[cfg(test)]

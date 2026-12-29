@@ -288,47 +288,47 @@ impl Light {
     pub fn atmosphere(preset: AtmospherePreset) -> Self {
         match preset {
             AtmospherePreset::GoldenHour => Self {
-                direction: Vec3::new(-0.56, 0.42, 0.71).normalized(),
-                color: [1.0, 0.74, 0.45],
-                intensity: 2.75,
-                ambient: [0.10, 0.12, 0.20],
-                sky_top: [0.03, 0.09, 0.28],
-                sky_bottom: [0.68, 0.38, 0.22],
-                fog: [0.54, 0.34, 0.24],
-                fog_density: 0.00055,
-                shadow_samples: 6,
-            },
-            AtmospherePreset::HighNoon => Self {
-                direction: Vec3::new(-0.36, 0.86, 0.36).normalized(),
-                color: [1.0, 0.97, 0.92],
-                intensity: 2.55,
-                ambient: [0.13, 0.17, 0.26],
-                sky_top: [0.05, 0.18, 0.48],
-                sky_bottom: [0.42, 0.56, 0.76],
-                fog: [0.40, 0.52, 0.68],
+                direction: Vec3::new(-0.56, 0.56, 0.61).normalized(),
+                color: [1.0, 0.78, 0.52],
+                intensity: 2.35,
+                ambient: [0.19, 0.22, 0.32],
+                sky_top: [0.06, 0.16, 0.42],
+                sky_bottom: [0.76, 0.48, 0.32],
+                fog: [0.56, 0.39, 0.30],
                 fog_density: 0.00045,
                 shadow_samples: 6,
             },
+            AtmospherePreset::HighNoon => Self {
+                direction: Vec3::new(-0.38, 0.84, 0.39).normalized(),
+                color: [1.0, 0.97, 0.93],
+                intensity: 2.25,
+                ambient: [0.22, 0.26, 0.35],
+                sky_top: [0.08, 0.24, 0.56],
+                sky_bottom: [0.48, 0.62, 0.80],
+                fog: [0.45, 0.57, 0.72],
+                fog_density: 0.00038,
+                shadow_samples: 6,
+            },
             AtmospherePreset::CyberDusk => Self {
-                direction: Vec3::new(0.62, 0.26, -0.74).normalized(),
-                color: [1.0, 0.38, 0.64],
-                intensity: 2.35,
-                ambient: [0.06, 0.07, 0.18],
-                sky_top: [0.015, 0.02, 0.09],
-                sky_bottom: [0.36, 0.11, 0.32],
-                fog: [0.16, 0.08, 0.22],
-                fog_density: 0.00075,
+                direction: Vec3::new(0.58, 0.40, 0.71).normalized(),
+                color: [1.0, 0.48, 0.72],
+                intensity: 2.15,
+                ambient: [0.14, 0.16, 0.30],
+                sky_top: [0.03, 0.04, 0.15],
+                sky_bottom: [0.42, 0.16, 0.38],
+                fog: [0.20, 0.11, 0.26],
+                fog_density: 0.00060,
                 shadow_samples: 6,
             },
             AtmospherePreset::Midnight => Self {
-                direction: Vec3::new(-0.40, 0.68, -0.61).normalized(),
-                color: [0.58, 0.74, 1.0],
-                intensity: 1.35,
-                ambient: [0.03, 0.045, 0.09],
-                sky_top: [0.005, 0.012, 0.04],
-                sky_bottom: [0.04, 0.07, 0.15],
-                fog: [0.03, 0.055, 0.12],
-                fog_density: 0.0009,
+                direction: Vec3::new(-0.42, 0.68, 0.60).normalized(),
+                color: [0.68, 0.82, 1.0],
+                intensity: 1.55,
+                ambient: [0.09, 0.12, 0.22],
+                sky_top: [0.015, 0.03, 0.09],
+                sky_bottom: [0.08, 0.13, 0.24],
+                fog: [0.06, 0.10, 0.19],
+                fog_density: 0.00072,
                 shadow_samples: 6,
             },
         }
@@ -1003,23 +1003,26 @@ fn shade_full(
         let direct = (diffuse_weight * albedo + fresnel * lobe * energy_comp) * radiance;
 
         let ambient = light.ambient[channel];
-        let ground_bounce = light.color[channel] * light.intensity * 0.065 * (1.0 - hemisphere);
-        let sky_hemi = ambient * (1.35 + 1.75 * hemisphere) + ground_bounce;
-        let indirect_diffuse = albedo * sky_hemi * (1.0 - metallic);
+        let ground_bounce = light.color[channel] * light.intensity * 0.09 * (1.0 - hemisphere);
+        // Cool skylight fill opposite the sun keeps shadow/backlit faces rich
+        // and readable like Unreal Lumen instead of crushing to pure black.
+        let fill_dot = (n.dot(l.scale(-1.0)) * 0.5 + 0.5).max(0.0);
+        let sky_hemi = ambient * (1.65 + 1.45 * hemisphere + 0.35 * fill_dot) + ground_bounce;
+        let indirect_diffuse = albedo * sky_hemi * (1.0 - 0.65 * metallic);
 
         let mirror = match rt_refl {
-            Some(bounce) => bounce[channel] * sharp + sky_env[channel] * (1.0 - sharp) * 0.35,
+            Some(bounce) => bounce[channel] * sharp + sky_env[channel] * (1.0 - sharp) * 0.45,
             None => sky_env[channel],
         };
         let environment = mirror * sharp + sky_hemi * (1.0 - sharp);
         let grazing = f0.max(sharp);
         let env_fresnel = f0 + (grazing - f0) * (1.0 - n_v).powi(5);
-        let indirect_specular = environment * env_fresnel * (1.0 - 0.35 * roughness);
+        let indirect_specular = environment * env_fresnel * (1.0 - 0.30 * roughness);
 
         // Subtle emissive HDR kick so neon accents trigger filmic bloom.
         let emissive_hdr = material.color[channel] * material.emissive * 2.15;
 
-        color[channel] = direct + (indirect_diffuse + indirect_specular) * occlusion + emissive_hdr;
+        color[channel] = direct + (indirect_diffuse + indirect_specular) * (0.45 + 0.55 * occlusion) + emissive_hdr;
     }
 
     if light.fog_density > 0.0 {
@@ -1732,13 +1735,15 @@ fn postprocess_tonemap(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settin
                 base
             };
 
-            let vig = (1.0 - s.vignette.clamp(0.0, 0.8) * dist2 * 2.1).clamp(0.25, 1.0);
+            let vig = (1.0 - s.vignette.clamp(0.0, 0.8) * dist2 * 2.1).clamp(0.32, 1.0);
             let mut mapped = [0.0f32; 3];
+            // Soft-toe filmic contrast preserves deep shadow detail (no #000000 crush).
+            let grade_exp = (1.0 / s.contrast.clamp(0.75, 1.4)).clamp(0.78, 1.15);
             for c in 0..3 {
                 let x_val = (linear[c] * s.exposure * vig).max(0.0);
                 let aces = (x_val * (2.51 * x_val + 0.03) / (x_val * (2.43 * x_val + 0.59) + 0.14))
                     .clamp(0.0, 1.0);
-                mapped[c] = ((aces - 0.5) * s.contrast + 0.5).clamp(0.0, 1.0);
+                mapped[c] = aces.powf(grade_exp).clamp(0.0, 1.0);
             }
             let luma = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
             let offset = (y * width + x) * 4;

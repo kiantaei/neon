@@ -105,10 +105,25 @@ Click **Export** in the IDE top toolbar (or inside **Game & Level Builder** / **
 3. Any unsaved C/C++ source files, `game.neon.json`, and `level.neon.json` are saved automatically.
 4. The IDE builds `standalone.cpp` together with your project's `src/*.c` and `src/*.cpp` in **Release** mode using CMake and static CRT (`/MT` on Windows).
 5. The following files are copied into the folder you chose:
-   - `<ProjectName>.exe` — native Win32 standalone game with a built-in 3D software PBR renderer (works on any Windows GPU or CPU)
-   - All runtime `.dll` files found alongside the build output (`TARGET_RUNTIME_DLLS`) or inside the project root, `bin/`, and `lib/`
+   - `<GameName>.exe` — native Win32 standalone game named from `game.neon.json`'s `"name"`
+   - **`neon_render.dll`** — shared NEON PBR renderer loaded dynamically by the `.exe`, guaranteeing the exported game renders with the **exact same** BVH ray-traced shadows, glossy reflections, smooth spheres, `.model.json` hero, HDR bloom, fBM clouds, ACES tonemapping, FXAA, and particle sparks as the IDE Studio
+   - Any additional runtime `.dll` files found alongside the build output (`TARGET_RUNTIME_DLLS`) or inside the project root, `bin/`, and `lib/`
    - `game.neon.json`, `level.neon.json`, and the full `assets/` directory
 6. Build diagnostics appear in the **Problems** panel and **Output Log**, followed by a summary of the copied `.exe`, DLL count, and asset count.
+
+### Standalone Game Controls
+
+- `WASD` / Arrow keys: move (camera-relative)
+- `Shift`: sprint
+- `Space`: jump / double jump
+- `Q` / `E`: rotate chase camera around player
+- `1`–`5`: live graphics quality switch (`Low`, `Medium`, `High`, `Very High`, `Extra High`)
+- `T`: cycle time-of-day atmosphere (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
+- `F3`: **FPS counter only** (`FPS: <N>`)
+- `R`: restart level
+- `Esc`: quit
+
+Procedural sound effects (jump whoosh, combo-scaled pickup chimes, bounce launch, checkpoint fanfare, hazard impact, victory chord) are synthesized at runtime via Win32 `waveOut` with zero external audio files required.
 
 You can validate any exported executable headlessly from the terminal:
 
