@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::glb;
+use crate::texture::Texture;
 use crate::json::Json;
 use crate::mesh::{primitive, Mesh, PrimitiveKind};
 use crate::render::{self, Instance, Material, Scene};
@@ -100,7 +101,7 @@ impl Node {
     /// The generated, transformed mesh for this node.
     pub fn mesh(&self) -> Mesh {
         let mut merged = Mesh::new(self.name.clone());
-        for (mesh, _) in self.parts() {
+        for (mesh, _, _) in self.parts() {
             let base = merged.vertices.len() as u32;
             merged.vertices.extend(mesh.vertices);
             merged.indices.extend(mesh.indices.iter().map(|i| i + base));
@@ -110,13 +111,13 @@ impl Node {
 
     /// Untransformed meshes with their materials: one for a primitive, one per
     /// material for an import. A file that failed to load shows a magenta box.
-    pub fn parts(&self) -> Vec<(Mesh, Material)> {
+    pub fn parts(&self) -> Vec<(Mesh, Material, Option<Arc<Texture>>)> {
         let Some(import) = &self.import else {
-            return vec![(primitive(self.kind, self.detail), self.material())];
+            return vec![(primitive(self.kind, self.detail), self.material(), None)];
         };
         if import.parts.is_empty() {
             let missing = Material::new([1.0, 0.0, 1.0]);
-            return vec![(primitive(PrimitiveKind::Box, 3), missing)];
+            return vec![(primitive(PrimitiveKind::Box, 3), missing, None)];
         }
         import
             .parts
@@ -126,7 +127,7 @@ impl Node {
                 for channel in 0..3 {
                     material.color[channel] *= self.color[channel];
                 }
-                (part.mesh.clone(), material)
+                (part.mesh.clone(), material, part.texture.clone())
             })
             .collect()
     }
@@ -397,7 +398,8 @@ impl ModelDocument {
     pub fn render_scene(&self) -> Scene {
         let mut scene = Scene::new();
         for node in self.nodes.iter().filter(|node| node.visible) {
-            for (mesh, material) in node.parts() {
+            for (mesh, mut material, texture) in node.parts() {
+                material.texture = texture.map(|t| scene.add_texture(t));
                 let index = scene.add_mesh(mesh);
                 let instance = Instance::new(
                     index,
@@ -584,7 +586,7 @@ impl ModelDocument {
             obj.push_str(&format!("g {}_node{}\n", sanitize(&node.name), index));
             let parts = node.parts();
             let count = parts.len();
-            for (number, (local, material)) in parts.into_iter().enumerate() {
+            for (number, (local, material, _)) in parts.into_iter().enumerate() {
                 let mesh = node.place(&local);
                 let name = if count == 1 {
                     sanitize(&node.name)

@@ -603,6 +603,9 @@ fn is_type(language: Language, word: &str) -> bool {
         Language::Cpp | Language::C => matches!(
             word,
             "std" | "string" | "vector" | "array" | "span" | "optional" | "unordered_map" | "unique_ptr" | "shared_ptr"
+                | "NeonFrame" | "string_view" | "size_t" | "ptrdiff_t" | "variant" | "tuple"
+                | "int8_t" | "int16_t" | "int32_t" | "int64_t"
+                | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t"
         ),
         _ => false,
     }

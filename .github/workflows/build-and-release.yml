@@ -117,6 +117,55 @@ jobs:
           cargo test --release --workspace --verbose \
             2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
 
+      - name: Render the showcase sample with the engine renderer
+        # Linux only: the sample is platform independent, and one renderer pass
+        # is enough to publish it. The PNG is produced by neon-core's CPU
+        # pipeline (procedural meshes, GGX, ray-traced shadows, AO, bloom) — no
+        # pre-rendered asset is involved.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/neon-showcase docs/images/showcase.png 1600 900 \
+            2>&1 | tee "$RUNNER_TEMP/showcase.log"
+          ls -l docs/images/showcase.png
+          {
+            echo "### Showcase sample"
+            echo '```'
+            cat "$RUNNER_TEMP/showcase.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          file docs/images/showcase.png || true
+
+      - name: Upload the showcase sample
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: showcase
+          path: docs/images/showcase.png
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Commit the showcase sample when it changes
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/images/showcase.png
+          if git diff --cached --quiet; then
+            echo "showcase unchanged"
+            exit 0
+          fi
+          # The renderer's own report goes into the commit message, so the frame
+          # time and triangle count are auditable from git log alone.
+          git commit -m "showcase: refresh the engine-rendered sample [skip ci]" \
+            -m "$(cat "$RUNNER_TEMP/showcase.log")"
+          git push
+
       - name: MCP server self-test
         shell: bash
         run: |

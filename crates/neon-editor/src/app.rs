@@ -550,6 +550,28 @@ fn viewport_pick(state: Editor, width: f32, height: f32, x: f32, y: f32) -> i32 
 }
 
 #[tauri::command]
+fn check_toolchain() -> String {
+    game_code::check_toolchain().to_compact_string()
+}
+
+#[tauri::command]
+async fn install_toolchain(state: Editor<'_>) -> Result<String, String> {
+    {
+        let mut ws = state.lock().unwrap();
+        if ws.game_building {
+            return Err("A build, export, or install is already running".into());
+        }
+        ws.game_building = true;
+    }
+    let result = tauri::async_runtime::spawn_blocking(game_code::install_toolchain_with_winget).await;
+    {
+        let mut ws = state.lock().unwrap();
+        ws.game_building = false;
+    }
+    Ok(result.map_err(|e| e.to_string())??.to_compact_string())
+}
+
+#[tauri::command]
 async fn export_executable(state: Editor<'_>) -> Result<Option<String>, String> {
     let project = {
         let ws = state.lock().unwrap();
@@ -641,7 +663,8 @@ fn viewport_frame(
 }
 
 #[tauri::command]
-fn task(state: Editor, action: String, path: String, extra: bool) -> Result<String, String> {
+fn task(state: Editor, action: String, path: String, quality: String, hour: Option<u8>,
+        use_gpu: bool) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     if action == "stop" {
         ws.build_pending = false;
@@ -668,12 +691,40 @@ fn task(state: Editor, action: String, path: String, extra: bool) -> Result<Stri
             if action == "validate" {
                 ws.start(cli, &["scene", "validate", input, "--json"])
             } else {
-                let quality = if extra { "extra_high" } else { "preview" };
-                ws.start(cli, &["render", input, "--quality", quality, "--json"])
+                if !matches!(quality.as_str(), "preview" | "extra_high" | "ultra") {
+                    return Err("Invalid render quality".into());
+                }
+                let mut args = vec!["render", input, "--quality", quality.as_str(), "--json"];
+                if use_gpu {
+                    args.push("--vulkan");
+                }
+                let time;
+                if let Some(value) = hour {
+                    if value > 23 {
+                        return Err("Hour must be between 0 and 23".into());
+                    }
+                    time = value.to_string();
+                    args.extend(["--time", time.as_str()]);
+                }
+                ws.start(cli, &args)
             }
         }
         _ => Err("Unknown task".into()),
     }
+}
+
+#[tauri::command]
+fn render_image(state: Editor, path: String) -> Result<tauri::ipc::Response, String> {
+    let output = PathBuf::from(path).with_extension("png");
+    let file = state.lock().unwrap().path(output.to_str().ok_or("Invalid image path")?)?;
+    if fs::metadata(&file).map_err(|e| e.to_string())?.len() > 40 * 1024 * 1024 {
+        return Err("Open the full resolution PNG in the project folder".into());
+    }
+    let bytes = fs::read(file).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Invalid rendered PNG".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1014,7 +1065,13 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     let studio = &mut ws.studio;
     studio.advance();
     let settings = studio.build_settings(640, 360, true);
-    let mut pixels = studio.render_frame(settings).pixels;
+    let frame = studio.render_frame(settings);
+    // Layout read by app.js: width and height (u32, little-endian), RGBA
+    // pixels, then the optional telemetry/debug footer.
+    let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + 512);
+    pixels.extend_from_slice(&(frame.width as u32).to_le_bytes());
+    pixels.extend_from_slice(&(frame.height as u32).to_le_bytes());
+    pixels.extend_from_slice(&frame.pixels);
     let footer = if let Some(game) = &studio.game {
         let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
         let debug = format!("{state}{} · tick {} · {}× · {:.0} ms · {} tris · seed {}\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
@@ -1074,6 +1131,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             reload_scene,
             save_file,
             save_viewport_png,
+            render_image,
             new_scene,
             highlight,
             edit_scene,
@@ -1081,6 +1139,8 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             viewport_render,
             viewport_pick,
             export_executable,
+            check_toolchain,
+            install_toolchain,
             task,
             poll,
             mcp,

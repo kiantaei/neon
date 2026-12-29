@@ -96,18 +96,19 @@ Open the **Level** activity bar tab to edit every parameter visually and click *
 }
 ```
 
-## 4. Exporting a Standalone Executable (`.exe` + DLLs + Assets)
+## 4. Exporting a Standalone Game (**Export**)
 
-Click **Export .exe** in the IDE top toolbar (or inside **Game & Level Builder** / **Command Palette**):
+Click **Export** in the IDE top toolbar (or inside **Game & Level Builder** / **Command Palette**):
 
-1. A native OS **folder picker dialog** asks where to save the exported game folder.
-2. Any unsaved C/C++ source files, `game.neon.json`, and `level.neon.json` are saved automatically.
-3. The IDE builds `standalone.cpp` together with your project's `src/*.c` and `src/*.cpp` in **Release** mode using CMake and static CRT (`/MT` on Windows).
-4. The following files are copied into the folder you chose:
+1. If **CMake** or **MSVC C++ Build Tools** are missing on Windows, NEON detects them automatically and offers to download and install them via **`winget`** (`Kitware.CMake` and `Microsoft.VisualStudio.2022.BuildTools` with `Microsoft.VisualStudio.Workload.VCTools`). You can also trigger this manually via **Install Build Tools** in the inspector.
+2. A native OS **folder picker dialog** asks where to save the exported game folder.
+3. Any unsaved C/C++ source files, `game.neon.json`, and `level.neon.json` are saved automatically.
+4. The IDE builds `standalone.cpp` together with your project's `src/*.c` and `src/*.cpp` in **Release** mode using CMake and static CRT (`/MT` on Windows).
+5. The following files are copied into the folder you chose:
    - `<ProjectName>.exe` — native Win32 standalone game with a built-in 3D software PBR renderer (works on any Windows GPU or CPU)
    - All runtime `.dll` files found alongside the build output (`TARGET_RUNTIME_DLLS`) or inside the project root, `bin/`, and `lib/`
    - `game.neon.json`, `level.neon.json`, and the full `assets/` directory
-5. Build diagnostics appear in the **Problems** panel and **Output Log**, followed by a summary of the copied `.exe`, DLL count, and asset count.
+6. Build diagnostics appear in the **Problems** panel and **Output Log**, followed by a summary of the copied `.exe`, DLL count, and asset count.
 
 You can validate any exported executable headlessly from the terminal:
 

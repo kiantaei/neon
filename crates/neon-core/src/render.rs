@@ -24,9 +24,11 @@
 
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::mesh::Mesh;
 use crate::raytrace::Occluders;
+use crate::texture::Texture;
 use crate::viewport::{Camera, Vec3};
 
 /// Near clip distance in view space.
@@ -44,8 +46,10 @@ pub struct Material {
     pub roughness: f32,
     /// Metallic hint in `0..=1`; boosts specular and tinting.
     pub metallic: f32,
-    /// Self illumination in `0..=1`.
+    /// Self illumination in HDR linear units (may exceed 1.0 to drive bloom).
     pub emissive: f32,
+    /// Optional index into [`Scene::textures`] multiplying `color`.
+    pub texture: Option<u32>,
 }
 
 impl Default for Material {
@@ -55,6 +59,7 @@ impl Default for Material {
             roughness: 0.42,
             metallic: 0.0,
             emissive: 0.0,
+            texture: None,
         }
     }
 }
@@ -80,9 +85,9 @@ impl Material {
         self
     }
 
-    /// Builder: sets the emissive strength.
+    /// Builder: sets the emissive strength (HDR values > 1.0 trigger bloom).
     pub fn with_emissive(mut self, emissive: f32) -> Self {
-        self.emissive = emissive.clamp(0.0, 1.0);
+        self.emissive = emissive.clamp(0.0, 64.0);
         self
     }
 }
@@ -352,15 +357,28 @@ pub struct Scene {
     /// Placed instances.
     pub instances: Vec<Instance>,
     /// The scene light.
+    /// Shared mipmapped colour textures referenced by [`Material::texture`].
+    pub textures: Vec<Arc<Texture>>,
+    /// The scene light.
     pub light: Light,
 }
 
 impl Scene {
+    /// Adds a texture, reusing an existing entry when identical.
+    pub fn add_texture(&mut self, texture: Arc<Texture>) -> u32 {
+        let found = self.textures.iter().position(|t| Arc::ptr_eq(t, &texture));
+        found.unwrap_or_else(|| {
+            self.textures.push(texture);
+            self.textures.len() - 1
+        }) as u32
+    }
+
     /// An empty scene with the default light.
     pub fn new() -> Self {
         Self {
             meshes: Vec::new(),
             instances: Vec::new(),
+            textures: Vec::new(),
             light: Light::default(),
         }
     }
@@ -727,6 +745,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         clouds: settings.clouds,
                     },
                     triangles,
+                    &scene.textures,
                     occluders,
                 )
             }));
@@ -1061,6 +1080,9 @@ struct Triangle {
     sa: [f32; 2],
     sb: [f32; 2],
     sc: [f32; 2],
+    // texture coordinates and estimated mipmap level
+    uv: [[f32; 2]; 3],
+    lod: f32,
     material: Material,
 }
 
@@ -1166,8 +1188,8 @@ fn prepare_triangles(
             if face.len() < 3 {
                 continue;
             }
-            let mut polygon: Vec<(Vec3, Vec3)> = Vec::with_capacity(4);
-            for &index in face {
+            let mut polygon: Vec<ClipVertex> = Vec::with_capacity(4);
+            for (corner_i, &index) in face.iter().enumerate() {
                 let Some(vertex) = mesh.vertices.get(index as usize) else {
                     continue;
                 };
@@ -1175,7 +1197,12 @@ fn prepare_triangles(
                 let rotated = scaled.rotate(instance.rotation);
                 let world = rotated.add(instance.position);
                 let normal = vertex.normal.rotate(instance.rotation).normalized();
-                polygon.push((to_view(world, eye, right, up, forward), normal));
+                let uv = mesh
+                    .uvs
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or([corner_i as f32 * 0.5, 0.0]);
+                polygon.push((to_view(world, eye, right, up, forward), normal, uv));
             }
             if polygon.len() < 3 {
                 continue;
@@ -1196,6 +1223,17 @@ fn prepare_triangles(
                 ) else {
                     continue;
                 };
+                let uv = [a.2, b.2, c.2];
+                let lod = instance
+                    .material
+                    .texture
+                    .and_then(|id| scene.textures.get(id as usize))
+                    .map_or(0.0, |texture| {
+                        let (w, h) = texture.size();
+                        let cover = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| edge(p, q, r).abs();
+                        let texels = cover(uv[0], uv[1], uv[2]) * (w * h) as f32;
+                        0.5 * (texels / cover(sa, sb, sc).max(1e-6)).max(1.0).log2()
+                    });
                 triangles.push(Triangle {
                     va: a.0,
                     vb: b.0,
@@ -1206,6 +1244,8 @@ fn prepare_triangles(
                     sa,
                     sb,
                     sc,
+                    uv,
+                    lod,
                     material: instance.material,
                 });
             }
@@ -1214,9 +1254,12 @@ fn prepare_triangles(
     triangles
 }
 
+/// View-space position, view-space normal, and texture coordinate.
+type ClipVertex = (Vec3, Vec3, [f32; 2]);
+
 /// Clips a view-space polygon against the near plane.
-fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
-    let mut output: Vec<(Vec3, Vec3)> = Vec::with_capacity(polygon.len() + 1);
+fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
+    let mut output: Vec<ClipVertex> = Vec::with_capacity(polygon.len() + 1);
     for index in 0..polygon.len() {
         let current = polygon[index];
         let next = polygon[(index + 1) % polygon.len()];
@@ -1230,7 +1273,11 @@ fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
             let mut position = lerp(current.0, next.0, t);
             position.z = NEAR_PLANE;
             let normal = lerp(current.1, next.1, t).normalized();
-            output.push((position, normal));
+            let uv = [
+                current.2[0] + (next.2[0] - current.2[0]) * t,
+                current.2[1] + (next.2[1] - current.2[1]) * t,
+            ];
+            output.push((position, normal, uv));
         }
     }
     output
@@ -1260,7 +1307,7 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<[f32; 3]> {
+fn render_band(band: Band, triangles: &[Triangle], textures: &[Arc<Texture>], occluders: Option<&Occluders>) -> Vec<[f32; 3]> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
     let mut hdr = vec![[0.0f32; 3]; rows * width];
@@ -1413,10 +1460,24 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             }
             _ => 1.0,
         };
+        let mut material = triangle.material;
+        if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
+            let corner = [triangle.va.z, triangle.vb.z, triangle.vc.z];
+            let uv = [0, 1].map(|k| {
+                let weighted = w0 * triangle.uv[0][k] / corner[0]
+                    + w1 * triangle.uv[1][k] / corner[1]
+                    + w2 * triangle.uv[2][k] / corner[2];
+                weighted * z
+            });
+            let texel = texture.sample(uv, triangle.lod);
+            for (channel, value) in material.color.iter_mut().zip(texel) {
+                *channel *= value;
+            }
+        }
         hdr[slot] = shade_full(
             world,
             normal,
-            triangle.material,
+            material,
             &band.light,
             band.eye,
             visibility,
@@ -2086,21 +2147,12 @@ mod tests {
 
     #[test]
     fn near_plane_clipping_keeps_the_visible_part() {
-        let behind = (
-            Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        let ahead = (
-            Vec3::new(0.0, 1.0, 2.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        let third = (
-            Vec3::new(1.0, 1.0, 2.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
+        let behind = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0), [0.0, 0.0]);
+        let ahead = (Vec3::new(0.0, 1.0, 2.0), Vec3::new(0.0, 1.0, 0.0), [1.0, 0.0]);
+        let third = (Vec3::new(1.0, 1.0, 2.0), Vec3::new(0.0, 1.0, 0.0), [0.0, 1.0]);
         let clipped = clip_near(&[behind, ahead, third]);
         assert!(clipped.len() >= 3);
-        assert!(clipped.iter().all(|(position, _)| position.z >= NEAR_PLANE - 1e-6));
+        assert!(clipped.iter().all(|(position, _, _)| position.z >= NEAR_PLANE - 1e-6));
     }
 
     #[test]

@@ -990,7 +990,8 @@ impl ModelViewport {
             let scale = (PLAYER_HALF.y * 2.0 / size.y.max(0.001))
                 .min(PLAYER_HALF.x * 2.0 / size.x.max(size.z).max(0.001));
             for node in model.nodes.iter().filter(|n| n.visible) {
-                for (local, material) in node.parts() {
+                for (local, mut material, texture) in node.parts() {
+                    material.texture = texture.map(|t| scene.add_texture(t));
                     let mut mesh = node.place(&local);
                     for vertex in &mut mesh.vertices {
                         vertex.position = vertex.position.sub(center).scale(scale);
@@ -1363,6 +1364,7 @@ mod tests {
                 shadows: true,
                 exposure: 1.1,
                 ambient_occlusion: 0,
+                bloom: 0.0,
                 ..Settings::default()
             },
         );

@@ -2,7 +2,7 @@
 // NEON Engine - graphics quality presets & per-setting graphics configuration
 // =============================================================================
 // Canonical, platform-independent description of the engine's graphics quality
-// presets (Low, Medium, High, Very High, Extra High) across every category:
+// presets (Low, Medium, High, Very High, Extra High, Ultra) across every category:
 //   - texture quality
 //   - shadow quality
 //   - anti-aliasing
@@ -23,13 +23,16 @@
 namespace neon {
 namespace render {
 
+struct RenderSettings;
+
 enum class GraphicsQualityPreset : u8 {
     Low = 0,
     Medium = 1,
     High = 2,
     VeryHigh = 3,
     ExtraHigh = 4,
-    Custom = 5
+    Custom = 5,
+    Ultra = 6
 };
 
 struct GraphicsSettings {
@@ -89,6 +92,8 @@ struct GraphicsSettings {
     // unknown input maps to ExtraHigh).
     static GraphicsSettings for_preset(GraphicsQualityPreset p);
 
+    // Apply the still-render budget without changing the scene's camera or lighting.
+    void apply_to(RenderSettings& settings) const;
     std::string preset_name() const;
     std::string to_json(bool pretty = false) const;
 };

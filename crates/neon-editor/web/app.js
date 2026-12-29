@@ -413,7 +413,7 @@ function renderLevelInspector(panel) {
     button('▶ Save & Play', () => saveLevelAndConfig(true), false, 'play-btn'),
   )
   act.append(row)
-  act.append(button('Export Standalone .exe + DLLs…', actions.exportExe, false, 'accent-outline'))
+  act.append(button('Export…', actions.exportExe, false, 'accent-outline'))
   panel.append(act)
 
   if (configDoc) {
@@ -575,7 +575,8 @@ function inspector() {
       }
       s.append(button('Build Game  F7', () => buildGame(false), false, 'ins-chip'))
       s.append(button('▶ Build & Play  F5', actions.play, false, 'play-btn'))
-      s.append(button('Export .exe + DLLs…', actions.exportExe, false, 'accent-outline'))
+      s.append(button('Export…', actions.exportExe, false, 'accent-outline'))
+      s.append(button('Install Build Tools', actions.installTools, false, 'ins-chip'))
     } else {
       s.append(button('＋ New Playable Game', actions.newGame, false, 'accent-outline'))
     }
@@ -853,14 +854,29 @@ async function refreshStudioFrame() {
   const version = ++renderVersion
   const bytes = new Uint8Array(await invoke('studio_frame'))
   if (version !== renderVersion) return
-  const size = 640 * 360 * 4
-  $('preview').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, size), 640, 360), 0, 0)
+  if (bytes.length < 8) return
+  const viewData = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const w = viewData.getUint32(0, true)
+  const h = viewData.getUint32(4, true)
+  const size = w * h * 4
+  const start = 8
+  if (bytes.length < start + size) return
+  const canvas = $('preview')
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w
+    canvas.height = h
+  }
+  canvas.getContext('2d').putImageData(
+    new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + start, size), w, h),
+    0,
+    0,
+  )
   const now = performance.now()
   const dtMs = Math.max(1, now - lastPlayStamp)
   lastPlayStamp = now
   playFps = Math.min(999, Math.round(1000 / dtMs))
-  if (bytes.length > size) {
-    const infoText = new TextDecoder().decode(bytes.subarray(size))
+  if (bytes.length > start + size) {
+    const infoText = new TextDecoder().decode(bytes.subarray(start + size))
     if (model?.session) {
       studioMeta = null
       $('telemetry').textContent = infoText
@@ -973,7 +989,15 @@ async function buildGame(play) {
     }
     showProblems()
     $('problems').hidden = !diagnostics.length
-    if (!result.ok) { status('Fix the highlighted errors before playing.'); return }
+    if (!result.ok) {
+      if (result.missing_deps?.length && result.winget_available) {
+        if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nDownload and install them automatically using winget now?`)) {
+          await actions.installTools()
+        }
+      }
+      status('Fix the highlighted errors before playing.')
+      return
+    }
     status('Game built successfully')
     if (play) { keys.clear(); switchPane('studio') }
   } catch (error) {
@@ -999,10 +1023,28 @@ const actions = {
     else if (info.files.includes('assets/level.scene.json')) await open('assets/level.scene.json')
     status(created.length ? `Created game files: ${created.join(', ')}` : 'Game workspace ready — open Level Builder or press Play!')
   },
+  installTools: async () => {
+    if (building) return
+    building = true; files()
+    $('console').hidden = false
+    status('Installing missing C/C++ build dependencies via winget…')
+    log(['[winget] Checking and installing missing CMake / MSVC Build Tools…'])
+    try {
+      const result = JSON.parse(await invoke('install_toolchain'))
+      if (result.log) log([result.log])
+      if (result.ok) status('Build tools installed — ready to build and Export!')
+      else status(`Still missing: ${(result.missing_deps || []).join(', ')}. Restart the IDE if needed.`)
+    } catch (error) {
+      log([String(error)])
+      report(error)
+    } finally {
+      building = false; files()
+    }
+  },
   exportExe: async () => {
     if (building) return
     building = true; files()
-    status('Select output folder to export executable & DLLs…')
+    status('Select output folder to export game…')
     try {
       for (const tab of tabs.values()) {
         if (isSource(tab.path) || ['game.neon.json', 'level.neon.json'].includes(tab.path)) await save(tab)
@@ -1016,6 +1058,13 @@ const actions = {
       showProblems()
       $('problems').hidden = !diagnostics.length
       if (!result.ok) {
+        if (result.missing_deps?.length && result.winget_available) {
+          if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nDownload and install them automatically using winget now?`)) {
+            building = false
+            await actions.installTools()
+            return
+          }
+        }
         status('Export failed — check Problems or Output Log.')
         return
       }

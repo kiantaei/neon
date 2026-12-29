@@ -74,20 +74,179 @@ pub fn create(project: &Project, name: &str) -> Result<Vec<String>, String> {
     Ok(created)
 }
 
-fn cmake() -> PathBuf {
+fn find_cmake() -> Option<PathBuf> {
+    if process::run(Path::new("cmake"), &["--version".to_string()], Path::new("."), Some(Duration::from_secs(5)))
+        .is_ok_and(|out| out.success())
+    {
+        return Some(PathBuf::from("cmake"));
+    }
     #[cfg(windows)]
-    if let Some(base) = std::env::var_os("ProgramFiles") {
-        for edition in ["Community", "Professional", "Enterprise", "BuildTools"] {
-            let path = PathBuf::from(&base)
-                .join("Microsoft Visual Studio/2022")
-                .join(edition)
-                .join("Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe");
+    {
+        let mut candidates = Vec::new();
+        for env in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(base) = std::env::var_os(env) else { continue };
+            let base = PathBuf::from(base);
+            candidates.push(base.join("CMake/bin/cmake.exe"));
+            for ver in ["2022", "18"] {
+                for edition in ["Community", "Professional", "Enterprise", "BuildTools"] {
+                    candidates.push(
+                        base.join("Microsoft Visual Studio")
+                            .join(ver)
+                            .join(edition)
+                            .join("Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"),
+                    );
+                }
+            }
+        }
+        for path in candidates {
             if path.is_file() {
-                return path;
+                return Some(path);
             }
         }
     }
-    PathBuf::from("cmake")
+    None
+}
+
+fn has_cxx_compiler() -> bool {
+    #[cfg(windows)]
+    {
+        for env in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(base) = std::env::var_os(env) else { continue };
+            let base = PathBuf::from(base);
+            for ver in ["2022", "18"] {
+                for edition in ["Community", "Professional", "Enterprise", "BuildTools"] {
+                    let tools = base
+                        .join("Microsoft Visual Studio")
+                        .join(ver)
+                        .join(edition)
+                        .join("VC/Tools/MSVC");
+                    if tools.is_dir() {
+                        return true;
+                    }
+                }
+            }
+        }
+        for tool in ["cl", "g++", "clang++"] {
+            if process::run(Path::new("where.exe"), &[tool.to_string()], Path::new("."), Some(Duration::from_secs(5)))
+                .is_ok_and(|out| out.success())
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        for tool in ["c++", "g++", "clang++"] {
+            if process::run(Path::new(tool), &["--version".to_string()], Path::new("."), Some(Duration::from_secs(5)))
+                .is_ok_and(|out| out.success())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn winget_available() -> bool {
+    #[cfg(windows)]
+    {
+        process::run(Path::new("winget"), &["--version".to_string()], Path::new("."), Some(Duration::from_secs(5)))
+            .is_ok_and(|out| out.success())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn cmake() -> PathBuf {
+    find_cmake().unwrap_or_else(|| PathBuf::from("cmake"))
+}
+
+/// Checks whether CMake and a C/C++ compiler are installed and reports whether
+/// `winget` can install missing Windows build dependencies automatically.
+pub fn check_toolchain() -> Json {
+    let cmake_path = find_cmake();
+    let compiler = has_cxx_compiler();
+    let mut missing = Vec::new();
+    if cmake_path.is_none() {
+        missing.push(Json::from("cmake"));
+    }
+    if !compiler {
+        missing.push(Json::from("msvc"));
+    }
+    let ok = missing.is_empty();
+    Json::obj([
+        ("ok", Json::Bool(ok)),
+        (
+            "cmake",
+            cmake_path
+                .map(|p| Json::from(p.to_string_lossy().into_owned()))
+                .unwrap_or(Json::Null),
+        ),
+        ("has_compiler", Json::Bool(compiler)),
+        ("winget_available", Json::Bool(winget_available())),
+        ("missing_deps", Json::Array(missing)),
+    ])
+}
+
+/// Installs missing CMake / MSVC C++ Build Tools using `winget` on Windows.
+pub fn install_toolchain_with_winget() -> Result<Json, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("Automatic winget installation is only available on Windows. Install cmake and a C++20 compiler with your system package manager.".into());
+    }
+    #[cfg(windows)]
+    {
+        if !winget_available() {
+            return Err("winget is not installed on this PC. Install App Installer from the Microsoft Store or install CMake + Visual Studio 2022 Build Tools manually.".into());
+        }
+        let mut log = String::new();
+        let mut installed = Vec::new();
+        if find_cmake().is_none() {
+            let args = vec![
+                "install".to_string(),
+                "--id".to_string(),
+                "Kitware.CMake".to_string(),
+                "-e".to_string(),
+                "--accept-source-agreements".to_string(),
+                "--accept-package-agreements".to_string(),
+            ];
+            let out = process::run(Path::new("winget"), &args, Path::new("."), Some(Duration::from_secs(300)))
+                .map_err(|e| format!("Failed to run winget for CMake: {e}"))?;
+            log.push_str(&format!("[winget Kitware.CMake]\n{}{}\n", out.stdout, out.stderr));
+            if out.success() {
+                installed.push(Json::from("cmake"));
+            }
+        }
+        if !has_cxx_compiler() {
+            let args = vec![
+                "install".to_string(),
+                "--id".to_string(),
+                "Microsoft.VisualStudio.2022.BuildTools".to_string(),
+                "-e".to_string(),
+                "--override".to_string(),
+                "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended".to_string(),
+                "--accept-source-agreements".to_string(),
+                "--accept-package-agreements".to_string(),
+            ];
+            let out = process::run(Path::new("winget"), &args, Path::new("."), Some(Duration::from_secs(900)))
+                .map_err(|e| format!("Failed to run winget for Visual Studio Build Tools: {e}"))?;
+            log.push_str(&format!("[winget Microsoft.VisualStudio.2022.BuildTools]\n{}{}\n", out.stdout, out.stderr));
+            if out.success() {
+                installed.push(Json::from("msvc"));
+            }
+        }
+        let status = check_toolchain();
+        let ok = status.get("ok").and_then(Json::as_bool).unwrap_or(false);
+        Ok(Json::obj([
+            ("ok", Json::Bool(ok)),
+            ("installed", Json::Array(installed)),
+            ("missing_deps", status.get("missing_deps").cloned().unwrap_or_else(|| Json::Array(vec![]))),
+            ("log", log.into()),
+        ]))
+    }
 }
 
 // Compile a snapshot using the IDE's own build definition. Never run a project's
@@ -191,6 +350,19 @@ fn diagnostic(line: &str) -> Option<Json> {
 }
 
 pub fn build(project: &Project, play: bool) -> Result<(Json, Option<Script>), String> {
+    let status = check_toolchain();
+    if status.get("ok").and_then(Json::as_bool) != Some(true) {
+        return Ok((
+            Json::obj([
+                ("ok", Json::Bool(false)),
+                ("missing_deps", status.get("missing_deps").cloned().unwrap_or_else(|| Json::Array(vec![]))),
+                ("winget_available", status.get("winget_available").cloned().unwrap_or(Json::Bool(false))),
+                ("problems", Json::Array(vec![])),
+                ("log", "Missing C/C++ build dependencies (CMake or MSVC Build Tools). Click Install Build Tools to install via winget.".into()),
+            ]),
+            None,
+        ));
+    }
     let build = BuildDir::prepare(project)?;
     let cmake = cmake();
     let mut log = String::new();
@@ -368,6 +540,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path, copied: &mut usize) -> Result<(), 
 /// code, copies the `.exe`, every runtime `.dll`, and game data (`game.neon.json`,
 /// `level.neon.json`, `assets/`) into `dest_dir`.
 pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
+    let status = check_toolchain();
+    if status.get("ok").and_then(Json::as_bool) != Some(true) {
+        return Ok(Json::obj([
+            ("ok", Json::Bool(false)),
+            ("folder", dest_dir.to_string_lossy().into_owned().into()),
+            ("missing_deps", status.get("missing_deps").cloned().unwrap_or_else(|| Json::Array(vec![]))),
+            ("winget_available", status.get("winget_available").cloned().unwrap_or(Json::Bool(false))),
+            ("problems", Json::Array(vec![])),
+            ("log", "Missing C/C++ build dependencies (CMake or MSVC Build Tools). Click Install Build Tools to install via winget.".into()),
+        ]));
+    }
     if !project.root().join("src/neon_game.h").is_file() {
         create(project, "")?;
     }

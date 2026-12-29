@@ -25,8 +25,9 @@ AAA engine or a graphics/physics/audio product.
   restitution, stable stacking and sleeping of resting groups. It is separate
   from the older sphere world, and the two do not interact.
 - Studio `.glb` import: put the file inside your project, open a model, then
-  click the file or **＋ Import .glb**. Geometry and material factors load;
-  textures and animation do not yet. The limit is 500,000 triangles.
+  click the file or **＋ Import .glb**. Geometry, material factors and
+  colour textures (PNG and JPEG) load too. Normal maps and
+  animation do not yet. The limit is 500,000 triangles.
 - Named ECS scenes with JSON save/load, validation, and scene management.
 - Asset inspection/import/cooking for OBJ, glTF/GLB, PNG/JPEG/HDR, WAV, NEON
   scene JSON, and basic TrueType/OpenType metadata, with dependency manifests.
@@ -41,6 +42,8 @@ AAA engine or a graphics/physics/audio product.
   console, a command palette, dark and light palettes, and hot reload of scene
   changes made by any other tool. The engine stays C/C++; the IDE drives it
   through the real `neon` CLI. See [docs/EDITOR.md](docs/EDITOR.md).
+- A showcase/renderer crate (`neon-render`): an rlib + `cdylib` with a C ABI and
+  a `neon-showcase` CLI that renders the sample image above.
 - A built-in **studio** in the IDE, so no other application is needed to make a
   game: a 3D modeler (primitives, per-node transform/colour/material editing,
   `.model.json` documents, OBJ + MTL export for the engine), a playable runtime
@@ -170,20 +173,34 @@ It exercises ECS updates, parallel jobs, sphere/plane physics, CPU audio
 synthesis, behavior trees, and A* navigation, then prints measured CPU timings
 and subsystem telemetry. It is a technical validation program, not a game.
 
+## Sample render
+
+![NEON showcase: procedurally meshed spheres, GGX metals, ray-traced soft
+shadows, ambient occlusion and bloom, rendered by `neon-core::render`](docs/images/showcase.png)
+
+Everything in that frame is drawn by this engine: procedural meshes
+(`neon-core::mesh`), Cook-Torrance materials, ray-traced soft shadows and
+ambient occlusion through BVH any-hit queries (`neon-core::raytrace`), a sky
+environment, a two-pixel tent supersample resolve, HDR emissive materials and a
+bilinear two-octave bloom pass. The last CI render reported 23,419 triangles at
+1600 × 900 with 6 AO rays in 12.2 s on a stock GitHub runner — an offline-quality
+frame, not a play-mode one.
+CI renders it on every push, so the image in the repository is produced by the
+code, not by a design tool:
+
+```bash
+cargo run --release -p neon-render --bin neon-showcase -- docs/images/showcase.png 1600 900
+```
+
+`neon-render` also builds as a shared library (`libneon_render.so` /
+`neon_render.dll`) with a small C ABI, so the engine, tools and plugins can load
+one copy of the renderer. See [docs/RENDERING.md](docs/RENDERING.md).
+
 ## Known limitations
 
-- No GPU rendering backend is configured; Vulkan execution cannot be validated
-  in the current CPU-only environment. The IDE viewport, the modeler preview and
-  the PNG capture path all run on the multithreaded CPU renderer in
-  `neon-core::render`: supersampling, physically based materials
-  (GGX distribution, Smith-Slick geometry, Schlick Fresnel, metallic workflow),
-  an analytic sky environment, ray-traced soft shadows and ambient occlusion
-  through per-mesh and per-instance bounding volume hierarchies
-  (`neon-core::raytrace`) so shadows follow each object's real silhouette, plus
-  exposure and ACES tone mapping. That renderer is written
-  against the GPU's data model (triangle batches, depth-tested bands, instanced
-  draws) so a hardware backend can replace its inner loop, but the GPU path
-  itself, and the CPU/GPU overlap that would offload it, remain roadmap items.
+- The interactive IDE viewport, modeler and viewport captures use the Rust CPU
+  renderer. **View → Render PNG** runs the native still renderer, which can
+  use Vulkan. Ultra renders can take minutes on integrated graphics.
 - The sphere physics world currently supports translated spheres, planes, distance
   constraints, and plane CCD. Rotation is available only in `RigidWorld`, which
   has no CCD. Arbitrary shapes, sphere-sphere CCD, joints, soft bodies, vehicles,
@@ -222,6 +239,24 @@ the default branch. Third-party licenses are documented in
 
 ## Vulkan renderer upgrade
 
+### Ultra daylight and moonlight
+
+Open [Solstice](assets/Solstice.scene.json) in the editor and choose **View → Render settings**.
+Select **Ultra**, set lighting to **Noon** or **Moonlight**, then click **Render PNG**.
+The editor opens the result and saves it beside the scene. A new render replaces
+that PNG. Use the [CLI](docs/CLI.md) with separate `--out` filenames to keep both.
+
+| Noon | Moonlight |
+| --- | --- |
+| ![Sunlit columns reflected in water](README-previews/Solstice-Noon.png) | ![Moonlit columns reflected in water](README-previews/Solstice-Moon.png) |
+
+Both views use the same camera and geometry at 960 × 540 and 32 samples per pixel.
+Ultra defaults to 1920 × 1080 with soft shadows, a diffuse bounce, up to eight
+reflection bounces and ACES tone mapping. Set `time_of_day`, `sky_rotation_deg`
+and `cloud_cover` in the scene's `settings` to adjust the sky and directional light.
+
+### GPU support
+
 The Vulkan renderer adds physically based GGX materials, soft sun and sphere-light shadows, contact occlusion, reflected scene lighting, and GLB base-color, normal, and emission maps. It selects Vulkan 1.1 compute devices, including AMD, NVIDIA, and Intel GPUs, when a compatible driver is installed. If Vulkan initialization or dispatch fails, rendering falls back to the CPU and reports the reason in JSON output.
 
 Build with Vulkan headers, the Vulkan loader, and glslang available. Render with `neon render scene.json --vulkan --samples 16 --json`. The JSON output reports the backend and selected GPU. The shader pipeline cache is stored in the user's local cache directory and validated against the GPU and driver.
@@ -234,11 +269,11 @@ The following comparison uses the same 960 × 540 material scene on an AMD Radeo
 | --- | --- |
 | ![Before rendering preview](README-previews/Materials-Before.png) | ![After rendering preview with additional reflection bounces](README-previews/Materials-Multibounce.png) |
 
-Native validation passed with 713 assertions across 67 test cases. Vulkan was verified on AMD Radeon 610M. Other GPU vendors use the Vulkan standard path but have not been individually tested.
+The new lighting was verified on an AMD Radeon 610M. NVIDIA, Intel and other compatible devices use the same Vulkan path and still need hardware testing.
 
-### Latest renders
+### Material and camera renders
 
-These renders use the current engine at 960 × 540 with 32 samples per pixel on an AMD Radeon 610M.
+These earlier renders used 960 × 540 with 32 samples per pixel on an AMD Radeon 610M.
 
 ![Material spheres](README-previews/Materials-Latest.png)
 

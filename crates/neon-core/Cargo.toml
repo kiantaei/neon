@@ -8,3 +8,5 @@ license-file.workspace = true
 repository.workspace = true
 
 [dependencies]
+png = { workspace = true }
+zune-jpeg = { workspace = true }

@@ -69,6 +69,9 @@ json::Value RenderSettings::to_json() const {
     root["sky_horizon"] = vec3_json(sky_horizon);
     root["ground_color"] = vec3_json(ground_color);
     root["sun_disk_enabled"] = json::Value(sun_disk_enabled);
+    if (time_of_day >= 0) root["time_of_day"] = json::Value(static_cast<double>(time_of_day));
+    root["sky_rotation_deg"] = json::Value(static_cast<double>(sky_rotation_deg));
+    root["cloud_cover"] = json::Value(static_cast<double>(cloud_cover));
     root["sun_disk_intensity"] = json::Value(static_cast<double>(sun_disk_intensity));
     root["fog_density"] = json::Value(static_cast<double>(fog_density));
     root["fog_color"] = vec3_json(fog_color);
@@ -103,6 +106,13 @@ RenderSettings RenderSettings::from_json(const json::Value& value, std::string* 
         if (value.contains("sky_horizon")) settings.sky_horizon = vec3_from_json(value["sky_horizon"], settings.sky_horizon);
         if (value.contains("ground_color")) settings.ground_color = vec3_from_json(value["ground_color"], settings.ground_color);
         if (value.contains("sun_disk_enabled")) settings.sun_disk_enabled = value["sun_disk_enabled"].as_bool(true);
+        if (value.contains("time_of_day")) {
+            const double hour = value["time_of_day"].as_number(-1);
+            if (hour >= 0 && hour <= 24) settings.time_of_day = static_cast<f32>(hour);
+            else if (error) *error = "time_of_day must be a number from 0 to 24";
+        }
+        settings.sky_rotation_deg = static_cast<f32>(value["sky_rotation_deg"].as_number(0));
+        settings.cloud_cover = static_cast<f32>(std::clamp(value["cloud_cover"].as_number(0.38), 0.0, 1.0));
         if (value.contains("sun_disk_intensity")) settings.sun_disk_intensity = static_cast<f32>(value["sun_disk_intensity"].as_number(4.0));
         if (value.contains("fog_density")) settings.fog_density = static_cast<f32>(value["fog_density"].as_number(0.0));
         if (value.contains("fog_color")) settings.fog_color = vec3_from_json(value["fog_color"], settings.fog_color);

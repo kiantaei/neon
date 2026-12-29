@@ -77,8 +77,9 @@ neon --help
   `.glb`, it writes a single mesh with default material (baseColor textures and
   per-submesh materials are not preserved). Prefer keeping the original `.glb` for
   textured rendering; use `model import` for geometry conversion/OBJ export.
-- `render <scene.json> [--vulkan] [--out f.png] [--width N] [--height N] [--samples N] [--json]`
-  ray-traces a `neon.render` or `neon.scene` JSON file on the CPU and writes a PNG.
+- `render <scene.json> [--quality preview|extra_high|ultra] [--time HOUR] [--vulkan] [--out f.png] [--width N] [--height N] [--samples N] [--json]`
+  ray-traces a `neon.render` or `neon.scene` JSON file and writes a PNG.
+  The CLI defaults to CPU rendering. Use `--vulkan` to try GPU rendering first.
   `--width`, `--height`, and `--samples` override the document's `settings`.
 - `audio test [--output path] [--seconds seconds] [--json]` synthesizes a real
   spatial stereo buffer and writes 16-bit PCM WAV. The default output is
@@ -198,13 +199,44 @@ Renderer details to know (`engine/render/model_io.cpp`, `transform_from_json`, `
   takes precedence over target and up. Perspective uses `fov_y_deg`. For an
   orthographic view, set `"projection": "orthographic"` and `orthographic_size`
   to half the visible height. Set `near_clip` and `far_clip` in world units.
+- **Lighting and quality.** Open `assets/Solstice.scene.json` in the IDE, then
+  choose **View → Render settings** to pick the lighting, device and quality
+  for a still image. The editor writes a PNG next to the scene and opens it
+  for review. Preview uses 720p and 4 samples per pixel. Extra High uses 1080p
+  and 16 samples. Ultra uses 1080p, 32 samples, ACES tone mapping and up to
+  eight reflection bounces. Extra High and Ultra enable a diffuse bounce.
+  Width, height and sample overrides take precedence over quality presets.
+  In C++ use `GraphicsSettings::for_preset(GraphicsQualityPreset::Ultra).apply_to(scene.settings)`
+  in the `neon::render` namespace. These presets target still renders.
+- Set `settings.time_of_day` in the scene or pass `--time` to override it for
+  one render. Solar hours range from 0 to 24, including fractions. Midnight is
+  0 or 24, sunrise is 6, noon is 12 and sunset is 18. The procedural sky
+  replaces directional lights with sun and moon lighting and keeps local lights.
+  Omit both time settings to use the original lights and sky. Rotate the sky
+  with `settings.sky_rotation_deg` and vary `settings.cloud_cover` from 0 to 1.
+  Clouds tint the sky and attenuate sunlight globally. They do not project
+  individual moving shadows. The moon follows a stylized low orbit.
+
+  ```sh
+  neon render assets/Solstice.scene.json --vulkan --quality ultra --time 12 --out noon.png --json
+  neon render assets/Solstice.scene.json --vulkan --quality ultra --time 0 --out midnight.png --json
+  ```
+
+  Solstice rendered at 960 × 540 with 32 samples per pixel on an AMD Radeon 610M.
+
+  | Noon | Moonlight |
+  | --- | --- |
+  | ![Noon sun and reflections](../README-previews/Solstice-Noon.png) | ![Moonlit colonnade](../README-previews/Solstice-Moon.png) |
+
 - The CLI checks for GLB and OBJ files beside the scene before trying the working
   directory. Build with Vulkan headers, the loader and glslang to use `--vulkan`.
   The renderer prefers discrete Vulkan 1.1 compute GPUs and falls back to CPU
   rendering if Vulkan is unavailable or dispatch fails. Use `--json` to check
   the backend and GPU status. Vulkan supports embedded GLB color, normal and
   emission maps, soft shadows, reflections and up to 256 samples per pixel.
-  Its pipeline cache is stored in the user's
+  Vulkan samples each light once per surface sample. The CPU renderer supports
+  additional samples with `--shadow-rays`. For a CPU comparison, omit `--vulkan`.
+  The Vulkan pipeline cache is stored in the user's
   local cache directory and checked against the GPU and driver before reuse.
 - Auto framing: in a `neon.render` document, if `"camera"` or `"lights"` are omitted, no
   auto-light/auto-frame is added by `load_render_scene` (only `render_scene_from_document`

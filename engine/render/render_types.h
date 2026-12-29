@@ -109,6 +109,10 @@ struct RenderSettings {
     math::Vec3 ground_color{0.22f, 0.20f, 0.18f};
     f32 sun_disk_intensity = 4.0f;
     bool sun_disk_enabled = true;
+    // Local solar hours. Negative keeps the authored sky and directional lights.
+    f32 time_of_day = -1.0f;
+    f32 sky_rotation_deg = 0.0f;
+    f32 cloud_cover = 0.38f;
 
     // Fog (exponential distance attenuation).
     f32 fog_density = 0.0f;

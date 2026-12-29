@@ -25,6 +25,7 @@ pub mod project;
 pub mod render;
 pub mod scene;
 pub mod theme;
+pub mod texture;
 pub mod viewport;
 pub mod zip;
 
