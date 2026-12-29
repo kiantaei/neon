@@ -133,6 +133,128 @@ impl Instance {
     }
 }
 
+/// Quality tiers inspired by modern AAA engines (RAGE / Unreal Engine),
+/// automatically scalable from integrated GPUs / low-end CPUs to high-end rigs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QualityPreset {
+    /// Fastest real-time mode: reduced internal scale, crisp lighting, no AO/bloom.
+    Low,
+    /// Balanced real-time mode: shadows, subtle bloom, FXAA, sky clouds.
+    Medium,
+    /// Sharp modern real-time: full scale, soft shadows, AO, bloom, clouds, FXAA.
+    High,
+    /// High-fidelity studio quality: 2x supersampling, reflections, rich post.
+    VeryHigh,
+    /// Maximum cinematic quality: supersampling, full AO, soft shadows, reflections, HDR bloom.
+    #[default]
+    ExtraHigh,
+}
+
+impl QualityPreset {
+    /// Every supported preset in ascending quality order.
+    pub const ALL: [Self; 5] = [
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::VeryHigh,
+        Self::ExtraHigh,
+    ];
+
+    /// Parses a preset name (`low`, `medium`, `high`, `very_high`, `extra_high`, `cinematic`, `ultra`).
+    pub fn parse(name: &str) -> Option<Self> {
+        let key: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "low" | "0" => Some(Self::Low),
+            "medium" | "med" | "1" => Some(Self::Medium),
+            "high" | "2" => Some(Self::High),
+            "veryhigh" | "ultra" | "3" => Some(Self::VeryHigh),
+            "extrahigh" | "extra" | "cinematic" | "4" => Some(Self::ExtraHigh),
+            _ => None,
+        }
+    }
+
+    /// Stable CLI/JSON identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::VeryHigh => "very_high",
+            Self::ExtraHigh => "extra_high",
+        }
+    }
+
+    /// Human-readable UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::VeryHigh => "Very High",
+            Self::ExtraHigh => "Extra High",
+        }
+    }
+}
+
+/// Time-of-day atmospheric lighting presets matching RAGE / Unreal Engine moods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtmospherePreset {
+    /// Warm low sun, amber horizon scattering, deep cobalt zenith.
+    GoldenHour,
+    /// Bright crisp daylight with vivid sky and clean shadows.
+    HighNoon,
+    /// Dramatic twilight neon sunset with magenta-amber haze.
+    CyberDusk,
+    /// Moody night scene with cool moonlight and atmospheric mist.
+    Midnight,
+}
+
+impl AtmospherePreset {
+    pub const ALL: [Self; 4] = [
+        Self::GoldenHour,
+        Self::HighNoon,
+        Self::CyberDusk,
+        Self::Midnight,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let key: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "goldenhour" | "golden" | "sunset" => Some(Self::GoldenHour),
+            "highnoon" | "noon" | "day" | "daylight" => Some(Self::HighNoon),
+            "cyberdusk" | "dusk" | "twilight" | "cyber" => Some(Self::CyberDusk),
+            "midnight" | "night" | "moon" => Some(Self::Midnight),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GoldenHour => "golden_hour",
+            Self::HighNoon => "high_noon",
+            Self::CyberDusk => "cyber_dusk",
+            Self::Midnight => "midnight",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GoldenHour => "Golden Hour",
+            Self::HighNoon => "High Noon",
+            Self::CyberDusk => "Cyber Dusk",
+            Self::Midnight => "Midnight",
+        }
+    }
+}
+
 /// The single directional light plus the ambient sky that lights the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
@@ -156,19 +278,69 @@ pub struct Light {
     pub shadow_samples: u32,
 }
 
+impl Light {
+    /// Builds a physically inspired atmospheric light rig for the chosen mood.
+    pub fn atmosphere(preset: AtmospherePreset) -> Self {
+        match preset {
+            AtmospherePreset::GoldenHour => Self {
+                direction: Vec3::new(-0.56, 0.42, 0.71).normalized(),
+                color: [1.0, 0.74, 0.45],
+                intensity: 2.75,
+                ambient: [0.10, 0.12, 0.20],
+                sky_top: [0.03, 0.09, 0.28],
+                sky_bottom: [0.68, 0.38, 0.22],
+                fog: [0.54, 0.34, 0.24],
+                fog_density: 0.00055,
+                shadow_samples: 6,
+            },
+            AtmospherePreset::HighNoon => Self {
+                direction: Vec3::new(-0.36, 0.86, 0.36).normalized(),
+                color: [1.0, 0.97, 0.92],
+                intensity: 2.55,
+                ambient: [0.13, 0.17, 0.26],
+                sky_top: [0.05, 0.18, 0.48],
+                sky_bottom: [0.42, 0.56, 0.76],
+                fog: [0.40, 0.52, 0.68],
+                fog_density: 0.00045,
+                shadow_samples: 6,
+            },
+            AtmospherePreset::CyberDusk => Self {
+                direction: Vec3::new(0.62, 0.26, -0.74).normalized(),
+                color: [1.0, 0.38, 0.64],
+                intensity: 2.35,
+                ambient: [0.06, 0.07, 0.18],
+                sky_top: [0.015, 0.02, 0.09],
+                sky_bottom: [0.36, 0.11, 0.32],
+                fog: [0.16, 0.08, 0.22],
+                fog_density: 0.00075,
+                shadow_samples: 6,
+            },
+            AtmospherePreset::Midnight => Self {
+                direction: Vec3::new(-0.40, 0.68, -0.61).normalized(),
+                color: [0.58, 0.74, 1.0],
+                intensity: 1.35,
+                ambient: [0.03, 0.045, 0.09],
+                sky_top: [0.005, 0.012, 0.04],
+                sky_bottom: [0.04, 0.07, 0.15],
+                fog: [0.03, 0.055, 0.12],
+                fog_density: 0.0009,
+                shadow_samples: 6,
+            },
+        }
+    }
+
+    /// Creates a light direction from elevation and azimuth angles in degrees.
+    pub fn with_sun_angles(mut self, elevation_deg: f32, azimuth_deg: f32) -> Self {
+        let el = elevation_deg.clamp(4.0, 88.0).to_radians();
+        let az = azimuth_deg.to_radians();
+        self.direction = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()).normalized();
+        self
+    }
+}
+
 impl Default for Light {
     fn default() -> Self {
-        Self {
-            direction: Vec3::new(-0.42, 0.86, 0.34).normalized(),
-            color: [1.0, 0.96, 0.90],
-            intensity: 1.85,
-            ambient: [0.13, 0.17, 0.24],
-            sky_top: [0.08, 0.15, 0.33],
-            sky_bottom: [0.34, 0.43, 0.55],
-            fog: [0.30, 0.37, 0.47],
-            fog_density: 0.0012,
-            shadow_samples: 4,
-        }
+        Self::atmosphere(AtmospherePreset::GoldenHour)
     }
 }
 
@@ -232,6 +404,26 @@ pub struct Settings {
     pub exposure: f32,
     /// Ambient-occlusion rays per shaded sample; `0` turns it off.
     pub ambient_occlusion: u32,
+    /// Ray-traced glossy reflections for metallic and smooth surfaces.
+    pub reflections: bool,
+    /// Procedural volumetric-style sky clouds and Mie sun halo.
+    pub clouds: bool,
+    /// HDR linear-space bloom intensity (`0.0` disables bloom).
+    pub bloom: f32,
+    /// HDR linear luminance threshold where bloom starts glowing.
+    pub bloom_threshold: f32,
+    /// Fast luma-based FXAA edge anti-aliasing pass.
+    pub fxaa: bool,
+    /// Cinematic radial vignette strength (`0.0..=0.8`).
+    pub vignette: f32,
+    /// Post-tonemap contrast multiplier (`1.0` = neutral).
+    pub contrast: f32,
+    /// Post-tonemap saturation multiplier (`1.0` = neutral).
+    pub saturation: f32,
+    /// Subtle lens chromatic aberration in normalized UV units (`0.0` = off).
+    pub chromatic_aberration: f32,
+    /// Internal shading scale (`0.5..=1.0`) for smooth performance on any GPU/CPU.
+    pub render_scale: f32,
 }
 
 impl Default for Settings {
@@ -242,13 +434,106 @@ impl Default for Settings {
             sampling: 2,
             threads: 0,
             shadows: true,
-            exposure: 0.7,
+            exposure: 0.78,
             ambient_occlusion: 4,
+            reflections: true,
+            clouds: true,
+            bloom: 0.36,
+            bloom_threshold: 0.95,
+            fxaa: true,
+            vignette: 0.24,
+            contrast: 1.06,
+            saturation: 1.10,
+            chromatic_aberration: 0.0,
+            render_scale: 1.0,
         }
     }
 }
 
 impl Settings {
+    /// Builds settings tailored to a [`QualityPreset`] at the requested output size.
+    pub fn for_preset(preset: QualityPreset, width: usize, height: usize) -> Self {
+        match preset {
+            QualityPreset::Low => Self {
+                width,
+                height,
+                sampling: 1,
+                threads: 0,
+                shadows: false,
+                exposure: 0.80,
+                ambient_occlusion: 0,
+                reflections: false,
+                clouds: false,
+                bloom: 0.0,
+                bloom_threshold: 1.3,
+                fxaa: false,
+                vignette: 0.0,
+                contrast: 1.02,
+                saturation: 1.04,
+                chromatic_aberration: 0.0,
+                render_scale: 0.65,
+            },
+            QualityPreset::Medium => Self {
+                width,
+                height,
+                sampling: 1,
+                threads: 0,
+                shadows: true,
+                exposure: 0.78,
+                ambient_occlusion: 0,
+                reflections: false,
+                clouds: true,
+                bloom: 0.22,
+                bloom_threshold: 1.05,
+                fxaa: true,
+                vignette: 0.14,
+                contrast: 1.04,
+                saturation: 1.06,
+                chromatic_aberration: 0.0,
+                render_scale: 0.85,
+            },
+            QualityPreset::High => Self {
+                width,
+                height,
+                sampling: 1,
+                threads: 0,
+                shadows: true,
+                exposure: 0.78,
+                ambient_occlusion: 2,
+                reflections: true,
+                clouds: true,
+                bloom: 0.34,
+                bloom_threshold: 0.95,
+                fxaa: true,
+                vignette: 0.22,
+                contrast: 1.06,
+                saturation: 1.10,
+                chromatic_aberration: 0.0,
+                render_scale: 1.0,
+            },
+            QualityPreset::VeryHigh => Self {
+                width,
+                height,
+                sampling: 2,
+                threads: 0,
+                shadows: true,
+                exposure: 0.76,
+                ambient_occlusion: 4,
+                reflections: true,
+                clouds: true,
+                bloom: 0.42,
+                bloom_threshold: 0.90,
+                fxaa: true,
+                vignette: 0.28,
+                contrast: 1.08,
+                saturation: 1.12,
+                chromatic_aberration: 0.0012,
+                render_scale: 1.0,
+            },
+            QualityPreset::ExtraHigh => Self::high_quality(width, height),
+        }
+    }
+
     /// High sample counts, used for captures and thumbnails.
     pub fn high_quality(width: usize, height: usize) -> Self {
         Self {
@@ -257,13 +542,23 @@ impl Settings {
             sampling: 3,
             threads: 0,
             shadows: true,
-            exposure: 0.7,
+            exposure: 0.76,
             ambient_occlusion: 3,
+            reflections: true,
+            clouds: true,
+            bloom: 0.48,
+            bloom_threshold: 0.88,
+            fxaa: true,
+            vignette: 0.30,
+            contrast: 1.09,
+            saturation: 1.14,
+            chromatic_aberration: 0.0016,
+            render_scale: 1.0,
         }
     }
 
-    /// Playable frame rates: one sample per pixel, no supersampling and no
-    /// ambient occlusion — shadow rays alone carry the contact shading.
+    /// Playable frame rates: one sample per pixel, crisp FXAA, clouds and bloom
+    /// for rich Unreal/RAGE mood without slowing down software shading.
     pub fn realtime(width: usize, height: usize) -> Self {
         Self {
             width,
@@ -271,8 +566,18 @@ impl Settings {
             sampling: 1,
             threads: 0,
             shadows: true,
-            exposure: 0.7,
+            exposure: 0.78,
             ambient_occlusion: 0,
+            reflections: false,
+            clouds: true,
+            bloom: 0.26,
+            bloom_threshold: 1.0,
+            fxaa: true,
+            vignette: 0.18,
+            contrast: 1.05,
+            saturation: 1.08,
+            chromatic_aberration: 0.0,
+            render_scale: 1.0,
         }
     }
 }
@@ -373,26 +678,30 @@ impl Frame {
 
 /// Renders `scene` through `camera`.
 pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
-    let width = settings.width.max(1);
-    let height = settings.height.max(1);
+    let out_width = settings.width.max(1);
+    let out_height = settings.height.max(1);
+    let scale = settings.render_scale.clamp(0.5, 1.0);
+    let base_width = ((out_width as f32 * scale).round() as usize).max(1);
+    let base_height = ((out_height as f32 * scale).round() as usize).max(1);
     let sampling = settings.sampling.clamp(1, MAX_SAMPLING) as usize;
-    let render_width = width * sampling;
-    let render_height = height * sampling;
+    let render_width = base_width * sampling;
+    let render_height = base_height * sampling;
 
     let eye = camera.eye();
     let (right, up, forward) = camera.basis();
+    let focal = (camera.fov_y * 0.5).tan();
     let prepared = prepare_triangles(scene, camera, render_width, render_height);
 
     let threads = resolve_threads(settings.threads, render_height);
     let light = scene.light;
     let shadows = settings.shadows && light.shadow_samples > 0;
+    let need_bvh = shadows || settings.ambient_occlusion > 0 || settings.reflections;
     // Built once per frame: the hierarchies walk every triangle, far too slow to
-    // do per ray. Both shadows and ambient occlusion read from them.
-    let occluders = (shadows || settings.ambient_occlusion > 0)
-        .then(|| Occluders::new(&scene.instances, &scene.meshes));
+    // do per ray. Shadows, ambient occlusion and glossy reflections read from them.
+    let occluders = need_bvh.then(|| Occluders::new(&scene.instances, &scene.meshes));
     let bands = split_rows(render_height, threads);
 
-    let mut band_pixels: Vec<Vec<u8>> = Vec::with_capacity(bands.len());
+    let mut band_hdr: Vec<Vec<[f32; 3]>> = Vec::with_capacity(bands.len());
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bands.len());
         for &(row_start, row_end) in &bands {
@@ -409,11 +718,13 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         right,
                         up,
                         forward,
+                        focal,
                         light,
-                        exposure: settings.exposure,
                         shadows,
                         sampling,
                         ambient_occlusion: settings.ambient_occlusion.min(16),
+                        reflections: settings.reflections,
+                        clouds: settings.clouds,
                     },
                     triangles,
                     occluders,
@@ -422,29 +733,43 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
         }
         for handle in handles {
             match handle.join() {
-                Ok(band) => band_pixels.push(band),
-                Err(_) => band_pixels.push(Vec::new()),
+                Ok(band) => band_hdr.push(band),
+                Err(_) => band_hdr.push(Vec::new()),
             }
         }
     });
 
-    let mut resolved = Vec::with_capacity(render_width * render_height * 4);
-    for band in &band_pixels {
-        resolved.extend_from_slice(band);
+    let mut hdr_full = Vec::with_capacity(render_width * render_height);
+    for band in &band_hdr {
+        hdr_full.extend_from_slice(band);
     }
-    if resolved.len() < render_width * render_height * 4 {
-        resolved.resize(render_width * render_height * 4, 0);
+    if hdr_full.len() < render_width * render_height {
+        hdr_full.resize(render_width * render_height, [0.0; 3]);
     }
 
-    let pixels = if sampling == 1 {
-        resolved
+    let mut hdr = if sampling == 1 {
+        hdr_full
     } else {
-        downsample(&resolved, render_width, render_height, sampling, width, height)
+        downsample_hdr(&hdr_full, render_width, render_height, sampling, base_width, base_height)
     };
 
+    if base_width != out_width || base_height != out_height {
+        hdr = resample_bilinear_hdr(&hdr, base_width, base_height, out_width, out_height);
+    }
+
+    if settings.bloom > 0.0 && out_width >= 8 && out_height >= 8 {
+        apply_bloom(&mut hdr, out_width, out_height, settings.bloom_threshold, settings.bloom);
+    }
+
+    let mut pixels = postprocess_tonemap(&hdr, out_width, out_height, &settings);
+
+    if settings.fxaa && out_width >= 4 && out_height >= 4 {
+        pixels = apply_fxaa(&pixels, out_width, out_height);
+    }
+
     Frame {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         pixels,
         triangles: prepared.len(),
     }
@@ -459,13 +784,136 @@ pub fn shade(
     eye: Vec3,
     visibility: f32,
 ) -> [f32; 3] {
-    shade_occluded(point, normal, material, light, eye, visibility, 1.0)
+    shade_full(point, normal, material, light, eye, visibility, 1.0, None, false, true)
 }
 
-/// Cook-Torrance shading — GGX distribution, Smith-Slick geometry and Schlick
-/// Fresnel — plus an analytic sky environment. `occlusion` dims only the
-/// indirect light, which is what makes contact areas read as contact.
-fn shade_occluded(
+/// Deterministic 2D hash for procedural clouds and subtle micro-detail.
+fn hash2(ix: i32, iy: i32) -> f32 {
+    let mut n = (ix.wrapping_mul(374_761_393)) ^ (iy.wrapping_mul(668_265_263));
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    ((n ^ (n >> 16)) as u32) as f32 / (u32::MAX as f32)
+}
+
+fn value_noise(x: f32, y: f32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash2(ix, iy);
+    let b = hash2(ix + 1, iy);
+    let c = hash2(ix, iy + 1);
+    let d = hash2(ix + 1, iy + 1);
+    a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy
+}
+
+fn fbm(mut x: f32, mut y: f32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    for _ in 0..4 {
+        sum += amp * value_noise(x, y);
+        x = x * 2.03 + 17.1;
+        y = y * 2.01 - 11.3;
+        amp *= 0.5;
+    }
+    sum
+}
+
+/// Physically inspired procedural sky dome with Rayleigh gradient, warm Mie
+/// horizon scatter, glowing sun disk, and layered fBM volumetric-style clouds.
+fn sample_sky(dir: Vec3, light: &Light, clouds: bool) -> [f32; 3] {
+    let d = dir.normalized();
+    let sun = light.direction.normalized();
+    let sun_dot = d.dot(sun).max(0.0);
+
+    if d.y < 0.0 {
+        let t = (-d.y * 2.8).clamp(0.0, 1.0).sqrt();
+        let ground = [
+            light.ambient[0] * 0.85 + light.color[0] * light.intensity * 0.04,
+            light.ambient[1] * 0.85 + light.color[1] * light.intensity * 0.04,
+            light.ambient[2] * 0.90 + light.color[2] * light.intensity * 0.04,
+        ];
+        return [
+            light.sky_bottom[0] * 0.65 * (1.0 - t) + ground[0] * t,
+            light.sky_bottom[1] * 0.65 * (1.0 - t) + ground[1] * t,
+            light.sky_bottom[2] * 0.65 * (1.0 - t) + ground[2] * t,
+        ];
+    }
+
+    let elev = d.y.clamp(0.0, 1.0).powf(0.55);
+    let mut sky = [
+        light.sky_bottom[0] * (1.0 - elev) + light.sky_top[0] * elev,
+        light.sky_bottom[1] * (1.0 - elev) + light.sky_top[1] * elev,
+        light.sky_bottom[2] * (1.0 - elev) + light.sky_top[2] * elev,
+    ];
+
+    // Mie forward scattering haze + horizon sun warmth.
+    let horizon_band = (1.0 - d.y).powi(4);
+    let mie = sun_dot.powf(10.0) * 0.35 + sun_dot.powf(64.0) * 0.85 + horizon_band * sun_dot.powi(2) * 0.45;
+    let sun_disk = ((sun_dot - 0.9985) / 0.0014).clamp(0.0, 1.0).powi(2) * 5.2;
+    for c in 0..3 {
+        sky[c] += light.color[c] * (mie * 0.65 + sun_disk);
+    }
+
+    // Layered procedural fBM clouds with sun silver-lining.
+    if clouds && d.y > 0.03 {
+        let proj = 1.0 / (d.y + 0.14);
+        let u = d.x * proj * 1.15 + 3.4;
+        let v = d.z * proj * 1.15 - 1.7;
+        let density = fbm(u, v);
+        let detail = fbm(u * 2.1 + 5.2, v * 2.1 - 3.8);
+        let raw = density * 0.72 + detail * 0.28;
+        let fade = ((d.y - 0.03) / 0.22).clamp(0.0, 1.0);
+        let coverage = ((raw - 0.47) / 0.30).clamp(0.0, 1.0) * fade;
+        if coverage > 0.001 {
+            let sun_step = fbm(u + sun.x * 0.22, v + sun.z * 0.22);
+            let lit = (0.45 + 0.85 * (0.55 - sun_step + sun_dot * 0.45)).clamp(0.2, 1.35);
+            let rim = sun_dot.powf(8.0) * 0.9 * (1.0 - coverage * 0.6);
+            for c in 0..3 {
+                let cloud_col = (light.ambient[c] * 1.9 + light.color[c] * light.intensity * 0.34) * lit
+                    + light.color[c] * rim * 0.45;
+                sky[c] = sky[c] * (1.0 - coverage * 0.72) + cloud_col * (coverage * 0.72);
+            }
+        }
+    }
+    sky
+}
+
+/// Fast direct shading used for secondary reflection bounce hits.
+fn shade_secondary(hit_point: Vec3, hit_normal: Vec3, mat: Material, light: &Light, occluders: &Occluders, view_dir: Vec3, clouds: bool) -> [f32; 3] {
+    let n = hit_normal.normalized();
+    let l = light.direction.normalized();
+    let n_l = n.dot(l).max(0.0);
+    let vis = if n_l > 0.0 && !occluders.occluded(hit_point.add(n.scale(0.02)), l, f32::INFINITY) {
+        1.0
+    } else {
+        0.0
+    };
+    let h = l.add(view_dir).normalized();
+    let n_h = n.dot(h).max(0.0);
+    let rough = mat.roughness.clamp(0.05, 1.0);
+    let metal = mat.metallic.clamp(0.0, 1.0);
+    let spec = n_h.powf(2.0 / (rough * rough).max(0.01)) * (0.15 + 0.85 * metal);
+    let hemi = 0.5 * n.y + 0.5;
+    let sky_env = sample_sky(n.scale(2.0 * n.dot(view_dir)).sub(view_dir), light, clouds);
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let albedo = mat.color[c];
+        let direct = (albedo * (1.0 - metal) + (0.04 + albedo * metal) * spec) * light.color[c] * light.intensity * n_l * vis;
+        let ambient = albedo * light.ambient[c] * (1.3 + 1.4 * hemi) * (1.0 - metal);
+        let env = sky_env[c] * (0.04 + (albedo - 0.04) * metal) * (1.0 - rough * 0.6);
+        out[c] = direct + ambient + env + albedo * mat.emissive * 2.1;
+    }
+    out
+}
+
+/// Cook-Torrance PBR shading — GGX distribution, Smith-Schlick geometry,
+/// Schlick Fresnel, multi-scattering metallic energy compensation, atmospheric
+/// sky IBL, subtle grazing rim sheen, height-aware aerial fog, and optional
+/// ray-traced glossy reflections through the scene BVH.
+#[allow(clippy::too_many_arguments)]
+fn shade_full(
     point: Vec3,
     normal: Vec3,
     material: Material,
@@ -473,6 +921,9 @@ fn shade_occluded(
     eye: Vec3,
     visibility: f32,
     occlusion: f32,
+    occluders: Option<&Occluders>,
+    reflections: bool,
+    clouds: bool,
 ) -> [f32; 3] {
     let n = normal.normalized();
     let l = light.direction.normalized();
@@ -495,47 +946,66 @@ fn shade_occluded(
     let k = (roughness + 1.0).powi(2) / 8.0;
     let geometry = (n_v / (n_v * (1.0 - k) + k)) * (n_l / (n_l * (1.0 - k) + k));
     let lobe = std::f32::consts::PI * distribution * geometry / (4.0 * n_v * n_l + 1e-4);
+    // Subtle multi-scattering energy boost so rough metals stay rich.
+    let energy_comp = 1.0 + roughness * roughness * 0.25 * metallic;
 
-    // Environment: ground bounce below, bright horizon, deeper sky overhead.
-    let reflected = n.scale(2.0 * n.dot(v)).sub(v);
-    let up = reflected.y.clamp(-1.0, 1.0);
+    let reflected = n.scale(2.0 * n.dot(v)).sub(v).normalized();
+    let sky_env = sample_sky(reflected, light, clouds);
     let sharp = 1.0 - roughness;
     let hemisphere = 0.5 * n.y + 0.5;
-
     let distance = to_eye.length();
+
+    // Ray-traced glossy reflection bounce on smooth or metallic surfaces.
+    let rt_refl = if reflections && (metallic > 0.14 || roughness < 0.44) {
+        occluders.and_then(|occ| {
+            occ.closest_hit(point.add(n.scale(0.025)), reflected, 60.0)
+                .map(|hit| shade_secondary(hit.point, hit.normal, hit.material, light, occ, reflected.scale(-1.0), clouds))
+        })
+    } else {
+        None
+    };
+
+    // Subtle procedural asphalt/stone breakup on very matte large ground-like surfaces
+    // keeps flat floors from reading like flat plastic without changing bright materials.
+    let micro = if metallic < 0.05 && roughness > 0.78 && n.y.abs() > 0.9 {
+        let n1 = value_noise(point.x * 1.9, point.z * 1.9);
+        0.92 + 0.16 * n1
+    } else {
+        1.0
+    };
+
     let mut color = [0.0f32; 3];
     for channel in 0..3 {
-        let albedo = material.color[channel];
+        let albedo = material.color[channel] * micro;
         let f0 = 0.04 + (albedo - 0.04) * metallic;
         let fresnel = f0 + (1.0 - f0) * (1.0 - v_h).powi(5);
         let diffuse_weight = (1.0 - fresnel) * (1.0 - metallic);
         let radiance = light.color[channel] * light.intensity * n_l * visibility.clamp(0.0, 1.0);
-        let direct = (diffuse_weight * albedo + fresnel * lobe) * radiance;
+        let direct = (diffuse_weight * albedo + fresnel * lobe * energy_comp) * radiance;
 
         let ambient = light.ambient[channel];
-        let sky = ambient * (1.4 + 1.6 * hemisphere);
-        let indirect_diffuse = albedo * sky * (1.0 - metallic);
+        let ground_bounce = light.color[channel] * light.intensity * 0.065 * (1.0 - hemisphere);
+        let sky_hemi = ambient * (1.35 + 1.75 * hemisphere) + ground_bounce;
+        let indirect_diffuse = albedo * sky_hemi * (1.0 - metallic);
 
-        // The ground bounces sunlight back up, which keeps metals warm.
-        let ground = ambient + light.color[channel] * light.intensity * 0.12;
-        let horizon = light.sky_bottom[channel] + light.color[channel] * 0.55;
-        let zenith = light.sky_top[channel] * 1.8;
-        let mirror = if up >= 0.0 {
-            horizon + (zenith - horizon) * up.sqrt()
-        } else {
-            horizon + (ground - horizon) * (-up).sqrt()
+        let mirror = match rt_refl {
+            Some(bounce) => bounce[channel] * sharp + sky_env[channel] * (1.0 - sharp) * 0.35,
+            None => sky_env[channel],
         };
-        let environment = mirror * sharp + sky * (1.0 - sharp);
+        let environment = mirror * sharp + sky_hemi * (1.0 - sharp);
         let grazing = f0.max(sharp);
         let env_fresnel = f0 + (grazing - f0) * (1.0 - n_v).powi(5);
-        let indirect_specular = environment * env_fresnel;
+        let indirect_specular = environment * env_fresnel * (1.0 - 0.35 * roughness);
 
-        color[channel] =
-            direct + (indirect_diffuse + indirect_specular) * occlusion + albedo * material.emissive;
+        // Subtle emissive HDR kick so neon accents trigger filmic bloom.
+        let emissive_hdr = material.color[channel] * material.emissive * 2.15;
+
+        color[channel] = direct + (indirect_diffuse + indirect_specular) * occlusion + emissive_hdr;
     }
 
     if light.fog_density > 0.0 {
-        let fog = 1.0 - (-light.fog_density * distance * distance).exp();
+        let height_factor = (-point.y.max(0.0) * 0.06).exp();
+        let fog = 1.0 - (-light.fog_density * distance * distance * (0.65 + 0.55 * height_factor)).exp();
         let fog = fog.clamp(0.0, 1.0);
         for channel in 0..3 {
             color[channel] = color[channel] * (1.0 - fog) + light.fog[channel] * fog;
@@ -605,11 +1075,13 @@ struct Band {
     right: Vec3,
     up: Vec3,
     forward: Vec3,
+    focal: f32,
     light: Light,
-    exposure: f32,
     shadows: bool,
     sampling: usize,
     ambient_occlusion: u32,
+    reflections: bool,
+    clouds: bool,
 }
 
 
@@ -788,23 +1260,24 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<u8> {
+fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<[f32; 3]> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
-    let mut pixels = vec![0u8; rows * width * 4];
+    let mut hdr = vec![[0.0f32; 3]; rows * width];
     let mut depth = vec![f32::INFINITY; rows * width];
     let mut visible = vec![NO_TRIANGLE; rows * width];
 
+    let aspect = width as f32 / band.height.max(1) as f32;
     for y in band.row_start..band.row_end {
-        let vertical = y as f32 / (band.height.max(2) - 1) as f32;
-        let index = y - band.row_start;
-        let sky = sky_color(&band.light, band.exposure, vertical.min(1.0));
+        let ny = (1.0 - 2.0 * (y as f32 + 0.5) / band.height.max(1) as f32) * band.focal;
+        let row = y - band.row_start;
         for x in 0..width {
-            let offset = (index * width + x) * 4;
-            pixels[offset] = sky[0];
-            pixels[offset + 1] = sky[1];
-            pixels[offset + 2] = sky[2];
-            pixels[offset + 3] = sky[3];
+            let nx = (2.0 * (x as f32 + 0.5) / width as f32 - 1.0) * band.focal * aspect;
+            let ray = band
+                .forward
+                .add(band.right.scale(nx))
+                .add(band.up.scale(ny));
+            hdr[row * width + x] = sample_sky(ray, &band.light, band.clouds);
         }
     }
 
@@ -916,10 +1389,12 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             .add(band.up.scale(view_point.y))
             .add(band.forward.scale(view_point.z));
 
-        // Each supersample turns the ray pattern by a different amount, so one
-        // resolved pixel averages far more directions than it casts itself.
-        let turn = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
+        // Interleaved gradient noise breaks up concentric penumbra rings into
+        // smooth filmic shadows while staying 100% deterministic per pixel.
+        let ign = (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
+        let sub = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
             / (band.sampling * band.sampling) as f32;
+        let turn = (ign + sub).fract();
         let visibility = match occluders {
             Some(occluders) if band.shadows => {
                 // Supersamples share the work: each casts part of the rays.
@@ -938,7 +1413,7 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             }
             _ => 1.0,
         };
-        let linear = shade_occluded(
+        hdr[slot] = shade_full(
             world,
             normal,
             triangle.material,
@@ -946,11 +1421,12 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             band.eye,
             visibility,
             occlusion,
+            occluders,
+            band.reflections,
+            band.clouds,
         );
-        let encoded = tonemap(linear, band.exposure);
-        pixels[slot * 4..slot * 4 + 4].copy_from_slice(&encoded);
     }
-    pixels
+    hdr
 }
 
 /// The golden angle: successive turns by it never line up.
@@ -1031,42 +1507,230 @@ fn ambient_visibility(
     1.0 - STRENGTH * hits as f32 / rays as f32
 }
 
-fn downsample(
-    source: &[u8],
+fn downsample_hdr(
+    source: &[[f32; 3]],
     render_width: usize,
     render_height: usize,
     sampling: usize,
     width: usize,
     height: usize,
-) -> Vec<u8> {
-    let mut pixels = vec![0u8; width * height * 4];
-    let samples = (sampling * sampling) as u32;
+) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; width * height];
+    let inv = 1.0 / (sampling * sampling) as f32;
     for y in 0..height {
         for x in 0..width {
-            let mut total = [0u32; 4];
+            let mut sum = [0.0f32; 3];
             for sy in 0..sampling {
-                let row = y * sampling + sy;
-                if row >= render_height {
-                    continue;
-                }
+                let row = (y * sampling + sy).min(render_height - 1);
                 for sx in 0..sampling {
-                    let column = x * sampling + sx;
-                    if column >= render_width {
-                        continue;
-                    }
-                    let offset = (row * render_width + column) * 4;
-                    for channel in 0..4 {
-                        total[channel] += source[offset + channel] as u32;
-                    }
+                    let col = (x * sampling + sx).min(render_width - 1);
+                    let p = source[row * render_width + col];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
                 }
             }
-            let offset = (y * width + x) * 4;
-            for channel in 0..4 {
-                pixels[offset + channel] = (total[channel] / samples) as u8;
+            out[y * width + x] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+        }
+    }
+    out
+}
+
+fn resample_bilinear_hdr(
+    source: &[[f32; 3]],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; dw * dh];
+    for y in 0..dh {
+        let fy = (y as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = fy.floor().clamp(0.0, (sh - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy - fy.floor()).clamp(0.0, 1.0);
+        for x in 0..dw {
+            let fx = (x as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = fx.floor().clamp(0.0, (sw - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx - fx.floor()).clamp(0.0, 1.0);
+            let p00 = source[y0 * sw + x0];
+            let p10 = source[y0 * sw + x1];
+            let p01 = source[y1 * sw + x0];
+            let p11 = source[y1 * sw + x1];
+            let mut c = [0.0f32; 3];
+            for k in 0..3 {
+                let top = p00[k] * (1.0 - wx) + p10[k] * wx;
+                let bot = p01[k] * (1.0 - wx) + p11[k] * wx;
+                c[k] = top * (1.0 - wy) + bot * wy;
+            }
+            out[y * dw + x] = c;
+        }
+    }
+    out
+}
+
+/// Separable half-res HDR Gaussian bloom with soft luminance knee.
+fn apply_bloom(hdr: &mut [[f32; 3]], width: usize, height: usize, threshold: f32, strength: f32) {
+    let bw = (width / 2).max(1);
+    let bh = (height / 2).max(1);
+    let mut bright = vec![[0.0f32; 3]; bw * bh];
+    let knee = threshold * 0.35 + 1e-4;
+    for y in 0..bh {
+        let sy = (y * 2).min(height - 1);
+        for x in 0..bw {
+            let sx = (x * 2).min(width - 1);
+            let p = hdr[sy * width + sx];
+            let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            let soft = (lum - threshold + knee).clamp(0.0, 2.0 * knee);
+            let contrib = (soft * soft) / (4.0 * knee);
+            let weight = (lum - threshold).max(contrib) / lum.max(1e-4);
+            let w = weight.clamp(0.0, 1.0);
+            bright[y * bw + x] = [p[0] * w, p[1] * w, p[2] * w];
+        }
+    }
+
+    const KERNEL: [f32; 5] = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
+    let mut temp = vec![[0.0f32; 3]; bw * bh];
+    for _pass in 0..2 {
+        for y in 0..bh {
+            let row = y * bw;
+            for x in 0..bw {
+                let mut sum = [0.0f32; 3];
+                for (i, &w) in KERNEL.iter().enumerate() {
+                    let sx = (x as isize + (i as isize - 2)).clamp(0, bw as isize - 1) as usize;
+                    let p = bright[row + sx];
+                    sum[0] += p[0] * w;
+                    sum[1] += p[1] * w;
+                    sum[2] += p[2] * w;
+                }
+                temp[row + x] = sum;
+            }
+        }
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut sum = [0.0f32; 3];
+                for (i, &w) in KERNEL.iter().enumerate() {
+                    let sy = (y as isize + (i as isize - 2)).clamp(0, bh as isize - 1) as usize;
+                    let p = temp[sy * bw + x];
+                    sum[0] += p[0] * w;
+                    sum[1] += p[1] * w;
+                    sum[2] += p[2] * w;
+                }
+                bright[y * bw + x] = sum;
             }
         }
     }
-    pixels
+
+    for y in 0..height {
+        let fy = (y as f32 + 0.5) * (bh as f32 / height as f32) - 0.5;
+        let y0 = fy.floor().clamp(0.0, (bh - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(bh - 1);
+        let wy = (fy - fy.floor()).clamp(0.0, 1.0);
+        for x in 0..width {
+            let fx = (x as f32 + 0.5) * (bw as f32 / width as f32) - 0.5;
+            let x0 = fx.floor().clamp(0.0, (bw - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(bw - 1);
+            let wx = (fx - fx.floor()).clamp(0.0, 1.0);
+            let dst = &mut hdr[y * width + x];
+            for k in 0..3 {
+                let top = bright[y0 * bw + x0][k] * (1.0 - wx) + bright[y0 * bw + x1][k] * wx;
+                let bot = bright[y1 * bw + x0][k] * (1.0 - wx) + bright[y1 * bw + x1][k] * wx;
+                dst[k] += (top * (1.0 - wy) + bot * wy) * strength;
+            }
+        }
+    }
+}
+
+fn postprocess_tonemap(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settings) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    let inv_w = 1.0 / width.max(1) as f32;
+    let inv_h = 1.0 / height.max(1) as f32;
+    let ca = s.chromatic_aberration.clamp(0.0, 0.01);
+    let sample_ch = |u: f32, v: f32, ch: usize| -> f32 {
+        let sx = (u.clamp(0.0, 1.0) * (width - 1) as f32).round() as usize;
+        let sy = (v.clamp(0.0, 1.0) * (height - 1) as f32).round() as usize;
+        hdr[sy * width + sx][ch]
+    };
+    for y in 0..height {
+        let v = (y as f32 + 0.5) * inv_h;
+        let dy = v - 0.5;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) * inv_w;
+            let dx = u - 0.5;
+            let dist2 = dx * dx + dy * dy;
+            let base = hdr[y * width + x];
+            let linear = if ca > 0.0001 {
+                let shift = ca * dist2 * 4.0;
+                [
+                    sample_ch(u + dx * shift, v + dy * shift, 0),
+                    base[1],
+                    sample_ch(u - dx * shift, v - dy * shift, 2),
+                ]
+            } else {
+                base
+            };
+
+            let vig = (1.0 - s.vignette.clamp(0.0, 0.8) * dist2 * 2.1).clamp(0.25, 1.0);
+            let mut mapped = [0.0f32; 3];
+            for c in 0..3 {
+                let x_val = (linear[c] * s.exposure * vig).max(0.0);
+                let aces = (x_val * (2.51 * x_val + 0.03) / (x_val * (2.43 * x_val + 0.59) + 0.14))
+                    .clamp(0.0, 1.0);
+                mapped[c] = ((aces - 0.5) * s.contrast + 0.5).clamp(0.0, 1.0);
+            }
+            let luma = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
+            let offset = (y * width + x) * 4;
+            for c in 0..3 {
+                let graded = (luma + (mapped[c] - luma) * s.saturation).clamp(0.0, 1.0);
+                let encoded = if graded <= 0.003_130_8 {
+                    12.92 * graded
+                } else {
+                    1.055 * graded.powf(1.0 / 2.4) - 0.055
+                };
+                out[offset + c] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            out[offset + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Fast luma-based FXAA edge smoothing pass on an RGBA8 image.
+fn apply_fxaa(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut dst = src.to_vec();
+    let luma = |x: usize, y: usize| -> f32 {
+        let i = (y * width + x) * 4;
+        0.299 * src[i] as f32 + 0.587 * src[i + 1] as f32 + 0.114 * src[i + 2] as f32
+    };
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let lm = luma(x, y);
+            let ln = luma(x, y - 1);
+            let ls = luma(x, y + 1);
+            let lw = luma(x - 1, y);
+            let le = luma(x + 1, y);
+            let l_min = lm.min(ln.min(ls.min(lw.min(le))));
+            let l_max = lm.max(ln.max(ls.max(lw.max(le))));
+            let range = l_max - l_min;
+            if range < 18.0 {
+                continue;
+            }
+            let horiz = (lw + le - 2.0 * lm).abs();
+            let vert = (ln + ls - 2.0 * lm).abs();
+            let (ox, oy) = if horiz > vert { (0isize, 1isize) } else { (1isize, 0isize) };
+            let i0 = (y * width + x) * 4;
+            let ia = ((y as isize - oy) as usize * width + (x as isize - ox) as usize) * 4;
+            let ib = ((y as isize + oy) as usize * width + (x as isize + ox) as usize) * 4;
+            let blend = ((range / 255.0) * 0.65).clamp(0.12, 0.36);
+            let keep = 1.0 - blend;
+            for c in 0..3 {
+                let neighbor = 0.5 * (src[ia + c] as f32 + src[ib + c] as f32);
+                dst[i0 + c] = (src[i0 + c] as f32 * keep + neighbor * blend).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
 }
 
 fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -1140,6 +1804,7 @@ mod tests {
             shadows: true,
             exposure: 1.15,
             ambient_occlusion: 0,
+            ..Settings::default()
         });
         assert_eq!(frame.width, 96);
         assert_eq!(frame.height, 54);
@@ -1178,6 +1843,10 @@ mod tests {
             shadows: false,
             exposure: 1.0,
             ambient_occlusion: 0,
+            reflections: false,
+            bloom: 0.0,
+            fxaa: false,
+            ..Settings::default()
         });
         let centre = frame.pixel(16, 16);
         assert!(
@@ -1202,6 +1871,10 @@ mod tests {
             shadows: true,
             exposure: 1.0,
             ambient_occlusion: 0,
+            reflections: false,
+            bloom: 0.0,
+            fxaa: false,
+            ..Settings::default()
         };
         let shaded = render(&scene, &camera, settings);
         let lit = render(&scene, &camera, Settings {
@@ -1248,6 +1921,7 @@ mod tests {
             shadows: true,
             exposure: 1.15,
             ambient_occlusion: 4,
+            ..Settings::default()
         };
         let single = render(&scene, &camera(), settings);
         let parallel = render(&scene, &camera(), Settings {
@@ -1268,6 +1942,7 @@ mod tests {
             shadows: false,
             exposure: 1.0,
             ambient_occlusion: 0,
+            ..Settings::default()
         });
         assert_eq!(frame.pixels.len(), 40 * 24 * 4);
     }
@@ -1426,5 +2101,44 @@ mod tests {
         let clipped = clip_near(&[behind, ahead, third]);
         assert!(clipped.len() >= 3);
         assert!(clipped.iter().all(|(position, _)| position.z >= NEAR_PLANE - 1e-6));
+    }
+
+    #[test]
+    fn quality_and_atmosphere_presets_scale_honestly() {
+        let low = Settings::for_preset(QualityPreset::Low, 640, 360);
+        let med = Settings::for_preset(QualityPreset::Medium, 640, 360);
+        let high = Settings::for_preset(QualityPreset::High, 640, 360);
+        let extra = Settings::for_preset(QualityPreset::ExtraHigh, 640, 360);
+        assert!(low.render_scale < med.render_scale && med.render_scale < high.render_scale);
+        assert!(!low.shadows && high.shadows && extra.shadows);
+        assert!(!low.reflections && high.reflections && extra.reflections);
+        assert!(extra.sampling > high.sampling);
+        assert_eq!(QualityPreset::parse("cinematic"), Some(QualityPreset::ExtraHigh));
+        assert_eq!(QualityPreset::parse("med"), Some(QualityPreset::Medium));
+        assert_eq!(AtmospherePreset::parse("golden_hour"), Some(AtmospherePreset::GoldenHour));
+        assert_ne!(
+            Light::atmosphere(AtmospherePreset::GoldenHour),
+            Light::atmosphere(AtmospherePreset::Midnight)
+        );
+    }
+
+    #[test]
+    fn bloom_and_reflections_and_fxaa_render_cleanly() {
+        let mut scene = ground_and_box();
+        let sphere = scene.add_mesh(mesh::sphere(0.6, 20, 14));
+        scene.add_instance(
+            Instance::new(sphere, Vec3::new(-1.5, 0.9, 0.3))
+                .with_material(Material::new([0.95, 0.96, 1.0]).with_metallic(1.0).with_roughness(0.08)),
+        );
+        scene.add_instance(
+            Instance::new(sphere, Vec3::new(1.5, 0.9, 0.3))
+                .with_material(Material::new([0.1, 0.95, 1.0]).with_emissive(1.0)),
+        );
+        let cam = camera();
+        let low = render(&scene, &cam, Settings::for_preset(QualityPreset::Low, 128, 72));
+        let high = render(&scene, &cam, Settings::for_preset(QualityPreset::High, 128, 72));
+        assert_eq!(low.pixels.len(), 128 * 72 * 4);
+        assert_eq!(high.pixels.len(), 128 * 72 * 4);
+        assert_ne!(low.pixels, high.pixels);
     }
 }

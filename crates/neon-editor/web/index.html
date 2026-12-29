@@ -3,36 +3,90 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>NEON IDE</title>
+  <title>NEON Studio</title>
   <link rel="stylesheet" href="style.css">
+  <script defer src="viewport_gl.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
   <header>
-    <strong>NEON</strong><span id="project"></span>
-    <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build game</button>
-    <button data-action="play" id="play" class="primary" title="Play or pause (F5)">▶ Play</button>
-    <button data-action="build" title="Build the engine (Ctrl+B)">Engine</button><button data-action="test">Test</button>
-    <button id="quality" title="Switch PNG render quality">Extra High</button>
-    <button data-action="render">Render PNG</button>
-    <button data-action="print" title="Print current document or viewport (Ctrl+P)">Print</button>
-    <button data-action="palette" title="Command palette (Ctrl+Shift+P)">⌘</button>
-    <button data-action="theme" title="Switch theme">◐</button>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.14"/>
+        <path d="M8 16V8L16 16V8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <strong>NEON</strong>
+    </div>
+    <span id="project" class="pill"></span>
+    <div class="toolbar-group">
+      <button data-action="newGame" class="accent-outline" title="Scaffold a complete playable game inside the IDE">＋ New Game</button>
+      <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build</button>
+      <button data-action="play" id="play" class="play-btn" title="Play or pause (F5)">▶ Play</button>
+    </div>
+    <div class="toolbar-group">
+      <button data-action="build" title="Build C++ engine (Ctrl+B)">Engine</button>
+      <button data-action="test" title="Run engine tests (Ctrl+T)">Test</button>
+    </div>
+    <div class="toolbar-group">
+      <select id="qualitySelect" aria-label="Graphics quality preset" title="Scalable graphics quality (works on any GPU)">
+        <option value="low">Low</option>
+        <option value="medium">Medium</option>
+        <option value="high" selected>High</option>
+        <option value="very_high">Very High</option>
+        <option value="extra_high">Extra High</option>
+      </select>
+      <button id="quality" hidden title="Switch PNG render quality">Extra High</button>
+      <select id="atmosphereSelect" aria-label="Time of day atmosphere" title="Time-of-day atmospheric lighting">
+        <option value="golden_hour" selected>Golden Hour</option>
+        <option value="high_noon">High Noon</option>
+        <option value="cyber_dusk">Cyber Dusk</option>
+        <option value="midnight">Midnight</option>
+      </select>
+      <button data-action="render" title="Render PNG (Ctrl+Shift+R)">Render PNG</button>
+    </div>
+    <div class="toolbar-end">
+      <button data-action="print" title="Print current document or viewport (Ctrl+P)">Print</button>
+      <button data-action="palette" title="Command palette (Ctrl+Shift+P)">⌘</button>
+      <button data-action="theme" title="Switch dark / light theme">◐</button>
+    </div>
   </header>
   <main>
-    <div id="activity" aria-label="Activity bar"><button data-pane="code" title="Explorer">▤</button><button data-pane="scene" title="Viewport">◇</button><button data-pane="studio" title="Studio">◈</button><button data-pane="mcp" title="MCP">⚙</button></div>
-    <aside>
-      <h2>Explorer <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
-      <button id="starter" data-action="gameCode">Create game code</button>
-      <input id="filter" type="search" placeholder="Find files" aria-label="Find files">
+    <div id="activity" aria-label="Activity bar">
+      <button data-pane="code" title="Code Explorer (Ctrl+1)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 6L3 12l5 6M16 6l5 6-5 6M14 4l-4 16"/></svg>
+        <span>Code</span>
+      </button>
+      <button data-pane="scene" title="3D Scene Viewport (Ctrl+2)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        <span>Scene</span>
+      </button>
+      <button data-pane="studio" title="Studio Modeler &amp; Play (Ctrl+3)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.3 6.7 19l1-5.8-4.2-4.1 5.9-.8L12 3z"/></svg>
+        <span>Studio</span>
+      </button>
+      <button data-action="levelBuilder" id="levelBtn" title="Game &amp; Level Builder">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 17.5h7M17.5 14v7"/></svg>
+        <span>Level</span>
+      </button>
+      <button data-pane="mcp" title="MCP AI Tools (Ctrl+4)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+        <span>MCP</span>
+      </button>
+    </div>
+    <aside id="explorer">
+      <h2>Content Browser <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
+      <button id="starter" data-action="gameCode">＋ Create Game Code</button>
+      <input id="filter" type="search" placeholder="Search assets &amp; source…" aria-label="Find files">
       <nav id="files"></nav>
     </aside>
-    <section>
+    <section id="workspace">
       <nav id="tabs"></nav>
       <nav id="panes">
-        <button data-pane="code">Code</button><button data-pane="scene">Viewport</button>
-        <button data-pane="studio">Studio</button><button data-pane="mcp">MCP</button>
-        <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save image…</button>
+        <button data-pane="code">Code</button>
+        <button data-pane="scene">Viewport</button>
+        <button data-pane="studio">Studio</button>
+        <button data-pane="mcp">MCP</button>
+        <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save PNG…</button>
         <button data-action="save" id="save">Save</button>
       </nav>
       <article id="code">
@@ -48,46 +102,81 @@
       </article>
       <article id="scene" hidden>
         <canvas id="view"></canvas>
-        <div class="overlay"><button data-action="frame">Frame all</button> Orbit · Shift + drag to pan · Scroll to zoom</div>
+        <div class="vp-top">
+          <button data-action="frame" title="Frame all entities (F)">Frame All</button>
+          <button id="vpMode" title="Toggle Lit / Wireframe">Lit</button>
+          <button id="vpGrid" class="active" title="Toggle grid">Grid</button>
+          <button id="vpClouds" class="active" title="Toggle procedural sky clouds">Clouds</button>
+          <span id="gpuBadge" class="vp-badge">Auto GPU</span>
+        </div>
+        <div class="overlay vp-hint">LMB Drag Orbit · Shift+Drag Pan · Scroll Zoom · WASD Fly · Click Select</div>
       </article>
       <article id="studio" hidden>
         <canvas id="preview" width="640" height="360"></canvas>
+        <div class="vp-top studio-bar">
+          <span id="studioBadge" class="vp-badge">High · Golden Hour</span>
+          <button data-action="capture" title="Capture 1280×720 PNG to dist/studio-preview.png">Capture 720p</button>
+          <button data-action="export" title="Export OBJ + MTL for the engine">Export OBJ</button>
+        </div>
+        <div class="overlay vp-hud" id="studioHud"></div>
         <div class="overlay" id="debug" hidden>
-          <button data-action="play">Play / Pause</button>
-          <button id="step" data-action="step" title="Pause then advance one frame">Step F10</button>
-          <button data-action="restart">Restart</button>
-          <button data-action="end">Stop</button>
-          <span>WASD move · Space jump</span>
+          <div class="debug-actions">
+            <button data-action="play">Play / Pause</button>
+            <button id="step" data-action="step" title="Pause then advance one frame">Step F10</button>
+            <button data-action="restart">Restart</button>
+            <button data-action="end">Stop</button>
+            <span class="controls-hint">WASD move · Space jump · Esc stop</span>
+          </div>
           <div id="telemetry"></div>
         </div>
       </article>
       <article id="mcp" hidden>
-        <h2>Tool arguments</h2><select id="tool"></select>
+        <h2>MCP Automation Tools</h2>
+        <select id="tool"></select>
         <textarea id="args" spellcheck="false" aria-label="Tool arguments">{}</textarea>
-        <button id="execute" class="primary">Run tool</button><pre id="output"></pre>
+        <button id="execute" class="primary">Run Tool</button>
+        <pre id="output"></pre>
       </article>
       <div id="problems" hidden>
         <h2>Problems <button data-action="problems">Hide</button></h2>
         <nav id="diagnostics"></nav>
       </div>
       <div id="console" hidden>
-        <h2>Console <button data-action="stop">Stop</button><button data-action="console">Hide</button></h2>
+        <h2>Output Log <button data-action="stop">Stop</button><button data-action="console">Hide</button></h2>
         <pre id="log"></pre>
       </div>
     </section>
-    <aside id="inspector"></aside>
+    <aside id="inspector" aria-label="Details inspector"></aside>
   </main>
-  <footer><button data-action="problems" id="problemCount">Problems</button><button data-action="console">Console</button><span id="status" role="status"></span><span id="cursor"></span><span id="engine"></span></footer>
-  <div id="viewportMenu" role="menu" hidden><button role="menuitem" data-action="saveImage">Save image as…</button><button role="menuitem" data-action="copyImage">Copy image</button><button role="menuitem" data-action="print">Print viewport…</button></div>
-  <div id="printArea" aria-hidden="true"><h1 id="printTitle"></h1><pre id="printText"></pre><img id="printImage" alt="Viewport capture"></div>
+  <footer>
+    <button data-action="problems" id="problemCount">Problems</button>
+    <button data-action="console">Output</button>
+    <span id="status" role="status"></span>
+    <span id="gpuStatus" class="foot-badge"></span>
+    <span id="cursor"></span>
+    <span id="engine"></span>
+  </footer>
+  <div id="viewportMenu" role="menu" hidden>
+    <button role="menuitem" data-action="saveImage">Save image as…</button>
+    <button role="menuitem" data-action="copyImage">Copy image</button>
+    <button role="menuitem" data-action="print">Print viewport…</button>
+  </div>
+  <div id="printArea" aria-hidden="true">
+    <h1 id="printTitle"></h1>
+    <pre id="printText"></pre>
+    <img id="printImage" alt="Viewport capture">
+  </div>
   <dialog id="sourceDialog">
     <form id="sourceForm">
-      <h2>New source file</h2>
+      <h2>New C / C++ Source File</h2>
       <input id="sourceName" placeholder="player.cpp" aria-label="Source filename" required pattern="[a-zA-Z0-9_]+\.(cpp|c|h|hpp)">
       <button type="button" id="cancelSource">Cancel</button>
       <button class="primary">Create</button>
     </form>
   </dialog>
-  <dialog id="palette"><input id="query" placeholder="Search commands" aria-label="Search commands"><nav id="commands"></nav></dialog>
+  <dialog id="palette">
+    <input id="query" placeholder="Search commands…" aria-label="Search commands">
+    <nav id="commands"></nav>
+  </dialog>
 </body>
 </html>

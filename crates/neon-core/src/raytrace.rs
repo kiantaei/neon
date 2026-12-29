@@ -11,7 +11,7 @@
 //! scene and camera always produce the same image on every worker count.
 
 use crate::mesh::Mesh;
-use crate::render::Instance;
+use crate::render::{Instance, Material};
 use crate::viewport::Vec3;
 
 /// Triangles per leaf before the hierarchy splits.
@@ -130,6 +130,41 @@ impl Tree {
         }
         false
     }
+
+    /// Visits every item whose box the ray enters closer than `*t_max`, letting
+    /// `test` shrink `*t_max` as nearer hits are found.
+    fn visit(&self, ray: &Ray, t_max: &mut f32, mut test: impl FnMut(usize, &mut f32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let index = stack[top] as usize;
+            let node = &self.nodes[index];
+            if !node.bounds.hit(ray, *t_max) {
+                continue;
+            }
+            if node.count > 0 {
+                let first = node.offset as usize;
+                for &item in &self.order[first..first + node.count as usize] {
+                    test(item as usize, t_max);
+                }
+            } else {
+                stack[top] = node.offset;
+                stack[top + 1] = index as u32 + 1;
+                top += 2;
+            }
+        }
+    }
+}
+
+/// Closest intersection returned by [`Occluders::closest_hit`].
+pub(crate) struct Hit {
+    pub(crate) point: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) material: Material,
 }
 
 fn split(boxes: &[Aabb], order: &mut [u32], first: usize, nodes: &mut Vec<Node>) {
@@ -176,6 +211,8 @@ fn split(boxes: &[Aabb], order: &mut [u32], first: usize, nodes: &mut Vec<Node>)
 struct MeshTree {
     /// Each triangle as a corner and two edges, in object space.
     triangles: Vec<(Vec3, Vec3, Vec3)>,
+    /// Corresponding vertex normals for smooth interpolated reflection normals.
+    normals: Vec<(Vec3, Vec3, Vec3)>,
     tree: Tree,
     bounds: Aabb,
 }
@@ -183,24 +220,28 @@ struct MeshTree {
 impl MeshTree {
     fn build(mesh: &Mesh) -> Self {
         let mut triangles = Vec::new();
+        let mut normals = Vec::new();
         let mut boxes = Vec::new();
         let mut bounds = Aabb::EMPTY;
         for face in mesh.indices.chunks_exact(3) {
-            let corner = |i: usize| mesh.vertices.get(face[i] as usize).map(|v| v.position);
-            let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else {
+            let corner = |i: usize| mesh.vertices.get(face[i] as usize);
+            let (Some(va), Some(vb), Some(vc)) = (corner(0), corner(1), corner(2)) else {
                 continue;
             };
+            let (a, b, c) = (va.position, vb.position, vc.position);
             let mut one = Aabb::EMPTY;
             for p in [a, b, c] {
                 one.include(p);
                 bounds.include(p);
             }
             triangles.push((a, b.sub(a), c.sub(a)));
+            normals.push((va.normal, vb.normal, vc.normal));
             boxes.push(one);
         }
         Self {
             tree: Tree::build(&boxes),
             triangles,
+            normals,
             bounds,
         }
     }
@@ -229,13 +270,47 @@ impl MeshTree {
             t > 1e-4 && t < t_max
         })
     }
+
+    fn closest_hit(&self, ray: &Ray, t_max: &mut f32) -> Option<(f32, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        self.tree.visit(ray, t_max, |i, limit| {
+            let (a, e1, e2) = self.triangles[i];
+            let p = ray.direction.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-12 {
+                return;
+            }
+            let inv = 1.0 / det;
+            let s = ray.origin.sub(a);
+            let u = s.dot(p) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                return;
+            }
+            let q = s.cross(e1);
+            let v = ray.direction.dot(q) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                return;
+            }
+            let t = e2.dot(q) * inv;
+            if t > 1e-4 && t < *limit {
+                *limit = t;
+                let w = 1.0 - u - v;
+                let (na, nb, nc) = self.normals[i];
+                let n = na.scale(w).add(nb.scale(u)).add(nc.scale(v)).normalized();
+                best = Some((t, n));
+            }
+        });
+        best
+    }
 }
 
 struct Placed {
     mesh: usize,
     position: Vec3,
+    rotation: [f32; 4],
     inverse_rotation: [f32; 4],
     inverse_scale: Vec3,
+    material: Material,
 }
 
 /// Everything in a scene that can block light, built once per frame.
@@ -272,8 +347,10 @@ impl Occluders {
             placed.push(Placed {
                 mesh: instance.mesh,
                 position: instance.position,
+                rotation: q,
                 inverse_rotation: [-q[0], -q[1], -q[2], q[3]],
                 inverse_scale: Vec3::new(1.0 / safe(s.x), 1.0 / safe(s.y), 1.0 / safe(s.z)),
+                material: instance.material,
             });
             boxes.push(world);
         }
@@ -302,5 +379,41 @@ impl Occluders {
             let ray = Ray::new(local(origin.sub(p.position)), local(direction));
             self.meshes[p.mesh].occluded(&ray, t_max)
         })
+    }
+
+    /// Finds the nearest surface hit along a unit ray, used for glossy
+    /// ray-traced reflections and secondary bounces.
+    pub(crate) fn closest_hit(&self, origin: Vec3, direction: Vec3, mut t_max: f32) -> Option<Hit> {
+        let ray = Ray::new(origin, direction);
+        let mut best: Option<Hit> = None;
+        self.tree.visit(&ray, &mut t_max, |i, limit| {
+            let p = &self.placed[i];
+            let local = |v: Vec3| {
+                let r = v.rotate(p.inverse_rotation);
+                Vec3::new(
+                    r.x * p.inverse_scale.x,
+                    r.y * p.inverse_scale.y,
+                    r.z * p.inverse_scale.z,
+                )
+            };
+            let local_ray = Ray::new(local(origin.sub(p.position)), local(direction));
+            if let Some((t, local_n)) = self.meshes[p.mesh].closest_hit(&local_ray, limit) {
+                let scaled_n = Vec3::new(
+                    local_n.x * p.inverse_scale.x,
+                    local_n.y * p.inverse_scale.y,
+                    local_n.z * p.inverse_scale.z,
+                );
+                let mut normal = scaled_n.rotate(p.rotation).normalized();
+                if normal.dot(direction) > 0.0 {
+                    normal = normal.scale(-1.0);
+                }
+                best = Some(Hit {
+                    point: origin.add(direction.scale(t)),
+                    normal,
+                    material: p.material,
+                });
+            }
+        });
+        best
     }
 }

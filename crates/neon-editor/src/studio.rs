@@ -18,7 +18,7 @@ use neon_core::debug::{self, DebugLog, Level, Stream};
 use neon_core::game::{self, Input, ModelViewport, Runtime, Status};
 use neon_core::mesh::PrimitiveKind;
 use neon_core::model::ModelDocument;
-use neon_core::render::Settings;
+use neon_core::render::{AtmospherePreset, Light, QualityPreset, Settings};
 use neon_core::viewport::{Camera, Vec3};
 use neon_core::Project;
 
@@ -71,6 +71,19 @@ pub struct Studio {
     controls: Option<Input>,
     pub script_error: Option<String>,
     pub time_scale: f32,
+    pub quality: QualityPreset,
+    pub atmosphere: AtmospherePreset,
+    pub light: Light,
+    pub exposure: f32,
+    pub bloom: f32,
+    pub vignette: f32,
+    pub clouds: bool,
+    pub reflections: bool,
+    pub fxaa: bool,
+    pub sun_elevation: f32,
+    pub sun_azimuth: f32,
+    pub last_render_ms: f32,
+    pub last_triangles: usize,
     last_tick: Instant,
 }
 
@@ -97,6 +110,19 @@ impl Studio {
             controls: None,
             script_error: None,
             time_scale: 1.0,
+            quality: QualityPreset::High,
+            atmosphere: AtmospherePreset::GoldenHour,
+            light: Light::atmosphere(AtmospherePreset::GoldenHour),
+            exposure: 0.78,
+            bloom: 0.36,
+            vignette: 0.24,
+            clouds: true,
+            reflections: true,
+            fxaa: true,
+            sun_elevation: 25.0,
+            sun_azimuth: -38.0,
+            last_render_ms: 0.0,
+            last_triangles: 0,
             last_tick: Instant::now(),
         };
         match find_model(&root) {
@@ -349,6 +375,96 @@ impl Studio {
         }
     }
 
+    /// Updates a numeric property on the selected node.
+    pub fn set_node_prop(&mut self, field: &str, axis: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let Some(node) = self.model.node_mut(self.selected) else {
+            return;
+        };
+        match field {
+            "position" if axis < 3 => node.position[axis] = value.clamp(-500.0, 500.0),
+            "scale" if axis < 3 => node.scale[axis] = value.clamp(0.05, 64.0),
+            "color" if axis < 3 => node.color[axis] = value.clamp(0.0, 1.0),
+            "roughness" => node.roughness = value.clamp(0.02, 1.0),
+            "metallic" => node.metallic = value.clamp(0.0, 1.0),
+            "visible" => node.visible = value > 0.5,
+            "detail" => node.detail = (value.round() as i32).clamp(3, 64) as u32,
+            _ => return,
+        }
+        self.refresh_status();
+    }
+
+    /// Switches the active quality preset and syncs the post-processing knobs.
+    pub fn set_quality(&mut self, preset: QualityPreset) {
+        self.quality = preset;
+        let s = Settings::for_preset(preset, 640, 360);
+        self.exposure = s.exposure;
+        self.bloom = s.bloom;
+        self.vignette = s.vignette;
+        self.clouds = s.clouds;
+        self.reflections = s.reflections;
+        self.fxaa = s.fxaa;
+        self.note(Stream::Ide, format!("graphics: preset set to {}", preset.label()));
+    }
+
+    /// Switches the time-of-day atmospheric lighting preset.
+    pub fn set_atmosphere(&mut self, preset: AtmospherePreset) {
+        self.atmosphere = preset;
+        self.light = Light::atmosphere(preset);
+        let dir = self.light.direction;
+        self.sun_elevation = dir.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(4.0, 88.0);
+        self.sun_azimuth = dir.x.atan2(dir.z).to_degrees();
+        self.note(Stream::Ide, format!("atmosphere: {}", preset.label()));
+    }
+
+    /// Updates a lighting or post-processing knob live.
+    pub fn set_graphics_knob(&mut self, key: &str, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        match key {
+            "exposure" => self.exposure = value.clamp(0.2, 2.5),
+            "bloom" => self.bloom = value.clamp(0.0, 1.5),
+            "vignette" => self.vignette = value.clamp(0.0, 0.8),
+            "fog" => self.light.fog_density = value.clamp(0.0, 0.02),
+            "intensity" => self.light.intensity = value.clamp(0.1, 6.0),
+            "clouds" => self.clouds = value > 0.5,
+            "reflections" => self.reflections = value > 0.5,
+            "fxaa" => self.fxaa = value > 0.5,
+            "sun_elevation" => {
+                self.sun_elevation = value.clamp(4.0, 88.0);
+                self.light = self.light.with_sun_angles(self.sun_elevation, self.sun_azimuth);
+            }
+            "sun_azimuth" => {
+                self.sun_azimuth = value.clamp(-180.0, 180.0);
+                self.light = self.light.with_sun_angles(self.sun_elevation, self.sun_azimuth);
+            }
+            _ => {}
+        }
+    }
+
+    /// Builds [`Settings`] combining the active quality preset with live knobs.
+    pub fn build_settings(&self, width: usize, height: usize, realtime: bool) -> Settings {
+        let mut s = Settings::for_preset(self.quality, width, height);
+        s.exposure = self.exposure;
+        s.bloom = self.bloom;
+        s.vignette = self.vignette;
+        s.clouds = self.clouds;
+        s.reflections = self.reflections && (!realtime || matches!(self.quality, QualityPreset::High | QualityPreset::VeryHigh | QualityPreset::ExtraHigh));
+        s.fxaa = self.fxaa;
+        if realtime {
+            s.sampling = 1;
+            s.ambient_occlusion = s.ambient_occlusion.min(if self.playing { 0 } else { 2 });
+            if self.playing && matches!(self.quality, QualityPreset::VeryHigh | QualityPreset::ExtraHigh) {
+                s.render_scale = 0.85;
+                s.reflections = false;
+            }
+        }
+        s
+    }
+
     /// Duplicates the selected node.
     pub fn duplicate(&mut self) {
         if let Some(index) = self.model.duplicate(self.selected) {
@@ -409,15 +525,20 @@ impl Studio {
     }
 
     pub fn render_frame(&mut self, settings: Settings) -> neon_core::render::Frame {
-        if let (Some(game), Some(viewport)) = (&self.game, &mut self.viewport) {
-            return viewport.render(game, settings);
-        }
-        self.model.render_preview(settings)
+        let started = Instant::now();
+        let frame = if let (Some(game), Some(viewport)) = (&self.game, &mut self.viewport) {
+            viewport.render_lit(game, self.light, settings)
+        } else {
+            self.model.render_preview_lit(self.light, settings)
+        };
+        self.last_render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.last_triangles = frame.triangles;
+        frame
     }
 
     /// Renders a high-quality preview to `dist/studio-preview.png`.
     pub fn capture(&mut self) {
-        let settings = Settings::high_quality(1280, 720);
+        let settings = self.build_settings(1280, 720, false);
         let started = Instant::now();
         let frame = self.render_frame(settings);
         let path = self.root.join("dist").join("studio-preview.png");

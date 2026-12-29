@@ -543,9 +543,9 @@ impl Runtime {
                         block.half.z * 2.0,
                     ))
                     .with_material(
-                        Material::new([0.32, 0.36, 0.44])
-                            .with_roughness(0.55)
-                            .with_metallic(0.35),
+                        Material::new([0.14, 0.17, 0.24])
+                            .with_roughness(0.42)
+                            .with_metallic(0.48),
                     ),
             );
         }
@@ -634,10 +634,14 @@ impl ModelViewport {
         let tile = scene.add_mesh(mesh::plane(2.0));
         for x in -5..=5 {
             for z in -5..=5 {
-                let color = if (x + z) % 2 == 0 { [0.09, 0.15, 0.22] } else { [0.12, 0.19, 0.27] };
+                let color = if (x + z) % 2 == 0 { [0.09, 0.13, 0.19] } else { [0.13, 0.18, 0.25] };
                 scene.add_instance(
                     Instance::new(tile, Vec3::new(x as f32 * 2.0, 0.002, z as f32 * 2.0))
-                        .with_material(Material::new(color).with_roughness(0.9)),
+                        .with_material(
+                            Material::new(color)
+                                .with_roughness(if (x + z) % 2 == 0 { 0.36 } else { 0.62 })
+                                .with_metallic(if (x + z) % 2 == 0 { 0.25 } else { 0.08 }),
+                        ),
                 );
             }
         }
@@ -667,6 +671,18 @@ impl ModelViewport {
     }
 
     pub fn render(&mut self, game: &Runtime, settings: Settings) -> Frame {
+        let light = self.scene.light;
+        self.render_lit(game, light, settings)
+    }
+
+    /// Renders the live game session with an arbitrary atmospheric light rig.
+    pub fn render_lit(
+        &mut self,
+        game: &Runtime,
+        light: render::Light,
+        settings: Settings,
+    ) -> Frame {
+        self.scene.light = light;
         self.scene.instances.truncate(self.player_start + self.player_count);
         for instance in &mut self.scene.instances[self.player_start..] {
             instance.position = game.position;
@@ -959,6 +975,7 @@ mod tests {
                 shadows: true,
                 exposure: 1.1,
                 ambient_occlusion: 0,
+                ..Settings::default()
             },
         );
         assert_eq!(frame.pixels.len(), 64 * 40 * 4);

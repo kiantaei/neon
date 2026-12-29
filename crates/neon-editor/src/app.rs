@@ -4,7 +4,7 @@ use neon_core::{
     highlight::{Highlighter, Language},
     mesh::PrimitiveKind,
     process::Job,
-    render::Settings,
+    render::{AtmospherePreset, QualityPreset},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
@@ -82,6 +82,24 @@ fn project(state: Editor) -> String {
                 PrimitiveKind::ALL
                     .iter()
                     .map(|k| k.as_str().into())
+                    .collect(),
+            ),
+        ),
+        (
+            "presets",
+            Json::Array(
+                QualityPreset::ALL
+                    .iter()
+                    .map(|p| Json::obj([("id", p.as_str().into()), ("label", p.label().into())]))
+                    .collect(),
+            ),
+        ),
+        (
+            "atmospheres",
+            Json::Array(
+                AtmospherePreset::ALL
+                    .iter()
+                    .map(|a| Json::obj([("id", a.as_str().into()), ("label", a.label().into())]))
                     .collect(),
             ),
         ),
@@ -429,6 +447,108 @@ fn create_source(state: Editor, name: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+fn create_game_setup(state: Editor, name: String) -> Result<Vec<String>, String> {
+    let ws = state.lock().unwrap();
+    let root = ws.project.root();
+    let game_name = if name.trim().is_empty() {
+        ws.project.name().to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let mut created = Vec::new();
+    let config_path = root.join("game.neon.json");
+    if !config_path.exists() {
+        let config = neon_core::game::GameConfig::named(&game_name);
+        let mut doc = config.to_json();
+        doc.set("format", Json::from("neon.game"));
+        doc.set("version", Json::number(1.0));
+        doc.set("level", Json::from("level.neon.json"));
+        fs::write(&config_path, doc.to_pretty_string()).map_err(|e| e.to_string())?;
+        created.push("game.neon.json".to_string());
+    }
+    let level_path = root.join("level.neon.json");
+    if !level_path.exists() {
+        let starter_level = r#"{
+  "spawn": [0.0, 0.9, 6.0],
+  "blocks": [
+    { "center": [0.0, 0.6, 1.8], "size": [3.2, 1.2, 2.2] },
+    { "center": [0.0, 1.5, -2.0], "size": [3.0, 1.0, 2.4] },
+    { "center": [0.0, 2.4, -6.0], "size": [3.6, 1.0, 3.0] },
+    { "center": [-4.2, 0.8, 0.0], "size": [1.8, 1.6, 4.0] },
+    { "center": [4.2, 0.8, 0.0], "size": [1.8, 1.6, 4.0] }
+  ],
+  "pickups": [
+    [0.0, 1.7, 1.8],
+    [0.0, 2.5, -2.0],
+    [-4.2, 2.1, 0.0],
+    [4.2, 2.1, 0.0],
+    [0.0, 3.4, -6.0]
+  ]
+}
+"#;
+        fs::write(&level_path, starter_level).map_err(|e| e.to_string())?;
+        created.push("level.neon.json".to_string());
+    }
+    let model_path = root.join("assets/level.model.json");
+    if !model_path.exists() {
+        let model = neon_core::ModelDocument::starter(format!("{game_name} Hero"));
+        model.save(&model_path).map_err(|e| e.to_string())?;
+        created.push("assets/level.model.json".to_string());
+    }
+    let scene_path = root.join("assets/level.scene.json");
+    if !scene_path.exists() {
+        let mut scene = Scene::new(&game_name);
+        scene.add_entity("SpawnBeacon", Transform::from_position([0.0, 1.0, 6.0]));
+        scene.add_entity("Bridge", Transform::from_position([0.0, 0.6, 1.8]));
+        scene.add_entity("ArchMid", Transform::from_position([0.0, 1.5, -2.0]));
+        scene.add_entity("Summit", Transform::from_position([0.0, 2.4, -6.0]));
+        scene.add_entity("WestTower", Transform::from_position([-4.2, 0.8, 0.0]));
+        scene.add_entity("EastTower", Transform::from_position([4.2, 0.8, 0.0]));
+        scene.save_atomic(&scene_path).map_err(|e| e.to_string())?;
+        created.push("assets/level.scene.json".to_string());
+    }
+    if !root.join("src/neon_game.h").exists() {
+        let src_files = game_code::create(&ws.project, "")?;
+        created.extend(src_files);
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+fn set_graphics(state: Editor, kind: String, name: String, value: f32) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    let studio = &mut ws.studio;
+    match kind.as_str() {
+        "preset" => {
+            let preset = QualityPreset::parse(&name).ok_or("Unknown quality preset")?;
+            studio.set_quality(preset);
+        }
+        "atmosphere" => {
+            let mood = AtmospherePreset::parse(&name).ok_or("Unknown atmosphere preset")?;
+            studio.set_atmosphere(mood);
+        }
+        "knob" => studio.set_graphics_knob(&name, value),
+        _ => return Err("Unknown graphics setting".into()),
+    }
+    Ok(studio_state(studio))
+}
+
+#[tauri::command]
+fn edit_node(
+    state: Editor,
+    field: String,
+    axis: usize,
+    value: f32,
+) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    if ws.studio.game.is_some() {
+        return Err("Stop playback to edit the model".into());
+    }
+    ws.studio.set_node_prop(&field, axis, value);
+    Ok(studio_state(&ws.studio))
+}
+
+#[tauri::command]
 async fn build_game(state: Editor<'_>, play: bool) -> Result<String, String> {
     let project = {
         let mut ws = state.lock().unwrap();
@@ -509,9 +629,42 @@ fn studio_state(studio: &Studio) -> String {
         .iter()
         .map(|node| Json::from(node.name.clone()))
         .collect();
+    let active_node = studio.model.nodes.get(studio.selected).map(|n| {
+        Json::obj([
+            ("name", n.name.clone().into()),
+            ("primitive", n.kind.as_str().into()),
+            ("position", Json::Array(n.position.iter().map(|v| (*v).into()).collect())),
+            ("scale", Json::Array(n.scale.iter().map(|v| (*v).into()).collect())),
+            ("color", Json::Array(n.color.iter().map(|v| (*v).into()).collect())),
+            ("roughness", Json::number(n.roughness as f64)),
+            ("metallic", Json::number(n.metallic as f64)),
+            ("detail", Json::number(n.detail as f64)),
+            ("visible", Json::Bool(n.visible)),
+        ])
+    });
+    let graphics = Json::obj([
+        ("preset", studio.quality.as_str().into()),
+        ("preset_label", studio.quality.label().into()),
+        ("atmosphere", studio.atmosphere.as_str().into()),
+        ("atmosphere_label", studio.atmosphere.label().into()),
+        ("exposure", Json::number(studio.exposure as f64)),
+        ("bloom", Json::number(studio.bloom as f64)),
+        ("vignette", Json::number(studio.vignette as f64)),
+        ("fog", Json::number(studio.light.fog_density as f64)),
+        ("intensity", Json::number(studio.light.intensity as f64)),
+        ("sun_elevation", Json::number(studio.sun_elevation as f64)),
+        ("sun_azimuth", Json::number(studio.sun_azimuth as f64)),
+        ("clouds", Json::Bool(studio.clouds)),
+        ("reflections", Json::Bool(studio.reflections)),
+        ("fxaa", Json::Bool(studio.fxaa)),
+        ("last_render_ms", Json::number(studio.last_render_ms as f64)),
+        ("last_triangles", Json::number(studio.last_triangles as f64)),
+    ]);
     Json::obj([
         ("nodes", Json::Array(nodes)),
         ("selected", Json::number(studio.selected as f64)),
+        ("node", active_node.unwrap_or(Json::Null)),
+        ("graphics", graphics),
         ("status", studio.status.clone().into()),
         ("rate", Json::number(studio.time_scale as f64)),
         ("playing", Json::Bool(studio.is_playing())),
@@ -534,18 +687,21 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     let mut ws = state.lock().unwrap();
     let studio = &mut ws.studio;
     studio.advance();
-    let mut settings = Settings::realtime(640, 360);
-    settings.shadows = studio.game.is_none();
+    let settings = studio.build_settings(640, 360, true);
     let mut pixels = studio.render_frame(settings).pixels;
-    if let Some(game) = &studio.game {
+    let footer = if let Some(game) = &studio.game {
         let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
-        let debug = format!("{state}{} · tick {} · {}×\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
-            game.hud(), game.ticks, studio.time_scale,
+        let debug = format!("{state}{} · tick {} · {}× · {:.0} ms · {} tris\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",
+            game.hud(), game.ticks, studio.time_scale, studio.last_render_ms, studio.last_triangles,
             game.position.x, game.position.y, game.position.z,
             game.velocity.x, game.velocity.y, game.velocity.z,
             if game.on_ground { "grounded" } else { "airborne" });
-        pixels.extend_from_slice(studio.script_error.as_deref().unwrap_or(&debug).as_bytes());
-    }
+        studio.script_error.clone().unwrap_or(debug)
+    } else {
+        format!("{} · {} · {:.0} ms · {} tris",
+            studio.quality.label(), studio.atmosphere.label(), studio.last_render_ms, studio.last_triangles)
+    };
+    pixels.extend_from_slice(footer.as_bytes());
     Ok(tauri::ipc::Response::new(pixels))
 }
 
@@ -581,6 +737,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             mcp,
             studio,
             create_source,
+            create_game_setup,
+            set_graphics,
+            edit_node,
             build_game,
             select_model,
             create_model,

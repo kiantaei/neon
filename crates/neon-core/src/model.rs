@@ -630,9 +630,29 @@ impl ModelDocument {
 
     /// Renders a preview frame of the whole model.
     pub fn render_preview(&self, settings: render::Settings) -> render::Frame {
-        let scene = self.render_scene();
+        self.render_preview_lit(render::Light::default(), settings)
+    }
+
+    /// Renders a studio preview frame with the given atmospheric light rig and
+    /// a subtle reflective stage floor so shadows and reflections read cleanly.
+    pub fn render_preview_lit(
+        &self,
+        light: render::Light,
+        settings: render::Settings,
+    ) -> render::Frame {
+        let mut scene = self.render_scene();
+        scene.light = light;
         let mut camera = crate::viewport::Camera::default();
         if let Some((minimum, maximum)) = self.bounds() {
+            let floor_y = minimum.y - 0.004;
+            let floor = scene.add_mesh(crate::mesh::plane(140.0));
+            scene.add_instance(
+                Instance::new(floor, Vec3::new(0.0, floor_y, 0.0)).with_material(
+                    Material::new([0.075, 0.085, 0.115])
+                        .with_roughness(0.28)
+                        .with_metallic(0.38),
+                ),
+            );
             camera.frame(minimum, maximum);
         }
         render::render(&scene, &camera, settings)
