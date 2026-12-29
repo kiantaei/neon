@@ -26,8 +26,12 @@
 use std::io::{self, Write as _};
 use std::path::Path;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use crate::mesh::Mesh;
 use crate::raytrace::Occluders;
+use crate::texture::Texture;
 use crate::viewport::{Camera, Vec3};
 
 /// Near clip distance in view space.
@@ -48,6 +52,8 @@ pub struct Material {
     /// Self illumination. Values above `1` are HDR emitters: they stay above
     /// the bloom threshold and glare onto their neighbours.
     pub emissive: f32,
+    /// Index into [`Scene::textures`] of an image that multiplies `color`.
+    pub texture: Option<u32>,
 }
 
 impl Default for Material {
@@ -57,6 +63,7 @@ impl Default for Material {
             roughness: 0.42,
             metallic: 0.0,
             emissive: 0.0,
+            texture: None,
         }
     }
 }
@@ -181,6 +188,8 @@ impl Default for Light {
 pub struct Scene {
     /// Mesh pool.
     pub meshes: Vec<Mesh>,
+    /// Images that materials refer to by index.
+    pub textures: Vec<Arc<Texture>>,
     /// Placed instances.
     pub instances: Vec<Instance>,
     /// The scene light.
@@ -188,10 +197,20 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Adds an image, reusing the entry when it is already here.
+    pub fn add_texture(&mut self, texture: Arc<Texture>) -> u32 {
+        let found = self.textures.iter().position(|t| Arc::ptr_eq(t, &texture));
+        found.unwrap_or_else(|| {
+            self.textures.push(texture);
+            self.textures.len() - 1
+        }) as u32
+    }
+
     /// An empty scene with the default light.
     pub fn new() -> Self {
         Self {
             meshes: Vec::new(),
+            textures: Vec::new(),
             instances: Vec::new(),
             light: Light::default(),
         }
@@ -399,16 +418,14 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
     // do per ray. Both shadows and ambient occlusion read from them.
     let occluders = (shadows || settings.ambient_occlusion > 0)
         .then(|| Occluders::new(&scene.instances, &scene.meshes));
-    let bands = split_rows(render_height, threads);
-
-    let mut band_pixels: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bands.len());
-        for &(row_start, row_end) in &bands {
-            let triangles = &prepared;
-            let occluders = occluders.as_ref();
-            handles.push(scope.spawn(move || {
-                render_band(
+    // Sky rows are cheap and ground rows are not, so equal slices leave cores
+    // idle. Threads instead take the next short band as they finish.
+    let bands = split_rows(render_height, threads * 6);
+    let next = AtomicUsize::new(0);
+    let draw = || {
+        let mut done = Vec::new();
+        while let Some(&(row_start, row_end)) = bands.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let pixels = render_band(
                     Band {
                         width: render_width,
                         height: render_height,
@@ -423,21 +440,26 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         sampling,
                         ambient_occlusion: settings.ambient_occlusion.min(16),
                     },
-                    triangles,
-                    occluders,
-                )
-            }));
+                    &prepared,
+                    &scene.textures,
+                    occluders.as_ref(),
+            );
+            done.push((row_start, pixels));
         }
-        for handle in handles {
-            match handle.join() {
-                Ok(band) => band_pixels.push(band),
-                Err(_) => band_pixels.push(Vec::new()),
-            }
+        done
+    };
+    let mut band_pixels: Vec<(usize, Vec<f32>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads).map(|_| scope.spawn(&draw)).collect();
+        let mut all = draw();
+        for worker in workers {
+            all.extend(worker.join().unwrap_or_default());
         }
+        all
     });
+    band_pixels.sort_unstable_by_key(|band| band.0);
 
     let mut resolved = Vec::with_capacity(render_width * render_height * 3);
-    for band in &band_pixels {
+    for (_, band) in &band_pixels {
         resolved.extend_from_slice(band);
     }
     if resolved.len() < render_width * render_height * 3 {
@@ -576,12 +598,7 @@ pub fn tonemap(color: [f32; 3], exposure: f32) -> [u8; 4] {
         let d = 0.59;
         let e = 0.14;
         let mapped = (x * (a * x + b) / (x * (c * x + d) + e)).clamp(0.0, 1.0);
-        let encoded = if mapped <= 0.003_130_8 {
-            12.92 * mapped
-        } else {
-            1.055 * mapped.powf(1.0 / 2.4) - 0.055
-        };
-        out[channel] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+        out[channel] = encode_srgb(mapped);
     }
     out
 }
@@ -596,6 +613,26 @@ pub fn sky_linear(light: &Light, vertical: f32) -> [f32; 3] {
     ]
 }
 
+/// Linear values at which the rounded sRGB byte steps up by one.
+fn srgb_steps() -> &'static [f32; 255] {
+    static STEPS: std::sync::OnceLock<[f32; 255]> = std::sync::OnceLock::new();
+    STEPS.get_or_init(|| {
+        std::array::from_fn(|byte| {
+            let encoded = (byte as f64 + 0.5) / 255.0;
+            (if encoded <= 0.040_449_936 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            }) as f32
+        })
+    })
+}
+
+/// sRGB transfer function and rounding in one search, far cheaper than `powf`.
+fn encode_srgb(linear: f32) -> u8 {
+    srgb_steps().partition_point(|&step| step <= linear) as u8
+}
+
 /// The sky colour for a vertical position in `0..=1`, tone mapped and encoded.
 pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
     tonemap(sky_linear(light, vertical), exposure)
@@ -604,18 +641,25 @@ pub fn sky_color(light: &Light, exposure: f32, vertical: f32) -> [u8; 4] {
 /// Tone maps a whole linear image and encodes it to RGBA8.
 fn tonemap_frame(linear: &[f32], width: usize, height: usize, exposure: f32) -> Vec<u8> {
     let mut pixels = vec![0u8; width * height * 4];
-    for index in 0..width * height {
-        let source = index * 3;
-        if source + 2 >= linear.len() {
-            break;
+    let threads = resolve_threads(0, height);
+    let rows = height.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (out, input) in pixels
+            .chunks_mut(rows * width * 4)
+            .zip(linear.chunks(rows * width * 3))
+        {
+            let mut encode = move || {
+                for (pixel, color) in out.chunks_exact_mut(4).zip(input.chunks_exact(3)) {
+                    pixel.copy_from_slice(&tonemap([color[0], color[1], color[2]], exposure));
+                }
+            };
+            if threads == 1 {
+                encode();
+            } else {
+                scope.spawn(encode);
+            }
         }
-        let encoded = tonemap(
-            [linear[source], linear[source + 1], linear[source + 2]],
-            exposure,
-        );
-        let target = index * 4;
-        pixels[target..target + 4].copy_from_slice(&encoded);
-    }
+    });
     pixels
 }
 
@@ -886,6 +930,9 @@ struct Triangle {
     sb: [f32; 2],
     sc: [f32; 2],
     material: Material,
+    uv: [[f32; 2]; 3],
+    /// Mip level matching how much of the image one pixel covers.
+    lod: f32,
 }
 
 /// Everything a worker band needs.
@@ -987,7 +1034,7 @@ fn prepare_triangles(
             if face.len() < 3 {
                 continue;
             }
-            let mut polygon: Vec<(Vec3, Vec3)> = Vec::with_capacity(4);
+            let mut polygon: Vec<ClipVertex> = Vec::with_capacity(4);
             for &index in face {
                 let Some(vertex) = mesh.vertices.get(index as usize) else {
                     continue;
@@ -996,7 +1043,8 @@ fn prepare_triangles(
                 let rotated = scaled.rotate(instance.rotation);
                 let world = rotated.add(instance.position);
                 let normal = vertex.normal.rotate(instance.rotation).normalized();
-                polygon.push((to_view(world, eye, right, up, forward), normal));
+                let uv = mesh.uvs.get(index as usize).copied().unwrap_or_default();
+                polygon.push((to_view(world, eye, right, up, forward), normal, uv));
             }
             if polygon.len() < 3 {
                 continue;
@@ -1017,7 +1065,20 @@ fn prepare_triangles(
                 ) else {
                     continue;
                 };
+                let uv = [a.2, b.2, c.2];
+                let lod = instance
+                    .material
+                    .texture
+                    .and_then(|id| scene.textures.get(id as usize))
+                    .map_or(0.0, |texture| {
+                        let (w, h) = texture.size();
+                        let cover = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| edge(p, q, r).abs();
+                        let texels = cover(uv[0], uv[1], uv[2]) * (w * h) as f32;
+                        0.5 * (texels / cover(sa, sb, sc).max(1e-6)).max(1.0).log2()
+                    });
                 triangles.push(Triangle {
+                    uv,
+                    lod,
                     va: a.0,
                     vb: b.0,
                     vc: c.0,
@@ -1035,9 +1096,12 @@ fn prepare_triangles(
     triangles
 }
 
+/// View-space position, view-space normal and texture coordinate.
+type ClipVertex = (Vec3, Vec3, [f32; 2]);
+
 /// Clips a view-space polygon against the near plane.
-fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
-    let mut output: Vec<(Vec3, Vec3)> = Vec::with_capacity(polygon.len() + 1);
+fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
+    let mut output: Vec<ClipVertex> = Vec::with_capacity(polygon.len() + 1);
     for index in 0..polygon.len() {
         let current = polygon[index];
         let next = polygon[(index + 1) % polygon.len()];
@@ -1051,7 +1115,8 @@ fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
             let mut position = lerp(current.0, next.0, t);
             position.z = NEAR_PLANE;
             let normal = lerp(current.1, next.1, t).normalized();
-            output.push((position, normal));
+            let uv = [0, 1].map(|k| current.2[k] + (next.2[k] - current.2[k]) * t);
+            output.push((position, normal, uv));
         }
     }
     output
@@ -1081,7 +1146,12 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<f32> {
+fn render_band(
+    band: Band,
+    triangles: &[Triangle],
+    textures: &[Arc<Texture>],
+    occluders: Option<&Occluders>,
+) -> Vec<f32> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
     // Linear HDR: tone mapping and gamma wait until the whole image exists, so
@@ -1230,10 +1300,25 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             }
             _ => 1.0,
         };
+        let mut material = triangle.material;
+        if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
+            // Perspective-correct interpolation, as for position and normal.
+            let corner = [triangle.va.z, triangle.vb.z, triangle.vc.z];
+            let uv = [0, 1].map(|k| {
+                let weighted = w0 * triangle.uv[0][k] / corner[0]
+                    + w1 * triangle.uv[1][k] / corner[1]
+                    + w2 * triangle.uv[2][k] / corner[2];
+                weighted * z
+            });
+            let texel = texture.sample(uv, triangle.lod);
+            for (channel, value) in material.color.iter_mut().zip(texel) {
+                *channel *= value;
+            }
+        }
         let linear = shade_occluded(
             world,
             normal,
-            triangle.material,
+            material,
             &band.light,
             band.eye,
             visibility,
@@ -1733,17 +1818,20 @@ mod tests {
         let behind = (
             Vec3::new(0.0, 0.0, -1.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let ahead = (
             Vec3::new(0.0, 1.0, 2.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let third = (
             Vec3::new(1.0, 1.0, 2.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let clipped = clip_near(&[behind, ahead, third]);
         assert!(clipped.len() >= 3);
-        assert!(clipped.iter().all(|(position, _)| position.z >= NEAR_PLANE - 1e-6));
+        assert!(clipped.iter().all(|(position, _, _)| position.z >= NEAR_PLANE - 1e-6));
     }
 }

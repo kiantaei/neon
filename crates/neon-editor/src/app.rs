@@ -565,7 +565,13 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     studio.advance();
     let mut settings = Settings::realtime(640, 360);
     settings.shadows = studio.game.is_none();
-    let mut pixels = studio.render_frame(settings).pixels;
+    // Layout read by app.js: width and height (u32, little-endian), RGBA
+    // pixels, then the optional telemetry text.
+    let frame = studio.render_frame(settings);
+    let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + 256);
+    pixels.extend_from_slice(&(frame.width as u32).to_le_bytes());
+    pixels.extend_from_slice(&(frame.height as u32).to_le_bytes());
+    pixels.extend_from_slice(&frame.pixels);
     if let Some(game) = &studio.game {
         let state = if !studio.playing && !game.status.is_over() { "paused · " } else { "" };
         let debug = format!("{state}{} · tick {} · {}×\nXYZ {:.2} {:.2} {:.2} · velocity {:.2} {:.2} {:.2} · {}",

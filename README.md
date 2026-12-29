@@ -25,8 +25,9 @@ AAA engine or a graphics/physics/audio product.
   restitution, stable stacking and sleeping of resting groups. It is separate
   from the older sphere world, and the two do not interact.
 - Studio `.glb` import: put the file inside your project, open a model, then
-  click the file or **＋ Import .glb**. Geometry and material factors load;
-  textures and animation do not yet. The limit is 500,000 triangles.
+  click the file or **＋ Import .glb**. Geometry, material factors and
+  colour textures (PNG and JPEG) load too. Normal maps and
+  animation do not yet. The limit is 500,000 triangles.
 - Named ECS scenes with JSON save/load, validation, and scene management.
 - Asset inspection/import/cooking for OBJ, glTF/GLB, PNG/JPEG/HDR, WAV, NEON
   scene JSON, and basic TrueType/OpenType metadata, with dependency manifests.

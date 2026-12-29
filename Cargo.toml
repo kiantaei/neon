@@ -24,6 +24,8 @@ repository = "https://github.com/kiantaei/neon"
 [workspace.dependencies]
 neon-core = { path = "crates/neon-core", version = "0.2.0" }
 tauri = { version = "2", features = ["custom-protocol"] }
+png = "0.17"
+zune-jpeg = "0.4"
 
 [profile.release]
 opt-level = 3
