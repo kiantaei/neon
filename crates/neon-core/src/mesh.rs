@@ -26,6 +26,8 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     /// Triangle indices into `vertices`, three per face.
     pub indices: Vec<u32>,
+    /// Texture coordinates, one per vertex, or empty.
+    pub uvs: Vec<[f32; 2]>,
 }
 
 impl Mesh {
@@ -35,6 +37,7 @@ impl Mesh {
             name: name.into(),
             vertices: Vec::new(),
             indices: Vec::new(),
+            uvs: Vec::new(),
         }
     }
 

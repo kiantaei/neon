@@ -1,15 +1,18 @@
 //! A small reader for binary glTF 2.0 (`.glb`) models.
 //!
 //! It reads static triangle geometry: positions, normals, the node hierarchy
-//! and each material's factors. Textures, skins and animations are ignored, so
-//! a rigged character loads in its bind pose. Files come from anywhere, so
+//! and each material's factors and colour texture. Other textures, skins and
+//! animations are ignored, so a rigged character loads in its bind pose. Files come from anywhere, so
 //! every offset is checked and sizes are capped.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::json::Json;
 use crate::mesh::{Mesh, Vertex};
 use crate::render::Material;
+use crate::texture::Texture;
 use crate::viewport::Vec3;
 
 /// Largest file that will be read.
@@ -26,6 +29,8 @@ pub struct Part {
     pub mesh: Mesh,
     /// Factors from the file's material.
     pub material: Material,
+    /// The material's colour image, if it could be read.
+    pub texture: Option<Arc<Texture>>,
 }
 
 /// Reads and parses a `.glb` file.
@@ -87,6 +92,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Part>, String> {
         parts: Vec::new(),
         triangles: 0,
         visits: 0,
+        images: HashMap::new(),
     };
     let nodes = list(&root, "nodes");
     let scene = root.get("scene").and_then(Json::as_usize).unwrap_or(0);
@@ -184,6 +190,8 @@ struct Reader<'a> {
     parts: Vec<Part>,
     triangles: usize,
     visits: usize,
+    /// Decoded once per image; `None` marks one that could not be read.
+    images: HashMap<usize, Option<Arc<Texture>>>,
 }
 
 impl<'a> Reader<'a> {
@@ -206,7 +214,12 @@ impl<'a> Reader<'a> {
             5123 => 2,
             _ => 4,
         };
-        let size = component * if shape == "VEC3" { 3 } else { 1 };
+        let size = component
+            * match shape {
+                "VEC3" => 3,
+                "VEC2" => 2,
+                _ => 1,
+            };
         let view = index(accessor, "bufferView")
             .and_then(|v| list(self.root, "bufferViews").get(v))
             .ok_or("missing buffer view")?;
@@ -306,6 +319,34 @@ impl<'a> Reader<'a> {
         };
         let read = |e: &Elements, i: usize| Vec3::new(e.float(i, 0), e.float(i, 1), e.float(i, 2));
 
+        let texture = self.texture(index(primitive, "material"));
+        // Coordinates are floats, or integers that span 0..1.
+        let uvs: Vec<[f32; 2]> = match (&texture, index(attributes, "TEXCOORD_0")) {
+            (Some(_), Some(id)) => {
+                let view = self.elements(id, "VEC2", &[5121, 5123, 5126])?;
+                if view.count < positions.count {
+                    return Err("fewer texture coordinates than positions".into());
+                }
+                let code = view.component;
+                (0..positions.count)
+                    .map(|i| match code {
+                        4 => [view.float(i, 0), view.float(i, 1)],
+                        _ => {
+                            let at = i * view.stride;
+                            let read = |k: usize| {
+                                let raw = &view.bytes[at + k * code..at + (k + 1) * code];
+                                let value = raw.iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
+                                value as f32 / if code == 1 { 255.0 } else { 65535.0 }
+                            };
+                            [read(0), read(1)]
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let texture = texture.filter(|_| !uvs.is_empty());
+
         let mut mesh = Mesh::new("import");
         match &normals {
             Some(normals) => {
@@ -318,12 +359,15 @@ impl<'a> Reader<'a> {
                 for face in indices.chunks_exact(3) {
                     mesh.indices.extend(face.iter().map(|&i| i as u32));
                 }
+                mesh.uvs = uvs.clone();
             }
             // Without normals the format asks for flat shading.
             None => {
                 for face in indices.chunks_exact(3) {
                     let [a, b, c] = [0, 1, 2].map(|k| place(read(&positions, face[k])));
                     let normal = b.sub(a).cross(c.sub(a)).scale(mirrored).normalized();
+                    mesh.uvs
+                        .extend(face.iter().filter_map(|&i| uvs.get(i)));
                     for position in [a, b, c] {
                         mesh.indices.push(mesh.vertices.len() as u32);
                         mesh.vertices.push(Vertex { position, normal });
@@ -338,18 +382,60 @@ impl<'a> Reader<'a> {
         if !mesh.is_empty() {
             let material = self.material(index(primitive, "material"));
             // Keep one part per material so large scenes stay cheap to draw.
-            match self.parts.iter_mut().find(|p| p.material == material) {
+            let same_image = |p: &Part| match (&p.texture, &texture) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            match self
+                .parts
+                .iter_mut()
+                .find(|p| p.material == material && same_image(p))
+            {
                 Some(part) => {
                     let base = part.mesh.vertices.len() as u32;
                     part.mesh.vertices.extend(mesh.vertices);
+                    part.mesh.uvs.extend(mesh.uvs);
                     part.mesh
                         .indices
                         .extend(mesh.indices.iter().map(|i| i + base));
                 }
-                None => self.parts.push(Part { mesh, material }),
+                None => self.parts.push(Part {
+                    mesh,
+                    material,
+                    texture,
+                }),
             }
         }
         Ok(())
+    }
+
+    /// The colour image of material `id`. A missing or unreadable image leaves
+    /// the model with its plain colour rather than failing the import.
+    fn texture(&mut self, id: Option<usize>) -> Option<Arc<Texture>> {
+        let info = list(self.root, "materials")
+            .get(id?)?
+            .get("pbrMetallicRoughness")?
+            .get("baseColorTexture")?;
+        if index(info, "texCoord").unwrap_or(0) != 0 {
+            return None;
+        }
+        let source = index(list(self.root, "textures").get(index(info, "index")?)?, "source")?;
+        if let Some(found) = self.images.get(&source) {
+            return found.clone();
+        }
+        let decoded = (|| {
+            let image = list(self.root, "images").get(source)?;
+            let view = list(self.root, "bufferViews").get(index(image, "bufferView")?)?;
+            let offset = index(view, "byteOffset").unwrap_or(0);
+            let end = offset.checked_add(index(view, "byteLength")?)?;
+            Texture::decode(self.binary.get(offset..end)?).ok()
+        })()
+        .map(Arc::new);
+        // The cap keeps a file full of huge images from exhausting memory.
+        let held = self.images.values().filter(|i| i.is_some()).count();
+        let decoded = decoded.filter(|_| held < 64);
+        self.images.insert(source, decoded.clone());
+        decoded
     }
 
     fn material(&self, id: Option<usize>) -> Material {
@@ -458,6 +544,50 @@ mod tests {
             bad[at] ^= 0xff;
             let _ = parse(&bad);
         }
+    }
+
+    #[test]
+    fn a_colour_texture_reaches_the_rendered_pixels() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0, 255, 0]).unwrap();
+        }
+        let mut binary = Vec::new();
+        for value in [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0.0f32, 0.0, 1.0, 0.0, 0.5, 1.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        binary.extend_from_slice(&png_bytes);
+        while binary.len() % 4 != 0 {
+            binary.push(0);
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"material":0}}]}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0}}}}],
+            "textures":[{{"source":0}}],"images":[{{"bufferView":2,"mimeType":"image/png"}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+              {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":24}},
+              {{"buffer":0,"byteOffset":60,"byteLength":{}}}]}}"#,
+            png_bytes.len()
+        );
+        let parts = parse(&container(&json, &binary)).unwrap();
+        assert!(parts[0].texture.is_some());
+        assert_eq!(parts[0].mesh.uvs.len(), 3);
+
+        let mut document = crate::model::ModelDocument::new("t");
+        document.add_import("t.glb".into(), parts);
+        let frame = document.render_preview(crate::render::Settings::realtime(96, 54));
+        let at = (27 * 96 + 48) * 4;
+        let [r, g, b] = [0, 1, 2].map(|c| frame.pixels[at + c]);
+        assert!(g > r.saturating_add(60) && g > b.saturating_add(60), "{r} {g} {b}");
     }
 
     #[test]

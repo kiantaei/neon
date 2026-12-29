@@ -27,9 +27,11 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::mesh::Mesh;
 use crate::raytrace::Occluders;
+use crate::texture::Texture;
 use crate::viewport::{Camera, Vec3};
 
 /// Near clip distance in view space.
@@ -50,6 +52,8 @@ pub struct Material {
     /// Self illumination. Values above `1` are HDR emitters: they stay above
     /// the bloom threshold and glare onto their neighbours.
     pub emissive: f32,
+    /// Index into [`Scene::textures`] of an image that multiplies `color`.
+    pub texture: Option<u32>,
 }
 
 impl Default for Material {
@@ -59,6 +63,7 @@ impl Default for Material {
             roughness: 0.42,
             metallic: 0.0,
             emissive: 0.0,
+            texture: None,
         }
     }
 }
@@ -183,6 +188,8 @@ impl Default for Light {
 pub struct Scene {
     /// Mesh pool.
     pub meshes: Vec<Mesh>,
+    /// Images that materials refer to by index.
+    pub textures: Vec<Arc<Texture>>,
     /// Placed instances.
     pub instances: Vec<Instance>,
     /// The scene light.
@@ -190,10 +197,20 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Adds an image, reusing the entry when it is already here.
+    pub fn add_texture(&mut self, texture: Arc<Texture>) -> u32 {
+        let found = self.textures.iter().position(|t| Arc::ptr_eq(t, &texture));
+        found.unwrap_or_else(|| {
+            self.textures.push(texture);
+            self.textures.len() - 1
+        }) as u32
+    }
+
     /// An empty scene with the default light.
     pub fn new() -> Self {
         Self {
             meshes: Vec::new(),
+            textures: Vec::new(),
             instances: Vec::new(),
             light: Light::default(),
         }
@@ -424,6 +441,7 @@ pub fn render(scene: &Scene, camera: &Camera, settings: Settings) -> Frame {
                         ambient_occlusion: settings.ambient_occlusion.min(16),
                     },
                     &prepared,
+                    &scene.textures,
                     occluders.as_ref(),
             );
             done.push((row_start, pixels));
@@ -912,6 +930,9 @@ struct Triangle {
     sb: [f32; 2],
     sc: [f32; 2],
     material: Material,
+    uv: [[f32; 2]; 3],
+    /// Mip level matching how much of the image one pixel covers.
+    lod: f32,
 }
 
 /// Everything a worker band needs.
@@ -1013,7 +1034,7 @@ fn prepare_triangles(
             if face.len() < 3 {
                 continue;
             }
-            let mut polygon: Vec<(Vec3, Vec3)> = Vec::with_capacity(4);
+            let mut polygon: Vec<ClipVertex> = Vec::with_capacity(4);
             for &index in face {
                 let Some(vertex) = mesh.vertices.get(index as usize) else {
                     continue;
@@ -1022,7 +1043,8 @@ fn prepare_triangles(
                 let rotated = scaled.rotate(instance.rotation);
                 let world = rotated.add(instance.position);
                 let normal = vertex.normal.rotate(instance.rotation).normalized();
-                polygon.push((to_view(world, eye, right, up, forward), normal));
+                let uv = mesh.uvs.get(index as usize).copied().unwrap_or_default();
+                polygon.push((to_view(world, eye, right, up, forward), normal, uv));
             }
             if polygon.len() < 3 {
                 continue;
@@ -1043,7 +1065,20 @@ fn prepare_triangles(
                 ) else {
                     continue;
                 };
+                let uv = [a.2, b.2, c.2];
+                let lod = instance
+                    .material
+                    .texture
+                    .and_then(|id| scene.textures.get(id as usize))
+                    .map_or(0.0, |texture| {
+                        let (w, h) = texture.size();
+                        let cover = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| edge(p, q, r).abs();
+                        let texels = cover(uv[0], uv[1], uv[2]) * (w * h) as f32;
+                        0.5 * (texels / cover(sa, sb, sc).max(1e-6)).max(1.0).log2()
+                    });
                 triangles.push(Triangle {
+                    uv,
+                    lod,
                     va: a.0,
                     vb: b.0,
                     vc: c.0,
@@ -1061,9 +1096,12 @@ fn prepare_triangles(
     triangles
 }
 
+/// View-space position, view-space normal and texture coordinate.
+type ClipVertex = (Vec3, Vec3, [f32; 2]);
+
 /// Clips a view-space polygon against the near plane.
-fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
-    let mut output: Vec<(Vec3, Vec3)> = Vec::with_capacity(polygon.len() + 1);
+fn clip_near(polygon: &[ClipVertex]) -> Vec<ClipVertex> {
+    let mut output: Vec<ClipVertex> = Vec::with_capacity(polygon.len() + 1);
     for index in 0..polygon.len() {
         let current = polygon[index];
         let next = polygon[(index + 1) % polygon.len()];
@@ -1077,7 +1115,8 @@ fn clip_near(polygon: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
             let mut position = lerp(current.0, next.0, t);
             position.z = NEAR_PLANE;
             let normal = lerp(current.1, next.1, t).normalized();
-            output.push((position, normal));
+            let uv = [0, 1].map(|k| current.2[k] + (next.2[k] - current.2[k]) * t);
+            output.push((position, normal, uv));
         }
     }
     output
@@ -1107,7 +1146,12 @@ fn barycentric(triangle: &Triangle, inv_area: f32, sample: [f32; 2]) -> [f32; 3]
     ]
 }
 
-fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>) -> Vec<f32> {
+fn render_band(
+    band: Band,
+    triangles: &[Triangle],
+    textures: &[Arc<Texture>],
+    occluders: Option<&Occluders>,
+) -> Vec<f32> {
     let width = band.width;
     let rows = band.row_end.saturating_sub(band.row_start);
     // Linear HDR: tone mapping and gamma wait until the whole image exists, so
@@ -1256,10 +1300,25 @@ fn render_band(band: Band, triangles: &[Triangle], occluders: Option<&Occluders>
             }
             _ => 1.0,
         };
+        let mut material = triangle.material;
+        if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
+            // Perspective-correct interpolation, as for position and normal.
+            let corner = [triangle.va.z, triangle.vb.z, triangle.vc.z];
+            let uv = [0, 1].map(|k| {
+                let weighted = w0 * triangle.uv[0][k] / corner[0]
+                    + w1 * triangle.uv[1][k] / corner[1]
+                    + w2 * triangle.uv[2][k] / corner[2];
+                weighted * z
+            });
+            let texel = texture.sample(uv, triangle.lod);
+            for (channel, value) in material.color.iter_mut().zip(texel) {
+                *channel *= value;
+            }
+        }
         let linear = shade_occluded(
             world,
             normal,
-            triangle.material,
+            material,
             &band.light,
             band.eye,
             visibility,
@@ -1759,17 +1818,20 @@ mod tests {
         let behind = (
             Vec3::new(0.0, 0.0, -1.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let ahead = (
             Vec3::new(0.0, 1.0, 2.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let third = (
             Vec3::new(1.0, 1.0, 2.0),
             Vec3::new(0.0, 1.0, 0.0),
+            [0.0, 0.0],
         );
         let clipped = clip_near(&[behind, ahead, third]);
         assert!(clipped.len() >= 3);
-        assert!(clipped.iter().all(|(position, _)| position.z >= NEAR_PLANE - 1e-6));
+        assert!(clipped.iter().all(|(position, _, _)| position.z >= NEAR_PLANE - 1e-6));
     }
 }
