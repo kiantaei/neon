@@ -1,100 +1,675 @@
 const $ = id => document.getElementById(id)
 const invoke = window.__TAURI__.core.invoke
 const editor = $('editor')
-const tabs = new Map()
+const editorShell = $('editorShell')
+const shell = $('shell')
 const view = $('view')
 const ctx = view.getContext('2d', { alpha: false, desynchronized: true })
 const previewCanvas = $('preview')
 const previewCtx = previewCanvas.getContext('2d', { alpha: false, desynchronized: true })
-let sceneImgData = null, studioImgData = null, lastF3Update = 0, settleTimer = 0
+const minimap = $('minimap')
+const minimapCtx = minimap.getContext('2d')
 const utf8 = new TextDecoder()
-let info, active, scene, pane, selected = 0, extra = true, playing = false
-let model, renderVersion = 0, highlightTimer, highlightVersion = 0
-let modelTab
-let levelMode = false
-let levelDoc = null, levelOriginal = '', configDoc = null, configOriginal = ''
+
+const tabs = new Map()
+const expandedDirs = new Set()
+const collapsedSections = new Set()
+const keys = new Set()
+const mcpHistory = []
+
+let sceneImgData = null, studioImgData = null, lastF3Update = 0, settleTimer = 0
+let info, active, scene, pane = 'code', selected = 0, extra = true, playing = false
+let model, renderVersion = 0, highlightTimer, highlightVersion = 0, minimapTimer = 0
+let modelTab, levelMode = false, levelDoc = null, levelOriginal = '', configDoc = null, configOriginal = ''
+let levelBaseline = '', configBaseline = ''
 const vpState = { wireframe: false, grid: true, clouds: true, atmosphere: 'golden_hour', quality: 'high' }
 let sceneF3On = false, studioF3On = false, playFpsOn = false
 let sceneMeta = null, studioMeta = null
 let lastPlayStamp = performance.now(), playFps = 0
-const keys = new Set()
-let building = false
-let diagnostics = []
-const hasGame = () => info.files.includes('src/neon_game.h')
+let building = false, taskRunning = false, diagnostics = []
+let sidebarView = 'files', dockTab = 'problems', findCaseSensitive = false, searchCaseSensitive = false
+let paletteMode = 'cmds', paletteIndex = 0, paletteItems = []
+let wordWrap = false, showMinimap = true
+let mcpSelectedTool = null, activeSearchTimer = 0
+let lastText = undefined, pending = undefined, drawing = false, needsSettle = false
+let caretLine = 0, gutterKey = '', scrollFrame = 0, dragged = false
+
+const pref = (k, d) => {
+  try { const v = localStorage.getItem('neon.ide.' + k); return v === null ? d : v } catch { return d }
+}
+const savePref = (k, v) => {
+  try { localStorage.setItem('neon.ide.' + k, String(v)) } catch {}
+}
+
+const hasGame = () => !!info?.files?.includes('src/neon_game.h')
 const isSource = path => /^src\/[^/]+\.(cpp|c|h|hpp|cc|cxx|hxx|inl)$/.test(path)
-const status = message => { $('status').textContent = message }
-const report = error => status(String(error))
+const isJson = path => /\.json$/i.test(path || '')
+
+function toast(message, kind = 'info') {
+  const stack = $('toastStack')
+  if (!stack) return
+  const el = document.createElement('div')
+  el.className = 'toast ' + kind
+  const span = document.createElement('span')
+  span.textContent = String(message)
+  const close = document.createElement('button')
+  close.textContent = '×'
+  close.title = 'Dismiss'
+  close.onclick = () => el.remove()
+  el.append(span, close)
+  stack.append(el)
+  while (stack.children.length > 4) stack.firstElementChild.remove()
+  setTimeout(() => el.remove(), kind === 'err' ? 6500 : 3200)
+}
+
+const status = message => { $('status').textContent = String(message) }
+const report = error => {
+  const msg = String(error)
+  status(msg)
+  toast(msg, 'err')
+}
 const run = fn => () => Promise.resolve().then(fn).catch(report)
 
 function button(label, fn, isActive = false, cls = '') {
   const b = document.createElement('button')
   b.textContent = label
-  b.onclick = run(fn)
+  if (fn) b.onclick = run(fn)
   if (cls) b.className = cls
-  b.classList.toggle('active', isActive)
+  b.classList.toggle('active', !!isActive)
   return b
+}
+
+function chevronSvg() {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.8')
+  svg.classList.add('chev')
+  const p = document.createElementNS(ns, 'path')
+  p.setAttribute('d', 'M6 3.5L10.5 8 6 12.5')
+  svg.append(p)
+  return svg
 }
 
 function fileExtTag(path) {
   if (path.endsWith('.scene.json')) return 'scene'
   if (path.endsWith('.model.json')) return 'model'
   if (path.endsWith('.neon.json')) return 'neon'
-  const dot = path.lastIndexOf('.')
-  return dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
+  const base = path.split('/').pop().toLowerCase()
+  if (base === 'cmakelists.txt') return 'cmake'
+  const dot = base.lastIndexOf('.')
+  return dot >= 0 ? base.slice(dot + 1) : ''
+}
+
+function langLabel(path) {
+  if (!path) return ''
+  const ext = fileExtTag(path)
+  const map = {
+    cpp: 'C++', cc: 'C++', cxx: 'C++', h: 'C/C++ H', hpp: 'C++ H', hxx: 'C++ H', inl: 'Inline',
+    c: 'C', rs: 'Rust', scene: 'NEON Scene', model: 'NEON Model', neon: 'NEON Config',
+    json: 'JSON', md: 'Markdown', txt: 'Text', js: 'JavaScript', ts: 'TypeScript',
+    css: 'CSS', html: 'HTML', cmake: 'CMake', toml: 'TOML', yml: 'YAML', yaml: 'YAML',
+    py: 'Python', sh: 'Shell', glb: 'GLB Mesh', gltf: 'glTF',
+  }
+  return map[ext] || (ext ? ext.toUpperCase() : 'Plain Text')
+}
+
+function askInput({ title, sub = '', placeholder = '', value = '', okLabel = 'Confirm' }) {
+  return new Promise(resolve => {
+    const dlg = $('inputDialog')
+    $('inputDialogTitle').textContent = title
+    $('inputDialogSub').textContent = sub
+    $('inputDialogSub').hidden = !sub
+    const field = $('inputDialogField')
+    field.placeholder = placeholder
+    field.value = value
+    $('inputDialogOk').textContent = okLabel
+    const cleanup = res => {
+      dlg.close()
+      $('inputForm').onsubmit = null
+      $('inputDialogCancel').onclick = null
+      dlg.oncancel = null
+      resolve(res)
+    }
+    $('inputForm').onsubmit = e => { e.preventDefault(); cleanup(field.value.trim()) }
+    $('inputDialogCancel').onclick = () => cleanup(null)
+    dlg.oncancel = () => cleanup(null)
+    dlg.showModal()
+    field.focus()
+    field.select()
+  })
+}
+
+async function copyText(text, label = 'Copied to clipboard') {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(label, 'ok')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    document.body.append(ta)
+    ta.select()
+    document.execCommand('copy')
+    ta.remove()
+    toast(label, 'ok')
+  }
+}
+
+/* Layout Toggles & Resizable Splitters */
+function applyLayoutPrefs() {
+  const sw = Number(pref('sidebarW', 248))
+  const iw = Number(pref('inspectorW', 292))
+  const bh = Number(pref('bottomH', 210))
+  document.documentElement.style.setProperty('--sidebar-w', Math.max(170, Math.min(480, sw)) + 'px')
+  document.documentElement.style.setProperty('--inspector-w', Math.max(220, Math.min(520, iw)) + 'px')
+  document.documentElement.style.setProperty('--bottom-h', Math.max(100, Math.min(520, bh)) + 'px')
+  const hideSide = pref('hideSidebar', '0') === '1'
+  const hideInsp = pref('hideInspector', '0') === '1'
+  shell.classList.toggle('no-sidebar', hideSide)
+  shell.classList.toggle('no-inspector', hideInsp)
+  $('toggleSidebar')?.classList.toggle('active', !hideSide)
+  $('toggleInspector')?.classList.toggle('active', !hideInsp)
+  wordWrap = pref('wordWrap', '0') === '1'
+  showMinimap = pref('minimap', '1') === '1'
+  editorShell.classList.toggle('wrap', wordWrap)
+  editorShell.classList.toggle('no-minimap', !showMinimap || wordWrap)
+  editor.wrap = wordWrap ? 'soft' : 'off'
+  $('wrapToggle')?.classList.toggle('active', wordWrap)
+  $('minimapToggle')?.classList.toggle('active', showMinimap)
+}
+
+function wireSplitters() {
+  const bindCol = (el, side) => {
+    el.ondblclick = () => {
+      const def = side === 'left' ? 248 : 292
+      document.documentElement.style.setProperty(side === 'left' ? '--sidebar-w' : '--inspector-w', def + 'px')
+      savePref(side === 'left' ? 'sidebarW' : 'inspectorW', def)
+    }
+    el.onpointerdown = e => {
+      e.preventDefault()
+      el.setPointerCapture(e.pointerId)
+      el.classList.add('dragging')
+      document.body.classList.add('resizing')
+      const startX = e.clientX
+      const prop = side === 'left' ? '--sidebar-w' : '--inspector-w'
+      const startW = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(prop)) || 260
+      el.onpointermove = ev => {
+        const dx = ev.clientX - startX
+        const next = Math.max(side === 'left' ? 170 : 220, Math.min(520, startW + (side === 'left' ? dx : -dx)))
+        document.documentElement.style.setProperty(prop, next + 'px')
+      }
+      el.onpointerup = () => {
+        el.classList.remove('dragging')
+        document.body.classList.remove('resizing')
+        const val = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(prop))
+        savePref(side === 'left' ? 'sidebarW' : 'inspectorW', Math.round(val))
+        el.onpointermove = null
+        el.onpointerup = null
+      }
+    }
+  }
+  bindCol($('splitLeft'), 'left')
+  bindCol($('splitRight'), 'right')
+
+  const sb = $('splitBottom')
+  sb.ondblclick = () => {
+    document.documentElement.style.setProperty('--bottom-h', '210px')
+    savePref('bottomH', 210)
+  }
+  sb.onpointerdown = e => {
+    e.preventDefault()
+    sb.setPointerCapture(e.pointerId)
+    sb.classList.add('dragging')
+    document.body.classList.add('resizing-h')
+    const startY = e.clientY
+    const startH = $('bottomDock').getBoundingClientRect().height
+    sb.onpointermove = ev => {
+      const next = Math.max(100, Math.min(window.innerHeight * 0.62, startH - (ev.clientY - startY)))
+      document.documentElement.style.setProperty('--bottom-h', next + 'px')
+    }
+    sb.onpointerup = () => {
+      sb.classList.remove('dragging')
+      document.body.classList.remove('resizing-h')
+      savePref('bottomH', Math.round($('bottomDock').getBoundingClientRect().height))
+      sb.onpointermove = null
+      sb.onpointerup = null
+    }
+  }
+}
+
+/* Unified Bottom Dock */
+function setBottomOpen(open, tab = dockTab) {
+  dockTab = tab
+  $('bottomDock').hidden = !open
+  $('splitBottom').hidden = !open
+  $('toggleBottom')?.classList.toggle('active', open)
+  $('dockTabProblems').classList.toggle('active', tab === 'problems')
+  $('dockTabConsole').classList.toggle('active', tab === 'console')
+  $('problems').hidden = tab !== 'problems'
+  $('console').hidden = tab !== 'console'
+}
+function toggleDockTab(tab) {
+  const isOpen = !$('bottomDock').hidden
+  if (isOpen && dockTab === tab) setBottomOpen(false, tab)
+  else setBottomOpen(true, tab)
+}
+
+/* Context Menus */
+function showCtxMenu(menu, x, y, items) {
+  menu.replaceChildren(...items.map(it => {
+    if (it === '-') {
+      const sep = document.createElement('div')
+      sep.className = 'ctx-sep'
+      return sep
+    }
+    const b = button(it.label, it.fn, false, it.danger ? 'danger' : '')
+    b.setAttribute('role', 'menuitem')
+    return b
+  }))
+  menu.hidden = false
+  menu.style.left = Math.max(4, Math.min(x, innerWidth - 210)) + 'px'
+  menu.style.top = Math.max(4, Math.min(y, innerHeight - 240)) + 'px'
+}
+function hideAllMenus() {
+  for (const id of ['viewportMenu', 'fileMenu', 'tabMenu']) $(id).hidden = true
+}
+
+/* Sidebar Explorer Tree & Project Search */
+function setSidebarView(mode) {
+  sidebarView = mode
+  $('explorerFilesView').hidden = mode !== 'files'
+  $('explorerSearchView').hidden = mode !== 'search'
+  $('searchRailBtn')?.classList.toggle('active', mode === 'search')
+  if (shell.classList.contains('no-sidebar')) actions.toggleSidebar()
+  if (mode === 'search') {
+    $('projectSearchInput').focus()
+    $('projectSearchInput').select()
+  }
+}
+
+function buildTree(paths, dirs = []) {
+  const root = { dirs: new Map(), files: [] }
+  for (const dir of dirs) {
+    const parts = dir.split('/').filter(Boolean)
+    let node = root
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i]
+      if (!node.dirs.has(seg)) node.dirs.set(seg, { dirs: new Map(), files: [], path: parts.slice(0, i + 1).join('/') })
+      node = node.dirs.get(seg)
+    }
+  }
+  for (const path of paths) {
+    const parts = path.split('/')
+    let node = root
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i]
+      if (!node.dirs.has(seg)) node.dirs.set(seg, { dirs: new Map(), files: [], path: parts.slice(0, i + 1).join('/') })
+      node = node.dirs.get(seg)
+    }
+    node.files.push({ name: parts[parts.length - 1], path })
+  }
+  return root
+}
+
+function renderTreeNode(node, depth, frag, expandAll) {
+  const dirNames = Array.from(node.dirs.keys()).sort((a, b) => a.localeCompare(b))
+  for (const name of dirNames) {
+    const child = node.dirs.get(name)
+    const isOpen = expandAll || expandedDirs.has(child.path)
+    const row = document.createElement('button')
+    row.className = 'tree-row folder' + (isOpen ? ' open' : '')
+    row.style.paddingLeft = (6 + depth * 12) + 'px'
+    row.title = child.path
+    const label = document.createElement('span')
+    label.className = 'name'
+    label.textContent = name
+    row.append(chevronSvg(), label)
+    row.onclick = () => {
+      if (expandedDirs.has(child.path)) expandedDirs.delete(child.path)
+      else expandedDirs.add(child.path)
+      files()
+    }
+    row.oncontextmenu = e => {
+      e.preventDefault()
+      showCtxMenu($('fileMenu'), e.clientX, e.clientY, [
+        { label: 'New File Here…', fn: () => createFilePrompt(child.path + '/') },
+        { label: 'New Folder Here…', fn: () => createFolderPrompt(child.path + '/') },
+        '-',
+        { label: 'Copy Folder Path', fn: () => copyText(child.path, 'Copied path') },
+        { label: 'Reveal in Folder', fn: () => invoke('reveal_path', { path: child.path }) },
+        { label: 'Rename Folder…', fn: () => renameEntryPrompt(child.path) },
+        { label: 'Delete Empty Folder', danger: true, fn: () => deleteEntryPrompt(child.path) },
+      ])
+    }
+    frag.append(row)
+    if (isOpen) renderTreeNode(child, depth + 1, frag, expandAll)
+  }
+  const sortedFiles = node.files.sort((a, b) => a.name.localeCompare(b.name))
+  for (const f of sortedFiles) {
+    const row = document.createElement('button')
+    row.className = 'tree-row' + (active?.path === f.path ? ' active' : '')
+    row.style.paddingLeft = (18 + depth * 12) + 'px'
+    row.title = f.path
+    const dot = document.createElement('span')
+    dot.className = 'ext-dot'
+    dot.dataset.ext = fileExtTag(f.path)
+    const label = document.createElement('span')
+    label.className = 'name'
+    label.textContent = f.name
+    row.append(dot, label)
+    const tab = tabs.get(f.path)
+    if (tab && tab.text !== tab.original) {
+      const dd = document.createElement('span')
+      dd.className = 'dirty-dot'
+      dd.title = 'Unsaved changes'
+      row.append(dd)
+    }
+    row.onclick = run(() => open(f.path))
+    row.oncontextmenu = e => {
+      e.preventDefault()
+      showCtxMenu($('fileMenu'), e.clientX, e.clientY, [
+        { label: 'Open', fn: () => open(f.path) },
+        { label: 'Copy Relative Path', fn: () => copyText(f.path, 'Copied path') },
+        { label: 'Reveal in Folder', fn: () => invoke('reveal_path', { path: f.path }) },
+        '-',
+        { label: 'Rename…', fn: () => renameEntryPrompt(f.path) },
+        { label: 'Delete File', danger: true, fn: () => deleteEntryPrompt(f.path) },
+      ])
+    }
+    frag.append(row)
+  }
 }
 
 function files() {
+  if (!info) return
   $('starter').hidden = hasGame()
   $('buildGame').disabled = building || !hasGame()
   $('exportExe').disabled = building
-  const query = $('filter').value.toLowerCase()
-  $('files').replaceChildren(...info.files
-    .filter(path => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(path) && path.toLowerCase().includes(query))
-    .map(path => {
-      const b = button(path, () => open(path), active?.path === path)
-      b.title = path
-      b.dataset.ext = fileExtTag(path)
-      return b
-    }))
+  const query = $('filter').value.trim().toLowerCase()
+  const visible = info.files.filter(p => !/\.(exe|dll|lib|a|obj|pdb|so|dylib)$/i.test(p) && p.toLowerCase().includes(query))
+  const visibleDirs = (info.directories || []).filter(d => d.toLowerCase().includes(query))
+  const frag = document.createDocumentFragment()
+  if (!visible.length && !visibleDirs.length) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-note'
+    empty.textContent = query ? 'No files match filter.' : 'No files in project.'
+    frag.append(empty)
+  } else {
+    renderTreeNode(buildTree(visible, visibleDirs), 0, frag, query.length > 0)
+  }
+  $('files').replaceChildren(frag)
+  renderWelcomeFiles()
+}
+
+function renderWelcomeFiles() {
+  const wf = $('welcomeFiles')
+  if (!wf || !info) return
+  const preferred = info.files
+    .filter(p => /\.(cpp|c|h|hpp|scene\.json|model\.json|neon\.json|md|rs|toml)$/i.test(p))
+    .slice(0, 8)
+  wf.replaceChildren(...preferred.map(p => {
+    const b = button('', () => open(p))
+    const dot = document.createElement('span')
+    dot.className = 'ext-dot'
+    dot.dataset.ext = fileExtTag(p)
+    const span = document.createElement('span')
+    span.textContent = p
+    b.append(dot, span)
+    return b
+  }))
+}
+
+async function runProjectSearch() {
+  const query = $('projectSearchInput').value
+  if (query.length < 2) {
+    $('projectSearchMeta').textContent = 'Type at least 2 characters to search'
+    $('projectSearchResults').replaceChildren()
+    return
+  }
+  $('projectSearchMeta').textContent = 'Searching…'
+  const res = JSON.parse(await invoke('search_in_files', { query, caseSensitive: searchCaseSensitive }))
+  const groups = new Map()
+  for (const m of res.matches) {
+    if (!groups.has(m.path)) groups.set(m.path, [])
+    groups.get(m.path).push(m)
+  }
+  $('projectSearchMeta').textContent = `${res.matches.length}${res.truncated ? '+' : ''} match${res.matches.length === 1 ? '' : 'es'} in ${groups.size} file${groups.size === 1 ? '' : 's'} (${res.files_searched} scanned)`
+  const frag = document.createDocumentFragment()
+  for (const [path, hits] of groups) {
+    const head = document.createElement('div')
+    head.className = 'sr-file'
+    const name = document.createElement('span')
+    name.textContent = path
+    const count = document.createElement('span')
+    count.className = 'count-badge'
+    count.textContent = hits.length
+    head.append(name, count)
+    frag.append(head)
+    for (const h of hits) {
+      const b = document.createElement('button')
+      b.className = 'sr-hit'
+      b.title = `${path}:${h.line}:${h.column}`
+      const ln = document.createElement('span')
+      ln.className = 'sr-ln'
+      ln.textContent = h.line
+      const tx = document.createElement('span')
+      tx.className = 'sr-txt'
+      tx.textContent = h.text.trim()
+      b.append(ln, tx)
+      b.onclick = run(async () => { await open(h.path); jumpToLine(h.line, h.column) })
+      frag.append(b)
+    }
+  }
+  if (!res.matches.length) {
+    const e = document.createElement('div')
+    e.className = 'empty-note'
+    e.textContent = 'No matches found.'
+    frag.append(e)
+  }
+  $('projectSearchResults').replaceChildren(frag)
+}
+
+async function refreshProject() {
+  const prevFiles = new Set(info?.files || [])
+  const next = JSON.parse(await invoke('refresh_project'))
+  info = { ...info, ...next }
+  $('project').textContent = info.name
+  $('projectBtn').title = info.root + ' (click to switch project)'
+  $('engine').textContent = info.cli ? '● Engine Online' : '○ CLI Offline'
+  $('engine').classList.toggle('offline', !info.cli)
+  files()
+  if (prevFiles.size !== next.files.length) status(`Project refreshed (${next.files.length} files)`)
+}
+
+async function createFilePrompt(prefix = '') {
+  const path = await askInput({
+    title: 'New File',
+    sub: 'Relative path inside the project folder.',
+    placeholder: 'src/notes.md',
+    value: prefix,
+    okLabel: 'Create',
+  })
+  if (!path) return
+  const created = await invoke('create_file', { path })
+  await refreshProject()
+  await open(created)
+  toast('Created ' + created, 'ok')
+}
+
+async function createFolderPrompt(prefix = '') {
+  const path = await askInput({
+    title: 'New Folder',
+    sub: 'Relative folder path inside the project.',
+    placeholder: 'assets/textures',
+    value: prefix,
+    okLabel: 'Create',
+  })
+  if (!path) return
+  const created = await invoke('create_folder', { path })
+  const parts = created.split('/').filter(Boolean)
+  for (let i = 1; i <= parts.length; i++) expandedDirs.add(parts.slice(0, i).join('/'))
+  await refreshProject()
+  toast('Created folder ' + created, 'ok')
+}
+
+async function renameEntryPrompt(oldPath) {
+  const next = await askInput({
+    title: 'Rename / Move',
+    sub: 'Enter the new relative path.',
+    value: oldPath,
+    okLabel: 'Rename',
+  })
+  if (!next || next === oldPath) return
+  const renamed = await invoke('rename_entry', { oldPath, newPath: next })
+  const isAffected = path => path === oldPath || path.startsWith(oldPath + '/')
+  for (const [path, tab] of Array.from(tabs.entries())) {
+    if (!isAffected(path)) continue
+    const suffix = path.slice(oldPath.length)
+    tabs.delete(path)
+    tab.path = renamed + suffix
+    tabs.set(tab.path, tab)
+  }
+  for (const path of Array.from(expandedDirs)) {
+    if (!isAffected(path)) continue
+    expandedDirs.delete(path)
+    expandedDirs.add(renamed + path.slice(oldPath.length))
+  }
+  await refreshProject()
+  tabBar()
+  updateBreadcrumbs()
+  toast(`Renamed to ${renamed}`, 'ok')
+}
+
+async function deleteEntryPrompt(path) {
+  const isAffected = tabPath => tabPath === path || tabPath.startsWith(path + '/')
+  const unsaved = Array.from(tabs.values())
+    .filter(tab => isAffected(tab.path) && tab.text !== tab.original)
+    .map(tab => tab.path)
+  const warning = unsaved.length
+    ? `\n\nWarning: this will discard unsaved changes in:\n${unsaved.join('\n')}`
+    : ''
+  if (!confirm(`Delete "${path}" from disk?${warning}`)) return
+  await invoke('delete_entry', { path })
+  for (const tab of Array.from(tabs.values())) {
+    if (isAffected(tab.path)) await closeTab(tab, true)
+  }
+  await refreshProject()
+  toast('Deleted ' + path, 'ok')
+}
+
+/* Tabs & Breadcrumbs */
+async function closeTab(tab, force = false) {
+  if (!tab) return
+  if (!force && tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
+  tabs.delete(tab.path)
+  if (modelTab === tab) {
+    modelTab = undefined
+    studioImgData = null
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height)
+    studioMeta = null
+  }
+  if (scene === tab) {
+    clearTimeout(settleTimer)
+    scene = undefined
+    lastText = undefined
+    sceneImgData = null
+    ctx.clearRect(0, 0, view.width, view.height)
+    sceneMeta = null
+    renderF3()
+  }
+  if (active === tab) {
+    active = undefined
+    editor.value = ''
+    const next = Array.from(tabs.keys()).pop()
+    if (next) await open(next)
+    else { updateWelcome(); switchPane('code') }
+  }
+  files()
+  tabBar()
+}
+
+function updateDirtyBadge() {
+  const dirty = Array.from(tabs.values()).filter(t => t.text !== t.original).length
+  $('dirtyCount').hidden = dirty === 0
+  $('dirtyCount').textContent = `${dirty} unsaved`
 }
 
 function tabBar() {
   $('tabs').replaceChildren(...Array.from(tabs.values(), tab => {
+    const dirty = tab.text !== tab.original
     const row = document.createElement('div')
-    row.className = 'tab' + (tab === active ? ' active' : '')
-    const title = tab.path.split('/').pop() + (tab.text !== tab.original ? ' •' : '')
-    row.append(button(title, () => open(tab.path)), button('×', async () => {
-      if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
-      tabs.delete(tab.path)
-      if (modelTab === tab) {
-        modelTab = undefined
-        studioImgData = null
-        previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height)
-        studioMeta = null
-      }
-      if (scene === tab) {
-        clearTimeout(settleTimer)
-        scene = undefined
-        lastText = undefined
-        sceneImgData = null
-        ctx.clearRect(0, 0, view.width, view.height)
-        sceneMeta = null
-        renderF3()
-      }
-      if (active === tab) {
-        active = undefined
-        editor.value = ''
-        const next = tabs.keys().next().value
-        if (next) await open(next)
-        else switchPane('code')
-      }
-      tabBar()
-    }))
+    row.className = 'tab' + (tab === active ? ' active' : '') + (dirty ? ' dirty' : '')
+    row.title = tab.path + (dirty ? ' (modified)' : '')
+    const dot = document.createElement('span')
+    dot.className = 'ext-dot'
+    dot.dataset.ext = fileExtTag(tab.path)
+    const lbl = document.createElement('button')
+    lbl.className = 'tab-label'
+    lbl.textContent = tab.path.split('/').pop()
+    lbl.onclick = run(() => open(tab.path))
+    const closeBtn = document.createElement('button')
+    closeBtn.className = 'tab-close'
+    closeBtn.title = 'Close (Ctrl+W)'
+    const xSpan = document.createElement('span')
+    xSpan.textContent = '×'
+    closeBtn.append(xSpan)
+    closeBtn.onclick = e => { e.stopPropagation(); run(() => closeTab(tab))() }
+    row.onauxclick = e => { if (e.button === 1) { e.preventDefault(); run(() => closeTab(tab))() } }
+    row.oncontextmenu = e => {
+      e.preventDefault()
+      showCtxMenu($('tabMenu'), e.clientX, e.clientY, [
+        { label: 'Save', fn: () => save(tab) },
+        { label: 'Close', fn: () => closeTab(tab) },
+        { label: 'Close Others', fn: async () => { for (const t of Array.from(tabs.values())) if (t !== tab) await closeTab(t) } },
+        { label: 'Close All', fn: async () => { for (const t of Array.from(tabs.values())) await closeTab(t) } },
+        '-',
+        { label: 'Copy Relative Path', fn: () => copyText(tab.path, 'Copied path') },
+        { label: 'Reveal in Folder', fn: () => invoke('reveal_path', { path: tab.path }) },
+      ])
+    }
+    row.append(dot, lbl, closeBtn)
     return row
   }))
   $('save').disabled = !active
+  updateDirtyBadge()
 }
 
+function updateBreadcrumbs() {
+  const bc = $('breadcrumbs')
+  const lang = active ? langLabel(active.path) : ''
+  $('langBadge').textContent = lang
+  $('langFoot').textContent = lang
+  $('langFoot').hidden = !lang || pane !== 'code'
+  $('formatJsonBtn').hidden = !active || !isJson(active.path)
+  if (!active) { bc.replaceChildren(); return }
+  const parts = active.path.split('/')
+  const nodes = []
+  parts.forEach((seg, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement('span')
+      sep.className = 'bc-sep'
+      sep.textContent = '/'
+      nodes.push(sep)
+    }
+    const b = document.createElement('span')
+    b.className = 'bc-seg' + (idx === parts.length - 1 ? ' leaf' : '')
+    b.textContent = seg
+    nodes.push(b)
+  })
+  bc.replaceChildren(...nodes)
+}
+
+function updateWelcome() {
+  const show = !active
+  $('welcome').hidden = !show
+  $('codeHeader').hidden = show
+  $('editorShell').hidden = show
+  if (info) $('welcomeSubtitle').textContent = `${info.name} · ${info.files.length} files · ${info.cli ? 'Engine Online' : 'CLI Offline'}`
+}
+
+/* F3 Debug Overlay */
 function fmt3(v) {
   if (!Array.isArray(v)) return '--'
   return `${Number(v[0]).toFixed(2)}, ${Number(v[1]).toFixed(2)}, ${Number(v[2]).toFixed(2)}`
@@ -119,12 +694,10 @@ function renderF3() {
       `Code     : ${active?.path || 'none'} · ${diagnostics.length} diagnostics`,
     ].join('\n')
   }
-
   const inPlay = !!model?.session
   $('studioF3Btn').classList.toggle('active', inPlay ? playFpsOn : studioF3On)
   $('playFps').hidden = !(pane === 'studio' && inPlay && playFpsOn)
   $('playFps').textContent = `FPS: ${playFps}`
-
   $('studioF3').hidden = !(pane === 'studio' && !inPlay && studioF3On)
   if (!inPlay && studioF3On && studioMeta) {
     const fps = studioMeta.render_ms > 0 ? Math.min(999, Math.round(1000 / studioMeta.render_ms)) : 0
@@ -149,8 +722,9 @@ function toggleF3() {
   renderF3()
 }
 
+/* Open & Save */
 async function importModel(path) {
-  if (!modelTab || !tabs.has(modelTab.path)) throw Error('Open or create a model first (＋ New model), then import')
+  if (!modelTab || !tabs.has(modelTab.path)) throw Error('Open or create a model first (+ New model), then import')
   if (model?.session) throw Error('Stop playback to edit the model')
   if (active !== modelTab) await open(modelTab.path)
   switchPane('studio')
@@ -159,26 +733,47 @@ async function importModel(path) {
 
 async function open(path) {
   if (path.toLowerCase().endsWith('.glb')) return importModel(path)
+  if (active) {
+    active.selectionStart = editor.selectionStart
+    active.selectionEnd = editor.selectionEnd
+    active.scrollTop = editor.scrollTop
+    active.scrollLeft = editor.scrollLeft
+  }
   if (!tabs.has(path)) {
     const original = await invoke('open_file', { path })
-    tabs.set(path, { path, original, text: original })
+    tabs.set(path, { path, original, text: original, selectionStart: 0, selectionEnd: 0, scrollTop: 0, scrollLeft: 0 })
   }
   active = tabs.get(path)
   editor.value = active.text
+  const start = Math.max(0, Math.min(editor.value.length, active.selectionStart || 0))
+  const end = Math.max(start, Math.min(editor.value.length, active.selectionEnd ?? start))
+  editor.setSelectionRange(start, end)
+  editor.scrollTop = active.scrollTop || 0
+  editor.scrollLeft = active.scrollLeft || 0
+  const parts = path.split('/')
+  for (let i = 1; i < parts.length; i++) expandedDirs.add(parts.slice(0, i).join('/'))
   if (path.endsWith('.model.json')) {
     await invoke('select_model', { path, text: active.text })
     modelTab = active
     playing = false
   }
-  if (path.endsWith('.scene.json')) {
+  const isEntityScene = path.endsWith('.scene.json') && isNeonSceneText(active.text)
+  if (isEntityScene) {
     lastText = undefined
     scene = active
     selected = 0
   }
   files()
   tabBar()
-  switchPane(path.endsWith('.model.json') ? 'studio' : path.endsWith('.scene.json') ? 'scene' : 'code')
-  status(path)
+  updateWelcome()
+  updateBreadcrumbs()
+  switchPane(path.endsWith('.model.json') ? 'studio' : isEntityScene ? 'scene' : 'code')
+  updateCursor()
+  status(path.endsWith('.scene.json') && !isEntityScene ? path + ' (render scene JSON)' : path)
+}
+
+function isNeonSceneText(text) {
+  try { return JSON.parse(text)?.format === 'neon.scene' } catch { return false }
 }
 
 async function save(tab = active) {
@@ -187,31 +782,110 @@ async function save(tab = active) {
   await invoke('save_file', { path, original, text })
   tab.original = text
   tabBar()
+  files()
   status('Saved ' + path)
+  toast('Saved ' + path.split('/').pop(), 'ok')
 }
 
-let caretLine = 0
+/* Code Editor, Highlighting, Minimap & Shortcuts */
+function updateMinimapThumb() {
+  if (!showMinimap || wordWrap) return
+  const total = Math.max(1, editor.scrollHeight)
+  const ratio = Math.min(1, editor.clientHeight / total)
+  const mapH = Math.min(minimap.clientHeight || editor.clientHeight, editor.clientHeight)
+  const thumb = $('minimapThumb')
+  const h = Math.max(20, mapH * ratio)
+  const maxTop = Math.max(0, mapH - h)
+  const scrollPct = editor.scrollHeight > editor.clientHeight ? editor.scrollTop / (editor.scrollHeight - editor.clientHeight) : 0
+  thumb.style.height = h + 'px'
+  thumb.style.top = (maxTop * scrollPct) + 'px'
+}
+
+function renderMinimap(rows = null) {
+  if (!showMinimap || wordWrap || !active || editor.value.length > 120000) return
+  const lines = rows || editor.value.split('\n').map(l => [[l, 0x7b8ea8]])
+  const w = 92
+  const rowH = 3
+  const maxLines = Math.min(lines.length, Math.floor(Math.max(editor.clientHeight, 360) / rowH))
+  const scale = lines.length > maxLines ? lines.length / maxLines : 1
+  const h = Math.max(60, Math.min(lines.length * rowH, Math.max(editor.clientHeight, 360)))
+  if (minimap.width !== w || minimap.height !== h) {
+    minimap.width = w
+    minimap.height = h
+  }
+  minimapCtx.clearRect(0, 0, w, h)
+  for (let y = 0; y < maxLines; y++) {
+    const srcIdx = Math.min(lines.length - 1, Math.floor(y * scale))
+    const runs = lines[srcIdx] || []
+    let x = 4
+    for (const [word, color] of runs) {
+      if (!word) continue
+      const text = word.replace(/\t/g, '    ')
+      const trimmed = text.trimStart()
+      const lead = text.length - trimmed.length
+      x += lead * 1.1
+      if (trimmed.length) {
+        const barW = Math.min(w - x - 4, Math.max(2, trimmed.length * 1.15))
+        if (barW > 0 && x < w - 4) {
+          minimapCtx.fillStyle = '#' + (color || 0x7b8ea8).toString(16).padStart(6, '0')
+          minimapCtx.globalAlpha = 0.52
+          minimapCtx.fillRect(x, y * rowH, barW, 2)
+        }
+        x += trimmed.length * 1.15
+      }
+      if (x >= w - 4) break
+    }
+  }
+  minimapCtx.globalAlpha = 1
+  updateMinimapThumb()
+}
+
+$('minimapWrap').onpointerdown = e => {
+  e.preventDefault()
+  const jump = ev => {
+    const rect = $('minimapWrap').getBoundingClientRect()
+    const pct = Math.max(0, Math.min(1, (ev.clientY - rect.top) / Math.max(1, rect.height)))
+    editor.scrollTop = pct * Math.max(0, editor.scrollHeight - editor.clientHeight)
+    scroll()
+  }
+  jump(e)
+  $('minimapWrap').setPointerCapture(e.pointerId)
+  $('minimapWrap').onpointermove = jump
+  $('minimapWrap').onpointerup = () => {
+    $('minimapWrap').onpointermove = null
+    $('minimapWrap').onpointerup = null
+  }
+}
+
 function scroll() {
-  $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
+  editorShell.style.setProperty('--line-top', (12 + caretLine * 22 - editor.scrollTop) + 'px')
   $('syntax').scrollTop = $('numbers').scrollTop = editor.scrollTop
   $('syntax').scrollLeft = editor.scrollLeft
+  updateMinimapThumb()
 }
 
-let gutterKey
 function annotate() {
-  const rows = new Set(diagnostics.filter(d => d.path === active?.path && d.severity === 'error').map(d => d.line))
-  const numbers = document.createDocumentFragment()
+  const errRows = new Map()
+  const warnRows = new Map()
+  for (const d of diagnostics) {
+    if (d.path !== active?.path) continue
+    if (d.severity === 'error') errRows.set(d.line, d.message)
+    else warnRows.set(d.line, d.message)
+  }
   const count = editor.value.split('\n').length
-  const key = [count, ...rows].join(',')
+  const key = [count, caretLine + 1, ...errRows.keys(), 'w', ...warnRows.keys()].join(',')
   if (key === gutterKey) return
   gutterKey = key
+  const frag = document.createDocumentFragment()
   for (let i = 1; i <= count; i++) {
     const line = document.createElement('span')
     line.textContent = i
-    if (rows.has(i)) line.className = 'error'
-    numbers.append(line)
+    if (i === caretLine + 1) line.classList.add('caret-ln')
+    if (errRows.has(i)) { line.classList.add('error'); line.title = errRows.get(i) }
+    else if (warnRows.has(i)) { line.classList.add('warning'); line.title = warnRows.get(i) }
+    frag.append(line)
   }
-  $('numbers').replaceChildren(numbers)
+  $('numbers').replaceChildren(frag)
   scroll()
 }
 
@@ -239,19 +913,100 @@ function highlight() {
     }
     $('syntax').replaceChildren(fragment)
     scroll()
-  }), 100)
+    clearTimeout(minimapTimer)
+    minimapTimer = setTimeout(() => renderMinimap(rows), 60)
+  }), 85)
 }
 
-let scrollFrame
+function updateCursor() {
+  if (!active) return
+  const lines = editor.value.slice(0, editor.selectionStart).split('\n')
+  const prevLine = caretLine
+  caretLine = lines.length - 1
+  const col = lines.at(-1).length + 1
+  const selLen = Math.abs(editor.selectionEnd - editor.selectionStart)
+  $('cursor').textContent = `Ln ${lines.length}, Col ${col}` + (selLen ? ` (${selLen} sel)` : '')
+  editorShell.style.setProperty('--line-top', (12 + caretLine * 22 - editor.scrollTop) + 'px')
+  if (prevLine !== caretLine) annotate()
+}
+
+function jumpToLine(lineNum, col = 1) {
+  const lines = editor.value.split('\n')
+  const target = Math.max(1, Math.min(lines.length, Number(lineNum) || 1))
+  const start = lines.slice(0, target - 1).reduce((n, l) => n + l.length + 1, 0)
+  const offset = Math.min(editor.value.length, start + Math.max(0, (Number(col) || 1) - 1))
+  editor.focus()
+  editor.setSelectionRange(offset, offset)
+  editor.scrollTop = Math.max(0, (target - 5) * 22)
+  updateCursor()
+  scroll()
+}
+
+function commentPrefix(path) {
+  const ext = fileExtTag(path || '')
+  if (['py', 'sh', 'cmake', 'yml', 'yaml', 'toml'].includes(ext)) return '#'
+  if (['css', 'html', 'json', 'scene', 'model', 'neon', 'md', 'txt'].includes(ext)) return null
+  return '//'
+}
+
+function toggleLineComment() {
+  const pfx = commentPrefix(active?.path)
+  if (!pfx || editor.readOnly) return
+  const { value, selectionStart: s, selectionEnd: e } = editor
+  const first = value.slice(0, s).lastIndexOf('\n') + 1
+  const lastIdx = value.indexOf('\n', e)
+  const end = lastIdx < 0 ? value.length : lastIdx
+  const lines = value.slice(first, end).split('\n')
+  const nonEmpty = lines.filter(l => l.trim().length > 0)
+  const uncomment = nonEmpty.length > 0 && nonEmpty.every(l => l.trimStart().startsWith(pfx))
+  const re = new RegExp('^(\\s*)' + pfx.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' ?')
+  const changed = lines.map(l => {
+    if (!l.trim()) return l
+    return uncomment ? l.replace(re, '$1') : pfx + ' ' + l
+  })
+  editor.setRangeText(changed.join('\n'), first, end, 'select')
+  editor.oninput()
+}
+
+function duplicateLine() {
+  if (editor.readOnly) return
+  const { value, selectionStart: s, selectionEnd: e } = editor
+  const first = value.slice(0, s).lastIndexOf('\n') + 1
+  const lastIdx = value.indexOf('\n', e)
+  const end = lastIdx < 0 ? value.length : lastIdx
+  const chunk = value.slice(first, end)
+  editor.setRangeText('\n' + chunk, end, end, 'end')
+  editor.oninput()
+}
+
+function moveLine(dir) {
+  if (editor.readOnly) return
+  const { value, selectionStart: s } = editor
+  const lines = value.split('\n')
+  const idx = value.slice(0, s).split('\n').length - 1
+  const swap = idx + dir
+  if (swap < 0 || swap >= lines.length) return
+  const col = s - (value.slice(0, s).lastIndexOf('\n') + 1)
+  ;[lines[idx], lines[swap]] = [lines[swap], lines[idx]]
+  editor.value = lines.join('\n')
+  const newStart = lines.slice(0, swap).reduce((n, l) => n + l.length + 1, 0)
+  const pos = newStart + Math.min(col, lines[swap].length)
+  editor.setSelectionRange(pos, pos)
+  editor.oninput()
+}
+
+async function formatActiveJson() {
+  if (!active || !isJson(active.path)) return
+  const pretty = await invoke('format_json', { text: editor.value })
+  editor.value = pretty
+  editor.oninput()
+  toast('Formatted JSON', 'ok')
+}
+
 editor.onscroll = () => {
   if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; scroll() })
 }
-editor.onselectionchange = () => {
-  const lines = editor.value.slice(0, editor.selectionStart).split('\n')
-  caretLine = lines.length - 1
-  $('code').style.setProperty('--line-top', (14 + caretLine * 22 - editor.scrollTop) + 'px')
-  $('cursor').textContent = 'Ln ' + lines.length + '  Col ' + (lines.at(-1).length + 1)
-}
+for (const ev of ['selectionchange', 'keyup', 'click', 'mouseup']) editor.addEventListener(ev, updateCursor)
 editor.oninput = () => {
   if (!active) return
   if (diagnostics.some(d => d.path === active.path)) {
@@ -260,60 +1015,189 @@ editor.oninput = () => {
   }
   const wasDirty = active.text !== active.original
   active.text = editor.value
-  if (wasDirty !== (active.text !== active.original)) tabBar()
+  if (wasDirty !== (active.text !== active.original)) { tabBar(); files() }
+  updateCursor()
   highlight()
 }
+
+const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" }
+const CLOSERS = new Set(Object.values(PAIRS))
 editor.onkeydown = event => {
-  if (event.ctrlKey && event.key.toLowerCase() === 'f') {
+  const mod = event.ctrlKey || event.metaKey
+  const k = event.key.toLowerCase()
+  if (mod && k === 'f') { event.preventDefault(); openFindBar(false); return }
+  if (mod && k === 'h') { event.preventDefault(); openFindBar(true); return }
+  if (mod && k === 'g') { event.preventDefault(); run(actions.gotoLine)(); return }
+  if (mod && k === '/') { event.preventDefault(); toggleLineComment(); return }
+  if (mod && event.shiftKey && k === 'd') { event.preventDefault(); duplicateLine(); return }
+  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    event.preventDefault(); moveLine(event.key === 'ArrowUp' ? -1 : 1); return
+  }
+  if (event.key === 'Escape' && !$('findBar').hidden) { $('findClose').click(); return }
+  if (editor.readOnly || mod) return
+
+  const { value, selectionStart: start, selectionEnd: end } = editor
+  if (event.key === 'Enter' && start === end) {
     event.preventDefault()
-    $('findBar').hidden = false
-    const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd)
-    if (sel && !sel.includes('\n')) $('findText').value = sel
-    $('findText').focus()
-    $('findText').select()
+    const lineStart = value.slice(0, start).lastIndexOf('\n') + 1
+    const line = value.slice(lineStart, start)
+    const indent = (line.match(/^\s*/) || [''])[0]
+    const prev = value[start - 1]
+    const next = value[start]
+    const opens = prev === '{' || prev === '[' || prev === '(' || prev === ':'
+    if (opens && (next === '}' || next === ']' || next === ')')) {
+      const insert = '\n' + indent + '    \n' + indent
+      editor.setRangeText(insert, start, end, 'end')
+      editor.selectionStart = editor.selectionEnd = start + indent.length + 5
+    } else {
+      editor.setRangeText('\n' + indent + (opens ? '    ' : ''), start, end, 'end')
+    }
+    editor.oninput()
     return
   }
-  if (event.key !== 'Tab' || editor.readOnly || event.ctrlKey) return
-  event.preventDefault()
-  const { value, selectionStart: start, selectionEnd: end } = editor
-  if (start === end && !event.shiftKey) {
-    editor.setRangeText('    ', start, end, 'end')
-  } else {
-    const first = value.slice(0, start).lastIndexOf('\n') + 1
-    const last = end > start && value[end - 1] === '\n' ? end - 1 : end
-    const lines = value.slice(first, last).split('\n')
-    const changed = lines.map(line => event.shiftKey ? line.replace(/^( {1,4}|\t)/, '') : '    ' + line)
-    editor.setRangeText(changed.join('\n'), first, last, 'select')
-    if (start === end) editor.selectionStart = editor.selectionEnd
+  if (event.key === 'Backspace' && start === end && start > 0 && PAIRS[value[start - 1]] === value[start]) {
+    event.preventDefault()
+    editor.setRangeText('', start - 1, start + 1, 'end')
+    editor.oninput()
+    return
   }
-  editor.oninput()
+  if (PAIRS[event.key] && !event.altKey) {
+    if (start !== end) {
+      event.preventDefault()
+      const sel = value.slice(start, end)
+      editor.setRangeText(event.key + sel + PAIRS[event.key], start, end, 'select')
+      editor.setSelectionRange(start + 1, end + 1)
+      editor.oninput()
+      return
+    }
+    if (event.key === value[start] && CLOSERS.has(event.key)) {
+      event.preventDefault()
+      editor.setSelectionRange(start + 1, start + 1)
+      return
+    }
+    const next = value[start]
+    if (!next || /[\s)\]}:,;]/.test(next)) {
+      event.preventDefault()
+      editor.setRangeText(event.key + PAIRS[event.key], start, end, 'end')
+      editor.setSelectionRange(start + 1, start + 1)
+      editor.oninput()
+      return
+    }
+  } else if (CLOSERS.has(event.key) && start === end && value[start] === event.key) {
+    event.preventDefault()
+    editor.setSelectionRange(start + 1, start + 1)
+    return
+  }
+  if (event.key === 'Tab') {
+    event.preventDefault()
+    if (start === end && !event.shiftKey) {
+      editor.setRangeText('    ', start, end, 'end')
+    } else {
+      const first = value.slice(0, start).lastIndexOf('\n') + 1
+      const last = end > start && value[end - 1] === '\n' ? end - 1 : end
+      const lines = value.slice(first, last).split('\n')
+      const changed = lines.map(l => event.shiftKey ? l.replace(/^( {1,4}|\t)/, '') : '    ' + l)
+      editor.setRangeText(changed.join('\n'), first, last, 'select')
+      if (start === end) editor.selectionStart = editor.selectionEnd
+    }
+    editor.oninput()
+  }
+}
+
+/* Find & Replace */
+function openFindBar(showReplace) {
+  $('findBar').hidden = false
+  $('replaceRow').hidden = !showReplace
+  const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd)
+  if (sel && !sel.includes('\n')) $('findText').value = sel
+  $('findText').focus()
+  $('findText').select()
+  updateFindCount()
+}
+
+function findIndices(query) {
+  if (!query) return []
+  const text = findCaseSensitive ? editor.value : editor.value.toLowerCase()
+  const needle = findCaseSensitive ? query : query.toLowerCase()
+  const out = []
+  let idx = 0
+  while ((idx = text.indexOf(needle, idx)) >= 0) {
+    out.push(idx)
+    idx += Math.max(1, needle.length)
+    if (out.length > 5000) break
+  }
+  return out
+}
+
+function updateFindCount() {
+  const q = $('findText').value
+  if (!q) { $('findResult').textContent = ''; return }
+  const hits = findIndices(q)
+  if (!hits.length) { $('findResult').textContent = '0 / 0'; return }
+  const cur = hits.findIndex(i => i >= editor.selectionStart)
+  $('findResult').textContent = `${cur >= 0 ? cur + 1 : 1} / ${hits.length}`
 }
 
 function findMatch(backward) {
-  const query = $('findText').value
-  if (!query) return
-  const text = editor.value
-  let index = backward ? (editor.selectionStart >= query.length ?
-    text.lastIndexOf(query, editor.selectionStart - query.length) : -1) :
-    text.indexOf(query, editor.selectionEnd)
-  if (index < 0) index = backward ? text.lastIndexOf(query) : text.indexOf(query)
-  $('findResult').textContent = index < 0 ? 'No matches' : ''
-  if (index < 0) return
-  editor.setSelectionRange(index, index + query.length)
-  const prefix = text.slice(0, index)
-  editor.scrollTop = (prefix.split('\n').length - 1) * 22 - editor.clientHeight / 2
-  const column = prefix.slice(prefix.lastIndexOf('\n') + 1).replaceAll('\t', '    ').length
-  editor.scrollLeft = column * 8.4 - editor.clientWidth / 2
+  const q = $('findText').value
+  if (!q) return
+  const hits = findIndices(q)
+  if (!hits.length) { $('findResult').textContent = '0 / 0'; return }
+  let idx
+  if (backward) {
+    idx = [...hits].reverse().find(i => i < editor.selectionStart)
+    if (idx === undefined) idx = hits.at(-1)
+  } else {
+    idx = hits.find(i => i >= editor.selectionEnd)
+    if (idx === undefined) idx = hits[0]
+  }
+  editor.setSelectionRange(idx, idx + q.length)
+  const prefix = editor.value.slice(0, idx)
+  editor.scrollTop = Math.max(0, (prefix.split('\n').length - 1) * 22 - editor.clientHeight / 2)
+  updateCursor()
   scroll()
+  $('findResult').textContent = `${hits.indexOf(idx) + 1} / ${hits.length}`
+}
+
+$('findText').oninput = updateFindCount
+$('findCase').onclick = () => {
+  findCaseSensitive = !findCaseSensitive
+  $('findCase').classList.toggle('active', findCaseSensitive)
+  updateFindCount()
 }
 $('findNext').onclick = () => findMatch(false)
 $('findPrev').onclick = () => findMatch(true)
 $('findClose').onclick = () => { $('findBar').hidden = true; editor.focus() }
+$('replaceOne').onclick = () => {
+  const q = $('findText').value
+  if (!q || editor.readOnly) return
+  const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd)
+  const eq = findCaseSensitive ? sel === q : sel.toLowerCase() === q.toLowerCase()
+  if (eq) {
+    editor.setRangeText($('replaceText').value, editor.selectionStart, editor.selectionEnd, 'end')
+    editor.oninput()
+  }
+  findMatch(false)
+}
+$('replaceAll').onclick = () => {
+  const q = $('findText').value
+  if (!q || editor.readOnly) return
+  const hits = findIndices(q)
+  if (!hits.length) return
+  const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(esc, findCaseSensitive ? 'g' : 'gi')
+  editor.value = editor.value.replace(re, $('replaceText').value)
+  editor.oninput()
+  toast(`Replaced ${hits.length} occurrences`, 'ok')
+  updateFindCount()
+}
 $('findBar').onkeydown = event => {
   if (event.key === 'Escape') $('findClose').click()
   if (event.key === 'Enter' && event.target === $('findText')) findMatch(event.shiftKey)
+  if (event.key === 'Enter' && event.target === $('replaceText')) $('replaceOne').click()
 }
 
+/* Panes */
 function switchPane(id) {
   levelMode = false
   $('levelBtn').classList.remove('active')
@@ -321,29 +1205,64 @@ function switchPane(id) {
   if (modelViewport) id = 'studio'
   pane = id
   $('saveImage').hidden = id !== 'scene' && id !== 'studio'
-  $('cursor').hidden = id !== 'code'
-  for (const article of document.querySelectorAll('article')) article.hidden = article.id !== id
+  $('cursor').hidden = id !== 'code' || !active
+  $('langFoot').hidden = id !== 'code' || !active
+  for (const article of document.querySelectorAll('#workspaceBody > article')) article.hidden = article.id !== id
   for (const b of document.querySelectorAll('[data-pane]')) b.classList.toggle('active', b.dataset.pane === (modelViewport ? 'scene' : id))
   if (id === 'code') {
+    updateWelcome()
     editor.readOnly = !active
-    highlight()
-    editor.focus()
+    if (active) { highlight(); editor.focus() }
   }
   if (id === 'scene') draw('frame')
   if (id === 'studio' && !playing) run(() => studio('refresh'))()
   if (id !== 'studio' && playing) run(() => studio('pause'))()
+  if (id === 'mcp') renderMcpTools()
   inspector()
   renderF3()
 }
 
-function insSection(title) {
+/* Inspector Builders (Collapsible Accordion Sections + Colored XYZ Inputs) */
+function insSection(title, key = title, defaultOpen = true) {
   const sec = document.createElement('div')
-  sec.className = 'ins-section'
-  const h = document.createElement('div')
-  h.className = 'ins-title'
-  h.textContent = title
-  sec.append(h)
+  const isOpen = defaultOpen ? !collapsedSections.has(key) : collapsedSections.has('open:' + key)
+  sec.className = 'ins-section' + (isOpen ? ' open' : '')
+  const head = document.createElement('button')
+  head.type = 'button'
+  head.className = 'ins-title'
+  const span = document.createElement('span')
+  span.textContent = title
+  head.append(span, chevronSvg())
+  head.onclick = () => {
+    const nowOpen = sec.classList.toggle('open')
+    if (defaultOpen) {
+      if (nowOpen) collapsedSections.delete(key)
+      else collapsedSections.add(key)
+    } else {
+      if (nowOpen) collapsedSections.add('open:' + key)
+      else collapsedSections.delete('open:' + key)
+    }
+  }
+  const body = document.createElement('div')
+  body.className = 'ins-body'
+  sec.append(head, body)
+  sec._body = body
+  sec.add = (...nodes) => body.append(...nodes)
   return sec
+}
+
+function axisInput(axis, value, step, title, onChange, min = undefined) {
+  const wrap = document.createElement('div')
+  wrap.className = `axis-wrap ax-${axis}`
+  const inp = document.createElement('input')
+  inp.type = 'number'
+  inp.step = String(step)
+  if (min !== undefined) inp.min = String(min)
+  inp.value = Number(value).toFixed(step < 0.1 ? 2 : 1)
+  inp.title = title
+  inp.onchange = run(() => onChange(Number(inp.value)))
+  wrap.append(inp)
+  return wrap
 }
 
 function sliderField(label, min, max, step, value, onChange) {
@@ -355,56 +1274,78 @@ function sliderField(label, min, max, step, value, onChange) {
   input.type = 'range'; input.min = min; input.max = max; input.step = step; input.value = value
   const readout = document.createElement('span')
   readout.className = 'ins-val'
-  readout.textContent = Number(value).toFixed(step < 0.01 ? 4 : step < 0.1 ? 2 : 1)
-  input.oninput = () => { readout.textContent = Number(input.value).toFixed(step < 0.01 ? 4 : step < 0.1 ? 2 : 1) }
+  const fmt = v => Number(v).toFixed(step < 0.01 ? 4 : step < 0.1 ? 2 : 1)
+  readout.textContent = fmt(value)
+  input.oninput = () => { readout.textContent = fmt(input.value) }
   input.onchange = run(() => onChange(Number(input.value)))
   row.append(name, input, readout)
   return row
 }
 
-function toggleChip(label, on, onClick) {
-  return button(label, onClick, on, 'ins-chip')
-}
-function rgbToHex(rgb) {
-  return '#' + rgb.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('')
-}
-function hexToRgb(hex) {
-  return [
-    parseInt(hex.slice(1, 3), 16) / 255,
-    parseInt(hex.slice(3, 5), 16) / 255,
-    parseInt(hex.slice(5, 7), 16) / 255,
-  ]
+const toggleChip = (label, on, onClick) => button(label, onClick, on, 'ins-chip')
+const rgbToHex = rgb => '#' + rgb.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('')
+const hexToRgb = hex => [parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255]
+
+const levelBuilderText = doc => doc ? JSON.stringify(doc, null, 2) + '\n' : ''
+const levelBuilderDirty = () => (configDoc && levelBuilderText(configDoc) !== configBaseline)
+  || (levelDoc && levelBuilderText(levelDoc) !== levelBaseline)
+const dirtyLevelTab = path => {
+  const tab = tabs.get(path)
+  return tab && tab.text !== tab.original ? tab : null
 }
 
 async function openLevelBuilder() {
-  if (!info.files.includes('level.neon.json') || !info.files.includes('game.neon.json')) {
-    await actions.newGame()
+  if (!info.files.includes('level.neon.json') || !info.files.includes('game.neon.json')) await actions.newGame()
+  if (levelBuilderDirty()) {
+    levelMode = true
+    if (shell.classList.contains('no-inspector')) actions.toggleInspector()
+    $('levelBtn').classList.add('active')
+    inspector()
+    return
   }
-  levelOriginal = await invoke('open_file', { path: 'level.neon.json' })
-  levelDoc = JSON.parse(levelOriginal)
-  configOriginal = await invoke('open_file', { path: 'game.neon.json' })
-  configDoc = JSON.parse(configOriginal)
+  const loadBuilderFile = async path => {
+    const tab = dirtyLevelTab(path)
+    const text = tab ? tab.text : await invoke('open_file', { path })
+    return { text, original: tab ? tab.original : text }
+  }
+  const level = await loadBuilderFile('level.neon.json')
+  const config = await loadBuilderFile('game.neon.json')
+  levelOriginal = level.original
+  levelDoc = JSON.parse(level.text)
+  configOriginal = config.original
+  configDoc = JSON.parse(config.text)
   levelMode = true
+  if (shell.classList.contains('no-inspector')) actions.toggleInspector()
   $('levelBtn').classList.add('active')
   inspector()
+  levelBaseline = levelBuilderText(levelDoc)
+  configBaseline = levelBuilderText(configDoc)
 }
 
 async function saveLevelAndConfig(playAfter = false) {
-  const writeIfChanged = async (path, doc, orig) => {
-    const text = JSON.stringify(doc, null, 2) + '\n'
+  const pending = [
+    ['game.neon.json', configDoc, configOriginal],
+    ['level.neon.json', levelDoc, levelOriginal],
+  ].filter(([, doc]) => doc)
+    .map(([path, doc, orig]) => ({ path, text: levelBuilderText(doc), orig }))
+  const conflicts = pending.filter(({ path }) => dirtyLevelTab(path))
+  if (conflicts.length) {
+    throw Error(`Cannot save builder changes while ${conflicts.map(({ path }) => path).join(' and ')} has unsaved editor changes. Save or discard that tab first.`)
+  }
+  const writeIfChanged = async ({ path, text, orig }) => {
     if (text === orig) return orig
     await invoke('save_file', { path, original: orig, text })
     const tab = tabs.get(path)
-    if (tab) {
-      tab.original = tab.text = text
-      if (active === tab) editor.value = text
-      tabBar()
-    }
+    if (tab) { tab.original = tab.text = text; if (active === tab) editor.value = text; tabBar() }
     return text
   }
-  if (configDoc) configOriginal = await writeIfChanged('game.neon.json', configDoc, configOriginal)
-  if (levelDoc) levelOriginal = await writeIfChanged('level.neon.json', levelDoc, levelOriginal)
+  for (const item of pending) {
+    const saved = await writeIfChanged(item)
+    if (item.path === 'game.neon.json') { configOriginal = saved; configBaseline = item.text }
+    else { levelOriginal = saved; levelBaseline = item.text }
+  }
   status('Saved game rules & level')
+  toast('Saved game rules & level', 'ok')
   if (playAfter) {
     if (model?.session) await studio('stop')
     await actions.play()
@@ -416,291 +1357,190 @@ function renderLevelInspector(panel) {
   heading.textContent = 'Game & Level Builder'
   panel.replaceChildren(heading)
 
-  const act = insSection('Publish & Export')
+  const act = insSection('Publish & Export', 'lvl-act')
   const row = document.createElement('div')
   row.className = 'ins-grid-2'
   row.append(
     button('Save Level', () => saveLevelAndConfig(false), false, 'ins-chip'),
-    button('▶ Save & Play', () => saveLevelAndConfig(true), false, 'play-btn'),
+    button('Save & Play', () => saveLevelAndConfig(true), false, 'play-btn'),
   )
-  act.append(row)
-  act.append(button('Export…', actions.exportExe, false, 'accent-outline'))
+  act.add(row, button('Export Standalone…', actions.exportExe, false, 'accent-outline'))
   panel.append(act)
 
   if (configDoc) {
-    const rules = insSection('Game Rules (game.neon.json)')
+    const rules = insSection('Game Rules', 'lvl-rules')
     const seedRow = document.createElement('div')
     seedRow.className = 'ins-field'
-    seedRow.innerHTML = '<span>World Seed</span>'
+    const seedLbl = document.createElement('span'); seedLbl.textContent = 'World Seed'
     const seedInp = document.createElement('input')
     seedInp.type = 'number'; seedInp.step = '1'; seedInp.value = configDoc.seed ?? 421337
-    seedInp.onchange = () => {
-      configDoc.seed = Math.max(0, Math.round(Number(seedInp.value)))
-      if (levelDoc) levelDoc.seed = configDoc.seed
-    }
-    const randSeed = button('🎲', () => {
+    seedInp.onchange = () => { configDoc.seed = Math.max(0, Math.round(Number(seedInp.value))); if (levelDoc) levelDoc.seed = configDoc.seed }
+    const randSeed = button('Roll', () => {
       const next = Math.floor(Math.random() * 999999) + 1
-      configDoc.seed = next; seedInp.value = next
-      if (levelDoc) levelDoc.seed = next
+      configDoc.seed = next; seedInp.value = next; if (levelDoc) levelDoc.seed = next
     }, false, 'ins-chip')
-    randSeed.title = 'Randomize World Seed'
-    seedRow.append(seedInp, randSeed)
-    rules.append(seedRow)
-
-    const fields = [
-      ['speed', 'Run Speed', 1, 30, 0.5],
-      ['sprint_mult', 'Sprint ×', 1, 3, 0.05],
-      ['jump', 'Jump Force', 2, 25, 0.5],
-      ['max_jumps', 'Max Jumps', 1, 4, 1],
-      ['gravity', 'Gravity', 1, 60, 1],
-      ['lives', 'Lives', 1, 20, 1],
-      ['friction', 'Friction', 0, 30, 0.5],
-      ['pickup_radius', 'Pickup Rad', 0.2, 4, 0.05],
-      ['pickup_value', 'Pickup Pts', 1, 200, 1],
-      ['goal_radius', 'Goal Rad', 0.5, 8, 0.25],
-      ['prop_count', 'Seed Props', 0, 40, 1],
-      ['time_limit', 'Time (s)', 10, 600, 5],
-    ]
-    for (const [key, label, min, max, step] of fields) {
-      rules.append(sliderField(label, min, max, step, configDoc[key] ?? min, v => { configDoc[key] = v }))
-    }
-    rules.append(toggleChip(
-      (configDoc.sound_enabled ?? true) ? 'Audio FX: ON' : 'Audio FX: OFF',
-      configDoc.sound_enabled ?? true,
-      () => { configDoc.sound_enabled = !(configDoc.sound_enabled ?? true); inspector() },
-    ))
+    seedRow.append(seedLbl, seedInp, randSeed)
+    rules.add(seedRow)
+    for (const [key, label, min, max, step] of [
+      ['speed', 'Run Speed', 1, 30, 0.5], ['sprint_mult', 'Sprint ×', 1, 3, 0.05],
+      ['jump', 'Jump Force', 2, 25, 0.5], ['max_jumps', 'Max Jumps', 1, 4, 1],
+      ['gravity', 'Gravity', 1, 60, 1], ['lives', 'Lives', 1, 20, 1],
+      ['friction', 'Friction', 0, 30, 0.5], ['pickup_radius', 'Pickup Rad', 0.2, 4, 0.05],
+      ['pickup_value', 'Pickup Pts', 1, 200, 1], ['goal_radius', 'Goal Rad', 0.5, 8, 0.25],
+      ['prop_count', 'Seed Props', 0, 40, 1], ['time_limit', 'Time (s)', 10, 600, 5],
+    ]) rules.add(sliderField(label, min, max, step, configDoc[key] ?? min, v => { configDoc[key] = v }))
+    rules.add(toggleChip((configDoc.sound_enabled ?? true) ? 'Audio FX: ON' : 'Audio FX: OFF', configDoc.sound_enabled ?? true,
+      () => { configDoc.sound_enabled = !(configDoc.sound_enabled ?? true); inspector() }))
     panel.append(rules)
 
-    const camSec = insSection('Camera Rig')
-    camSec.append(sliderField('Distance', 3, 20, 0.2, configDoc.cam_distance ?? 6.8, v => { configDoc.cam_distance = v }))
-    camSec.append(sliderField('Pitch', 0.08, 1.2, 0.02, configDoc.cam_pitch ?? 0.38, v => { configDoc.cam_pitch = v }))
-    camSec.append(sliderField('FOV (°)', 38, 100, 1, configDoc.cam_fov_deg ?? 54, v => { configDoc.cam_fov_deg = v }))
+    const camSec = insSection('Camera Rig', 'lvl-cam', false)
+    camSec.add(
+      sliderField('Distance', 3, 20, 0.2, configDoc.cam_distance ?? 6.8, v => { configDoc.cam_distance = v }),
+      sliderField('Pitch', 0.08, 1.2, 0.02, configDoc.cam_pitch ?? 0.38, v => { configDoc.cam_pitch = v }),
+      sliderField('FOV (°)', 38, 100, 1, configDoc.cam_fov_deg ?? 54, v => { configDoc.cam_fov_deg = v }),
+    )
     panel.append(camSec)
 
-    const envSec = insSection('World Environment & Post-FX')
-    const atmoRow = document.createElement('div')
-    atmoRow.className = 'ins-field'
-    atmoRow.innerHTML = '<span>Mood</span>'
+    const envSec = insSection('Environment & Post-FX', 'lvl-env', false)
+    const atmoRow = document.createElement('div'); atmoRow.className = 'ins-field'
+    const atmoLbl = document.createElement('span'); atmoLbl.textContent = 'Mood'
     const atmoSel = document.createElement('select')
-    for (const [id, lbl] of [['golden_hour', 'Golden Hour'], ['high_noon', 'High Noon'], ['cyber_dusk', 'Cyber Dusk'], ['midnight', 'Midnight']]) {
-      atmoSel.add(new Option(lbl, id))
-    }
+    for (const [id, lbl] of [['golden_hour', 'Golden Hour'], ['high_noon', 'High Noon'], ['cyber_dusk', 'Cyber Dusk'], ['midnight', 'Midnight']]) atmoSel.add(new Option(lbl, id))
     atmoSel.value = configDoc.atmosphere || 'golden_hour'
     atmoSel.onchange = () => { configDoc.atmosphere = atmoSel.value }
-    atmoRow.append(atmoSel)
-    envSec.append(atmoRow)
-
-    const qualRow = document.createElement('div')
-    qualRow.className = 'ins-field'
-    qualRow.innerHTML = '<span>Quality</span>'
+    atmoRow.append(atmoLbl, atmoSel)
+    const qualRow = document.createElement('div'); qualRow.className = 'ins-field'
+    const qualLbl = document.createElement('span'); qualLbl.textContent = 'Quality'
     const qualSel = document.createElement('select')
-    for (const [id, lbl] of [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['very_high', 'Very High'], ['extra_high', 'Extra High']]) {
-      qualSel.add(new Option(lbl, id))
-    }
+    for (const [id, lbl] of [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['very_high', 'Very High'], ['extra_high', 'Extra High']]) qualSel.add(new Option(lbl, id))
     qualSel.value = configDoc.quality || 'high'
     qualSel.onchange = () => { configDoc.quality = qualSel.value }
-    qualRow.append(qualSel)
-    envSec.append(qualRow)
-
+    qualRow.append(qualLbl, qualSel)
+    envSec.add(atmoRow, qualRow)
     for (const [key, label, min, max, step, def] of [
-      ['sun_elevation', 'Sun Elev', 6, 85, 1, 34],
-      ['sun_azimuth', 'Sun Azim', -180, 180, 5, -42],
-      ['sun_intensity', 'Sun Power', 0.2, 5.0, 0.1, 2.35],
-      ['exposure', 'Exposure', 0.25, 2.0, 0.05, 0.78],
-      ['bloom', 'Bloom', 0.0, 1.4, 0.05, 0.36],
-      ['fog_density', 'Fog', 0.0, 0.012, 0.0005, 0.00045],
-      ['vignette', 'Vignette', 0.0, 0.75, 0.05, 0.22],
-      ['contrast', 'Contrast', 0.8, 1.35, 0.02, 1.06],
+      ['sun_elevation', 'Sun Elev', 6, 85, 1, 34], ['sun_azimuth', 'Sun Azim', -180, 180, 5, -42],
+      ['sun_intensity', 'Sun Power', 0.2, 5.0, 0.1, 2.35], ['exposure', 'Exposure', 0.25, 2.0, 0.05, 0.78],
+      ['bloom', 'Bloom', 0.0, 1.4, 0.05, 0.36], ['fog_density', 'Fog', 0.0, 0.012, 0.0005, 0.00045],
+      ['vignette', 'Vignette', 0.0, 0.75, 0.05, 0.22], ['contrast', 'Contrast', 0.8, 1.35, 0.02, 1.06],
       ['saturation', 'Saturation', 0.2, 1.8, 0.05, 1.10],
-    ]) {
-      envSec.append(sliderField(label, min, max, step, configDoc[key] ?? def, v => { configDoc[key] = v }))
-    }
-    const eTog = document.createElement('div')
-    eTog.className = 'ins-row'
+    ]) envSec.add(sliderField(label, min, max, step, configDoc[key] ?? def, v => { configDoc[key] = v }))
+    const eTog = document.createElement('div'); eTog.className = 'ins-row'
     for (const [k, lbl] of [['clouds', 'Clouds'], ['reflections', 'Reflect'], ['fxaa', 'FXAA'], ['anamorphic', 'Flare']]) {
       const on = configDoc[k] ?? true
       eTog.append(toggleChip(lbl, on, () => { configDoc[k] = !on; inspector() }))
     }
-    envSec.append(eTog)
+    envSec.add(eTog)
     panel.append(envSec)
   }
 
   if (levelDoc) {
-    const sp = insSection('Spawn & Goal Portal')
-    const spLbl = document.createElement('div')
-    spLbl.className = 'ins-field'
-    spLbl.innerHTML = '<span>Spawn</span>'
-    const spGrid = document.createElement('div')
-    spGrid.className = 'ins-grid-3'; spGrid.style.flex = '1'
+    const sp = insSection('Spawn & Goal Portal', 'lvl-spawn')
     levelDoc.spawn = levelDoc.spawn || [0, 0.9, 6]
-    for (let a = 0; a < 3; a++) {
-      const inp = document.createElement('input')
-      inp.type = 'number'; inp.step = '0.2'; inp.value = levelDoc.spawn[a]
-      inp.onchange = () => { levelDoc.spawn[a] = Number(inp.value) }
-      spGrid.append(inp)
-    }
-    spLbl.append(spGrid)
-    sp.append(spLbl)
-
+    const spLbl = document.createElement('div'); spLbl.className = 'ins-field'
+    const spS = document.createElement('span'); spS.textContent = 'Spawn'
+    const spGrid = document.createElement('div'); spGrid.className = 'ins-grid-3'; spGrid.style.flex = '1'
+    for (let a = 0; a < 3; a++) spGrid.append(axisInput(a, levelDoc.spawn[a], 0.2, 'Spawn ' + 'XYZ'[a], v => { levelDoc.spawn[a] = v }))
+    spLbl.append(spS, spGrid)
+    sp.add(spLbl)
     const hasGoal = Array.isArray(levelDoc.goal)
-    sp.append(toggleChip(hasGoal ? 'Goal Portal: ON' : 'Goal Portal: OFF (Collect All)', hasGoal, () => {
-      levelDoc.goal = hasGoal ? null : [0, 3.8, -11.5]
-      inspector()
+    sp.add(toggleChip(hasGoal ? 'Goal Portal: ON' : 'Goal Portal: OFF (Collect All)', hasGoal, () => {
+      levelDoc.goal = hasGoal ? null : [0, 3.8, -11.5]; inspector()
     }))
     if (hasGoal) {
-      const goalLbl = document.createElement('div')
-      goalLbl.className = 'ins-field'
-      goalLbl.innerHTML = '<span>Goal</span>'
-      const gGrid = document.createElement('div')
-      gGrid.className = 'ins-grid-3'; gGrid.style.flex = '1'
-      for (let a = 0; a < 3; a++) {
-        const inp = document.createElement('input')
-        inp.type = 'number'; inp.step = '0.5'; inp.value = levelDoc.goal[a]
-        inp.onchange = () => { levelDoc.goal[a] = Number(inp.value) }
-        gGrid.append(inp)
-      }
-      goalLbl.append(gGrid)
-      sp.append(goalLbl)
+      const gl = document.createElement('div'); gl.className = 'ins-field'
+      const gs = document.createElement('span'); gs.textContent = 'Goal'
+      const gg = document.createElement('div'); gg.className = 'ins-grid-3'; gg.style.flex = '1'
+      for (let a = 0; a < 3; a++) gg.append(axisInput(a, levelDoc.goal[a], 0.5, 'Goal ' + 'XYZ'[a], v => { levelDoc.goal[a] = v }))
+      gl.append(gs, gg)
+      sp.add(gl)
     }
     panel.append(sp)
 
-    const lightsSec = insSection(`Point Lights (${(levelDoc.lights || []).length})`)
     levelDoc.lights = levelDoc.lights || []
-    lightsSec.append(button('＋ Add Light', () => {
-      levelDoc.lights.push({ position: [0, 3.2, 0], color: [0.2, 0.9, 1.0], intensity: 10.0, radius: 13.0 })
-      inspector()
+    const lightsSec = insSection(`Point Lights (${levelDoc.lights.length})`, 'lvl-lights', false)
+    lightsSec.add(button('＋ Add Light', () => {
+      levelDoc.lights.push({ position: [0, 3.2, 0], color: [0.2, 0.9, 1.0], intensity: 10.0, radius: 13.0 }); inspector()
     }, false, 'ins-chip'))
     levelDoc.lights.forEach((lt, i) => {
-      const card = document.createElement('div')
-      card.className = 'ins-card'
-      const top = document.createElement('div')
-      top.className = 'ins-row'
-      const lbl = document.createElement('strong')
-      lbl.textContent = `Light #${i + 1}`; lbl.style.fontSize = '11px'
-      const pick = document.createElement('input')
-      pick.type = 'color'; pick.value = rgbToHex(lt.color || [0.2, 0.9, 1.0])
+      const card = document.createElement('div'); card.className = 'ins-card'
+      const top = document.createElement('div'); top.className = 'ins-row'
+      const lbl = document.createElement('strong'); lbl.textContent = `Light #${i + 1}`; lbl.style.fontSize = '11px'
+      const pick = document.createElement('input'); pick.type = 'color'; pick.value = rgbToHex(lt.color || [0.2, 0.9, 1.0])
       pick.onchange = () => { lt.color = hexToRgb(pick.value) }
       const del = button('×', () => { levelDoc.lights.splice(i, 1); inspector() }, false, 'ins-danger')
       del.style.marginLeft = 'auto'
       top.append(lbl, pick, del)
-      const pRow = document.createElement('div')
-      pRow.className = 'ins-grid-3'
+      const pRow = document.createElement('div'); pRow.className = 'ins-grid-3'
       lt.position = lt.position || [0, 3.2, 0]
-      for (let a = 0; a < 3; a++) {
-        const inp = document.createElement('input')
-        inp.type = 'number'; inp.step = '0.5'; inp.value = lt.position[a]
-        inp.onchange = () => { lt.position[a] = Number(inp.value) }
-        pRow.append(inp)
-      }
-      card.append(top, pRow)
-      card.append(sliderField('Power', 1, 40, 0.5, lt.intensity ?? 10.0, v => { lt.intensity = v }))
-      card.append(sliderField('Radius', 2, 40, 1, lt.radius ?? 13.0, v => { lt.radius = v }))
-      lightsSec.append(card)
+      for (let a = 0; a < 3; a++) pRow.append(axisInput(a, lt.position[a], 0.5, 'Pos ' + 'XYZ'[a], v => { lt.position[a] = v }))
+      card.append(top, pRow,
+        sliderField('Power', 1, 40, 0.5, lt.intensity ?? 10.0, v => { lt.intensity = v }),
+        sliderField('Radius', 2, 40, 1, lt.radius ?? 13.0, v => { lt.radius = v }))
+      lightsSec.add(card)
     })
     panel.append(lightsSec)
 
-    const blocks = insSection(`Platforms (${(levelDoc.blocks || []).length})`)
     levelDoc.blocks = levelDoc.blocks || []
-    blocks.append(button('＋ Add Platform', () => {
-      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5], kind: 'solid', pattern: 'brushed_metal' })
-      inspector()
+    const blocks = insSection(`Platforms (${levelDoc.blocks.length})`, 'lvl-blocks', false)
+    blocks.add(button('＋ Add Platform', () => {
+      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5], kind: 'solid', pattern: 'brushed_metal' }); inspector()
     }, false, 'ins-chip'))
     const patOpts = [['', 'Default'], ['solid', 'Solid'], ['grid_tile', 'Sci-Fi Grid'], ['brushed_metal', 'Brushed Metal'], ['asphalt', 'Wet Asphalt'], ['carbon_weave', 'Carbon Fiber'], ['marble', 'Marble']]
     levelDoc.blocks.forEach((b, i) => {
-      const card = document.createElement('div')
-      card.className = 'ins-card'
-      const top = document.createElement('div')
-      top.className = 'ins-row'
-      const lbl = document.createElement('strong')
-      lbl.textContent = '#' + (i + 1)
-      lbl.style.fontSize = '11px'
-      const kindSel = document.createElement('select')
-      kindSel.style.padding = '2px 5px'; kindSel.style.fontSize = '11px'
+      const card = document.createElement('div'); card.className = 'ins-card'
+      const top = document.createElement('div'); top.className = 'ins-row'
+      const lbl = document.createElement('strong'); lbl.textContent = '#' + (i + 1); lbl.style.fontSize = '11px'
+      const kindSel = document.createElement('select'); kindSel.style.padding = '2px 5px'; kindSel.style.fontSize = '11px'
       for (const k of ['solid', 'moving', 'bounce', 'checkpoint', 'hazard']) kindSel.add(new Option(k, k))
-      kindSel.value = b.kind || 'solid'
-      kindSel.onchange = () => { b.kind = kindSel.value; inspector() }
-      const dup = button('⧉', () => {
-        const copy = JSON.parse(JSON.stringify(b))
-        copy.center[0] = Number(copy.center[0]) + 2.5
-        levelDoc.blocks.splice(i + 1, 0, copy)
-        inspector()
+      kindSel.value = b.kind || 'solid'; kindSel.onchange = () => { b.kind = kindSel.value; inspector() }
+      const dup = button('Dup', () => {
+        const copy = JSON.parse(JSON.stringify(b)); copy.center[0] = Number(copy.center[0]) + 2.5
+        levelDoc.blocks.splice(i + 1, 0, copy); inspector()
       }, false, 'ins-chip')
-      dup.title = 'Duplicate Platform'; dup.style.marginLeft = 'auto'
+      dup.style.marginLeft = 'auto'
       const del = button('×', () => { levelDoc.blocks.splice(i, 1); inspector() }, false, 'ins-danger')
       top.append(lbl, kindSel, dup, del)
-      const cRow = document.createElement('div')
-      cRow.className = 'ins-grid-3'
+      const cRow = document.createElement('div'); cRow.className = 'ins-grid-3'
+      const sRow = document.createElement('div'); sRow.className = 'ins-grid-3'
       for (let a = 0; a < 3; a++) {
-        const inp = document.createElement('input')
-        inp.type = 'number'; inp.step = '0.2'; inp.value = b.center[a]
-        inp.title = 'Center ' + 'XYZ'[a]
-        inp.onchange = () => { b.center[a] = Number(inp.value) }
-        cRow.append(inp)
+        cRow.append(axisInput(a, b.center[a], 0.2, 'Center ' + 'XYZ'[a], v => { b.center[a] = v }))
+        sRow.append(axisInput(a, b.size[a], 0.2, 'Size ' + 'XYZ'[a], v => { b.size[a] = Math.max(0.2, v) }, 0.2))
       }
-      const sRow = document.createElement('div')
-      sRow.className = 'ins-grid-3'
-      for (let a = 0; a < 3; a++) {
-        const inp = document.createElement('input')
-        inp.type = 'number'; inp.step = '0.2'; inp.min = '0.2'; inp.value = b.size[a]
-        inp.title = 'Size ' + 'XYZ'[a]
-        inp.onchange = () => { b.size[a] = Math.max(0.2, Number(inp.value)) }
-        sRow.append(inp)
-      }
-      const matRow = document.createElement('div')
-      matRow.className = 'ins-row'
-      const patSel = document.createElement('select')
-      patSel.style.flex = '1'; patSel.style.fontSize = '10px'
+      const matRow = document.createElement('div'); matRow.className = 'ins-row'
+      const patSel = document.createElement('select'); patSel.style.flex = '1'; patSel.style.fontSize = '11px'
       for (const [id, pl] of patOpts) patSel.add(new Option(pl, id))
-      patSel.value = b.pattern || ''
-      patSel.onchange = () => { if (patSel.value) b.pattern = patSel.value; else delete b.pattern }
-      const cPick = document.createElement('input')
-      cPick.type = 'color'; cPick.value = b.color ? rgbToHex(b.color) : '#4f6582'
-      cPick.title = 'Override Platform Color'
+      patSel.value = b.pattern || ''; patSel.onchange = () => { if (patSel.value) b.pattern = patSel.value; else delete b.pattern }
+      const cPick = document.createElement('input'); cPick.type = 'color'; cPick.value = b.color ? rgbToHex(b.color) : '#4f6582'
       cPick.onchange = () => { b.color = hexToRgb(cPick.value) }
       matRow.append(patSel, cPick)
-      card.append(top, cRow, sRow, matRow)
-      card.append(sliderField('Clearcoat', 0, 1, 0.05, b.clearcoat ?? 0, v => { b.clearcoat = v }))
-      card.append(sliderField('Emissive', 0, 4, 0.1, b.emissive ?? 0, v => { b.emissive = v }))
+      card.append(top, cRow, sRow, matRow,
+        sliderField('Clearcoat', 0, 1, 0.05, b.clearcoat ?? 0, v => { b.clearcoat = v }),
+        sliderField('Emissive', 0, 4, 0.1, b.emissive ?? 0, v => { b.emissive = v }))
       if (b.kind === 'moving') {
-        const axRow = document.createElement('div')
-        axRow.className = 'ins-field'
-        axRow.innerHTML = '<span>Axis</span>'
+        const axRow = document.createElement('div'); axRow.className = 'ins-field'
+        const axLbl = document.createElement('span'); axLbl.textContent = 'Axis'
         const axSel = document.createElement('select')
         axSel.add(new Option('X', '0')); axSel.add(new Option('Y', '1')); axSel.add(new Option('Z', '2'))
-        axSel.value = String(b.move_axis ?? 0)
-        axSel.onchange = () => { b.move_axis = Number(axSel.value) }
-        axRow.append(axSel)
-        card.append(axRow)
-        card.append(sliderField('Amp', 0.5, 10, 0.5, b.move_amp ?? 3.0, v => { b.move_amp = v }))
-        card.append(sliderField('Speed', 0.2, 6, 0.2, b.move_speed ?? 1.5, v => { b.move_speed = v }))
+        axSel.value = String(b.move_axis ?? 0); axSel.onchange = () => { b.move_axis = Number(axSel.value) }
+        axRow.append(axLbl, axSel)
+        card.append(axRow,
+          sliderField('Amp', 0.5, 10, 0.5, b.move_amp ?? 3.0, v => { b.move_amp = v }),
+          sliderField('Speed', 0.2, 6, 0.2, b.move_speed ?? 1.5, v => { b.move_speed = v }))
       }
-      if (b.kind === 'bounce') {
-        card.append(sliderField('Bounce', 6, 30, 1, b.bounce_force ?? 15.0, v => { b.bounce_force = v }))
-      }
-      blocks.append(card)
+      if (b.kind === 'bounce') card.append(sliderField('Bounce', 6, 30, 1, b.bounce_force ?? 15.0, v => { b.bounce_force = v }))
+      blocks.add(card)
     })
     panel.append(blocks)
 
-    const picks = insSection(`Pickups (${(levelDoc.pickups || []).length})`)
     levelDoc.pickups = levelDoc.pickups || []
-    picks.append(button('＋ Add Pickup', () => {
-      levelDoc.pickups.push([0, 1.8, 0])
-      inspector()
-    }, false, 'ins-chip'))
+    const picks = insSection(`Pickups (${levelDoc.pickups.length})`, 'lvl-picks', false)
+    picks.add(button('＋ Add Pickup', () => { levelDoc.pickups.push([0, 1.8, 0]); inspector() }, false, 'ins-chip'))
     levelDoc.pickups.forEach((p, i) => {
-      const card = document.createElement('div')
-      card.className = 'ins-row'
-      const g = document.createElement('div')
-      g.className = 'ins-grid-3'; g.style.flex = '1'
-      for (let a = 0; a < 3; a++) {
-        const inp = document.createElement('input')
-        inp.type = 'number'; inp.step = '0.2'; inp.value = p[a]
-        inp.onchange = () => { p[a] = Number(inp.value) }
-        g.append(inp)
-      }
-      const del = button('×', () => { levelDoc.pickups.splice(i, 1); inspector() }, false, 'ins-danger')
-      card.append(g, del)
-      picks.append(card)
+      const card = document.createElement('div'); card.className = 'ins-row'
+      const g = document.createElement('div'); g.className = 'ins-grid-3'; g.style.flex = '1'
+      for (let a = 0; a < 3; a++) g.append(axisInput(a, p[a], 0.2, 'Pickup ' + 'XYZ'[a], v => { p[a] = v }))
+      card.append(g, button('×', () => { levelDoc.pickups.splice(i, 1); inspector() }, false, 'ins-danger'))
+      picks.add(card)
     })
     panel.append(picks)
   }
@@ -708,27 +1548,52 @@ function renderLevelInspector(panel) {
 
 function inspector() {
   const panel = $('inspector')
+  if (!info) return
   if (levelMode) { renderLevelInspector(panel); return }
   const heading = document.createElement('h2')
-  heading.textContent = pane === 'studio' ? 'Studio Details' : pane === 'code' ? 'Project Tools' : 'Outliner & Details'
+  heading.textContent = pane === 'studio' ? 'Studio Details' : pane === 'code' ? 'Project Tools' : pane === 'mcp' ? 'MCP Quick Tips' : 'Outliner & Details'
   panel.replaceChildren(heading)
 
+  if (pane === 'mcp') {
+    const s = insSection('Automation Surface', 'mcp-info')
+    const p = document.createElement('div')
+    p.className = 'empty-note'
+    p.style.padding = '2px 0'
+    p.textContent = `${info.tools.length} built-in tools ready. Select any tool on the left to inspect its JSON schema, load a template, and invoke it live against this project.`
+    s.add(p, button('Run doctor', async () => { selectMcpTool('doctor'); await runMcpTool() }, false, 'ins-chip'),
+      button('Run project_info', async () => { selectMcpTool('project_info'); await runMcpTool() }, false, 'ins-chip'))
+    panel.append(s)
+    return
+  }
+
   if (pane === 'code') {
-    const s = insSection('Quick Actions')
+    const s = insSection('Quick Actions', 'code-act')
     if (hasGame()) {
       for (const path of ['src/game.cpp', 'src/collect.c', 'src/neon_game.h']) {
-        if (info.files.includes(path)) s.append(button(path.split('/').pop(), () => open(path), active?.path === path, 'ins-item'))
+        if (info.files.includes(path)) s.add(button(path.split('/').pop(), () => open(path), active?.path === path, 'ins-item'))
       }
-      s.append(button('Build Game  F7', () => buildGame(false), false, 'ins-chip'))
-      s.append(button('▶ Build & Play  F5', actions.play, false, 'play-btn'))
-      s.append(button('Export…', actions.exportExe, false, 'accent-outline'))
-      s.append(button('Install Build Tools', actions.installTools, false, 'ins-chip'))
+      s.add(button('Build Game (F7)', () => buildGame(false), false, 'ins-chip'),
+        button('Build & Play (F5)', actions.play, false, 'play-btn'),
+        button('Export Executable…', actions.exportExe, false, 'accent-outline'),
+        button('Install Build Tools', actions.installTools, false, 'ins-chip'))
     } else {
-      s.append(button('＋ New Playable Game', actions.newGame, false, 'accent-outline'))
+      s.add(button('＋ New Playable Game', actions.newGame, false, 'accent-outline'))
     }
-    s.append(button('＋ New Scene', actions.new, false, 'ins-chip'))
-    s.append(button('Game & Level Builder', openLevelBuilder, false, 'ins-chip'))
+    s.add(button('＋ New Scene', actions.new, false, 'ins-chip'),
+      button('＋ New Model', actions.newModel, false, 'ins-chip'),
+      button('Game & Level Builder', openLevelBuilder, false, 'ins-chip'))
     panel.append(s)
+
+    const proj = insSection('Workspace', 'code-proj')
+    const stats = document.createElement('div')
+    stats.className = 'empty-note'
+    stats.style.padding = '2px 0'
+    stats.textContent = `${info.files.length} files · ${info.cli ? 'Engine CLI ready' : 'CLI not built yet'}`
+    proj.add(stats,
+      button('Reveal Project Folder', () => invoke('reveal_path', { path: '' }), false, 'ins-chip'),
+      button('Switch Project…', actions.openProject, false, 'ins-chip'),
+      button('Run Diagnostics', () => task('doctor'), false, 'ins-chip'))
+    panel.append(proj)
     return
   }
 
@@ -736,86 +1601,74 @@ function inspector() {
     if (!model) return
     const g = model.graphics
     if (model.session) {
-      const playSec = insSection('Live Play Controls (UE Eject)')
-      const rates = document.createElement('div')
-      rates.className = 'ins-grid-3'
-      for (const rate of [0.25, 0.5, 1]) {
-        rates.append(button(rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate, 'ins-chip'))
-      }
-      playSec.append(rates)
+      const playSec = insSection('Live Play Controls', 'st-play')
+      const rates = document.createElement('div'); rates.className = 'ins-grid-3'
+      for (const rate of [0.25, 0.5, 1]) rates.append(button(rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate, 'ins-chip'))
+      playSec.add(rates)
       if (model.live_game) {
         const lg = model.live_game
-        playSec.append(sliderField('Run Speed', 1, 30, 0.5, lg.speed, v => setLiveGame('speed', v)))
-        playSec.append(sliderField('Sprint ×', 1, 3, 0.05, lg.sprint_mult, v => setLiveGame('sprint_mult', v)))
-        playSec.append(sliderField('Jump', 2, 25, 0.5, lg.jump, v => setLiveGame('jump', v)))
-        playSec.append(sliderField('Gravity', 1, 60, 1, lg.gravity, v => setLiveGame('gravity', v)))
-        playSec.append(sliderField('Cam Dist', 3, 20, 0.2, lg.cam_distance, v => setLiveGame('cam_distance', v)))
-        playSec.append(sliderField('Cam FOV', 38, 100, 1, lg.cam_fov_deg, v => setLiveGame('cam_fov_deg', v)))
+        playSec.add(
+          sliderField('Run Speed', 1, 30, 0.5, lg.speed, v => setLiveGame('speed', v)),
+          sliderField('Sprint ×', 1, 3, 0.05, lg.sprint_mult, v => setLiveGame('sprint_mult', v)),
+          sliderField('Jump', 2, 25, 0.5, lg.jump, v => setLiveGame('jump', v)),
+          sliderField('Gravity', 1, 60, 1, lg.gravity, v => setLiveGame('gravity', v)),
+          sliderField('Cam Dist', 3, 20, 0.2, lg.cam_distance, v => setLiveGame('cam_distance', v)),
+          sliderField('Cam FOV', 38, 100, 1, lg.cam_fov_deg, v => setLiveGame('cam_fov_deg', v)),
+        )
       }
-      playSec.append(button('Save World to Game', saveWorldLook, false, 'accent-outline'))
-      playSec.append(button('Restart Run', actions.restart, false, 'ins-chip'))
-      playSec.append(button('Stop & Edit', actions.end, false, 'ins-danger'))
+      playSec.add(
+        button('Save World to Game', saveWorldLook, false, 'accent-outline'),
+        button('Restart Run', actions.restart, false, 'ins-chip'),
+        button('Stop & Edit', actions.end, false, 'ins-danger'),
+      )
       panel.append(playSec)
     } else {
-      const outliner = insSection('Model Outliner')
-      const topRow = document.createElement('div')
-      topRow.className = 'ins-grid-2'
+      const outliner = insSection(`Model Outliner (${model.nodes.length})`, 'st-out')
+      const topRow = document.createElement('div'); topRow.className = 'ins-grid-2'
       topRow.append(
         button('＋ Model', actions.newModel, false, 'ins-chip'),
-        button('＋ Import .glb', () => {
-          const path = prompt('Path of a .glb file inside your project', info.files.find(f => f.toLowerCase().endsWith('.glb')) || 'assets/model.glb')
+        button('Import .glb', async () => {
+          const def = info.files.find(f => f.toLowerCase().endsWith('.glb')) || 'assets/model.glb'
+          const path = await askInput({ title: 'Import .glb Mesh', sub: 'Path inside the project folder.', value: def, okLabel: 'Import' })
           if (path) return importModel(path)
         }, false, 'ins-chip'),
       )
-      outliner.append(topRow)
-      model.nodes.forEach((name, i) => outliner.append(button(name, () => studio('select', i), i === model.selected, 'ins-item')))
-      const prims = document.createElement('div')
-      prims.className = 'ins-row'
+      outliner.add(topRow)
+      model.nodes.forEach((name, i) => outliner.add(button(name, () => studio('select', i), i === model.selected, 'ins-item')))
+      const prims = document.createElement('div'); prims.className = 'ins-row'
       for (const kind of info.primitives) prims.append(button('＋' + kind, () => studio(kind), false, 'ins-chip'))
-      outliner.append(prims)
-      const ops = document.createElement('div')
-      ops.className = 'ins-grid-2'
+      const ops = document.createElement('div'); ops.className = 'ins-grid-2'
       ops.append(
         button('Duplicate', () => studio('duplicate'), false, 'ins-chip'),
         button('Delete', () => studio('remove'), false, 'ins-danger'),
         button('Export OBJ', () => studio('export'), false, 'ins-chip'),
         button('Capture PNG', () => studio('capture'), false, 'ins-chip'),
       )
-      outliner.append(ops)
+      outliner.add(prims, ops)
       panel.append(outliner)
 
       if (model.node) {
         const n = model.node
-        const tf = insSection('Transform')
+        const tf = insSection('Transform', 'st-tf')
         for (const prop of ['position', 'scale']) {
-          const lbl = document.createElement('div')
-          lbl.className = 'ins-field'
-          lbl.innerHTML = `<span>${prop}</span>`
-          const grid = document.createElement('div')
-          grid.className = 'ins-grid-3'; grid.style.flex = '1'
-          for (let a = 0; a < 3; a++) {
-            const inp = document.createElement('input')
-            inp.type = 'number'; inp.step = prop === 'scale' ? '0.1' : '0.2'
-            inp.value = Number(n[prop][a]).toFixed(2)
-            inp.onchange = run(() => updateNode(prop, a, Number(inp.value)))
-            grid.append(inp)
-          }
-          lbl.append(grid)
-          tf.append(lbl)
+          const lbl = document.createElement('div'); lbl.className = 'ins-field'
+          const sp = document.createElement('span'); sp.textContent = prop === 'position' ? 'Position' : 'Scale'
+          const grid = document.createElement('div'); grid.className = 'ins-grid-3'; grid.style.flex = '1'
+          for (let a = 0; a < 3; a++) grid.append(axisInput(a, n[prop][a], prop === 'scale' ? 0.1 : 0.2, `${prop} ${'XYZ'[a]}`, v => updateNode(prop, a, v)))
+          lbl.append(sp, grid)
+          tf.add(lbl)
         }
-        const visRow = document.createElement('div')
-        visRow.className = 'ins-row'
+        const visRow = document.createElement('div'); visRow.className = 'ins-row'
         visRow.append(
           toggleChip(n.visible ? 'Visible: ON' : 'Visible: OFF', n.visible, () => updateNode('visible', 0, n.visible ? 0 : 1)),
           button('Scale +', () => studio('scale', 0, 0, 1.15), false, 'ins-chip'),
           button('Scale −', () => studio('scale', 0, 0, 0.87), false, 'ins-chip'),
         )
-        tf.append(visRow)
+        tf.add(visRow)
         panel.append(tf)
 
-        const mat = insSection('PBR Material')
-        const colRow = document.createElement('div')
-        colRow.className = 'ins-field'
+        const mat = insSection('PBR Material', 'st-mat')
+        const colRow = document.createElement('div'); colRow.className = 'ins-field'
         const colLbl = document.createElement('span'); colLbl.textContent = 'Albedo'
         const picker = document.createElement('input'); picker.type = 'color'; picker.value = rgbToHex(n.color)
         picker.onchange = run(async () => {
@@ -825,169 +1678,97 @@ function inspector() {
           await updateNode('color', 2, rgb[2], false)
         })
         colRow.append(colLbl, picker)
-        mat.append(colRow)
-        mat.append(sliderField('Roughness', 0.05, 1.0, 0.02, n.roughness, v => updateNode('roughness', 0, v)))
-        mat.append(sliderField('Metallic', 0.0, 1.0, 0.02, n.metallic, v => updateNode('metallic', 0, v)))
-        mat.append(sliderField('Clearcoat', 0.0, 1.0, 0.02, n.clearcoat ?? 0, v => updateNode('clearcoat', 0, v)))
-        const patRow = document.createElement('div')
-        patRow.className = 'ins-field'
+        const patRow = document.createElement('div'); patRow.className = 'ins-field'
         const patLbl = document.createElement('span'); patLbl.textContent = 'Pattern'
         const patSel = document.createElement('select')
-        const patterns = [
-          ['solid', 'Solid'], ['grid_tile', 'Sci-Fi Grid'], ['brushed_metal', 'Brushed Metal'],
-          ['asphalt', 'Wet Asphalt'], ['carbon_weave', 'Carbon Fiber'], ['marble', 'Carrara Marble'],
-        ]
+        const patterns = [['solid', 'Solid'], ['grid_tile', 'Sci-Fi Grid'], ['brushed_metal', 'Brushed Metal'], ['asphalt', 'Wet Asphalt'], ['carbon_weave', 'Carbon Fiber'], ['marble', 'Carrara Marble']]
         patterns.forEach(([id, lbl]) => patSel.add(new Option(lbl, id)))
         patSel.value = n.pattern || 'solid'
         patSel.onchange = run(() => updateNode('pattern', 0, patterns.findIndex(p => p[0] === patSel.value)))
         patRow.append(patLbl, patSel)
-        mat.append(patRow)
-        mat.append(sliderField('Detail', 4, 48, 2, n.detail, v => updateNode('detail', 0, v)))
-        const lib = document.createElement('div')
-        lib.className = 'ins-grid-2'
-        for (const [id, lbl] of [
-          ['wet_asphalt', 'Wet Asphalt'], ['obsidian', 'Obsidian Glass'],
-          ['titanium', 'Brushed Ti'], ['gold_24k', '24K Gold'],
-          ['carbon', 'Carbon Fiber'], ['marble', 'Marble'],
-          ['scifi_grid', 'Sci-Fi Grid'], ['ruby_coat', 'Ruby Coat'],
-        ]) {
+        const lib = document.createElement('div'); lib.className = 'ins-grid-2'
+        for (const [id, lbl] of [['wet_asphalt', 'Wet Asphalt'], ['obsidian', 'Obsidian Glass'], ['titanium', 'Brushed Ti'], ['gold_24k', '24K Gold'], ['carbon', 'Carbon Fiber'], ['marble', 'Marble'], ['scifi_grid', 'Sci-Fi Grid'], ['ruby_coat', 'Ruby Coat']]) {
           lib.append(button(lbl, () => applyMatPreset(id), false, 'ins-chip'))
         }
-        mat.append(lib)
+        mat.add(colRow,
+          sliderField('Roughness', 0.05, 1.0, 0.02, n.roughness, v => updateNode('roughness', 0, v)),
+          sliderField('Metallic', 0.0, 1.0, 0.02, n.metallic, v => updateNode('metallic', 0, v)),
+          sliderField('Clearcoat', 0.0, 1.0, 0.02, n.clearcoat ?? 0, v => updateNode('clearcoat', 0, v)),
+          patRow,
+          sliderField('Detail', 4, 48, 2, n.detail, v => updateNode('detail', 0, v)),
+          lib)
         panel.append(mat)
       }
     }
 
     if (g) {
-      const gfx = insSection('Atmosphere & Post-FX')
-      gfx.append(sliderField('Sun Elev', 6, 85, 1, g.sun_elevation, v => setGraphics('knob', 'sun_elevation', v)))
-      gfx.append(sliderField('Sun Azim', -180, 180, 5, g.sun_azimuth, v => setGraphics('knob', 'sun_azimuth', v)))
-      gfx.append(sliderField('Sun Power', 0.2, 5.0, 0.1, g.intensity, v => setGraphics('knob', 'intensity', v)))
-      gfx.append(sliderField('Exposure', 0.25, 2.0, 0.05, g.exposure, v => setGraphics('knob', 'exposure', v)))
-      gfx.append(sliderField('Bloom', 0.0, 1.4, 0.05, g.bloom, v => setGraphics('knob', 'bloom', v)))
-      gfx.append(sliderField('Fog', 0.0, 0.012, 0.0005, g.fog, v => setGraphics('knob', 'fog', v)))
-      gfx.append(sliderField('Vignette', 0.0, 0.75, 0.05, g.vignette, v => setGraphics('knob', 'vignette', v)))
-      gfx.append(sliderField('Contrast', 0.8, 1.35, 0.02, g.contrast ?? 1.06, v => setGraphics('knob', 'contrast', v)))
-      gfx.append(sliderField('Saturation', 0.2, 1.8, 0.05, g.saturation ?? 1.10, v => setGraphics('knob', 'saturation', v)))
-      const toggles = document.createElement('div')
-      toggles.className = 'ins-row'
+      const gfx = insSection('Atmosphere & Post-FX', 'st-gfx', false)
+      gfx.add(
+        sliderField('Sun Elev', 6, 85, 1, g.sun_elevation, v => setGraphics('knob', 'sun_elevation', v)),
+        sliderField('Sun Azim', -180, 180, 5, g.sun_azimuth, v => setGraphics('knob', 'sun_azimuth', v)),
+        sliderField('Sun Power', 0.2, 5.0, 0.1, g.intensity, v => setGraphics('knob', 'intensity', v)),
+        sliderField('Exposure', 0.25, 2.0, 0.05, g.exposure, v => setGraphics('knob', 'exposure', v)),
+        sliderField('Bloom', 0.0, 1.4, 0.05, g.bloom, v => setGraphics('knob', 'bloom', v)),
+        sliderField('Fog', 0.0, 0.012, 0.0005, g.fog, v => setGraphics('knob', 'fog', v)),
+        sliderField('Vignette', 0.0, 0.75, 0.05, g.vignette, v => setGraphics('knob', 'vignette', v)),
+        sliderField('Contrast', 0.8, 1.35, 0.02, g.contrast ?? 1.06, v => setGraphics('knob', 'contrast', v)),
+        sliderField('Saturation', 0.2, 1.8, 0.05, g.saturation ?? 1.10, v => setGraphics('knob', 'saturation', v)),
+      )
+      const toggles = document.createElement('div'); toggles.className = 'ins-row'
       toggles.append(
         toggleChip('Clouds', g.clouds, () => setGraphics('knob', 'clouds', g.clouds ? 0 : 1)),
         toggleChip('Reflect', g.reflections, () => setGraphics('knob', 'reflections', g.reflections ? 0 : 1)),
         toggleChip('FXAA', g.fxaa, () => setGraphics('knob', 'fxaa', g.fxaa ? 0 : 1)),
         toggleChip('Flare', g.anamorphic ?? true, () => setGraphics('knob', 'anamorphic', (g.anamorphic ?? true) ? 0 : 1)),
       )
-      gfx.append(toggles)
-      if (!model.session) gfx.append(button('Save Look to game.neon.json', saveWorldLook, false, 'ins-chip'))
+      gfx.add(toggles)
+      if (!model.session) gfx.add(button('Save Look to game.neon.json', saveWorldLook, false, 'ins-chip'))
       panel.append(gfx)
     }
     return
   }
 
-  if (!scene) return
+  if (!scene) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-note'
+    empty.textContent = 'Open a .scene.json file to inspect and edit entities.'
+    panel.append(empty)
+    return
+  }
   let entities
   try { entities = JSON.parse(scene.text).entities } catch { return }
   if (!Array.isArray(entities)) return
-  const out = insSection('Scene Outliner')
-  out.append(button('＋ Add Entity', () => edit('add'), false, 'ins-chip'))
-  entities.forEach((entity, i) => out.append(button(entity.name, () => {
-    selected = i
-    inspector()
-    if (pane === 'scene') draw()
+  const out = insSection(`Scene Outliner (${entities.length})`, 'sc-out')
+  out.add(button('＋ Add Entity', () => edit('add'), false, 'ins-chip'))
+  entities.forEach((entity, i) => out.add(button(entity.name, () => {
+    selected = i; inspector(); if (pane === 'scene') draw()
   }, i === selected, 'ins-item')))
   panel.append(out)
 
   if (!entities[selected]) return
-  const tf = insSection('Transform — ' + entities[selected].name)
+  const tf = insSection('Transform — ' + entities[selected].name, 'sc-tf')
   for (const action of ['position', 'scale']) {
-    const title = document.createElement('div')
-    title.className = 'ins-field'
-    title.innerHTML = `<span>${action}</span>`
-    const grid = document.createElement('div')
-    grid.className = 'ins-grid-3'; grid.style.flex = '1'
+    const row = document.createElement('div'); row.className = 'ins-field'
+    const lbl = document.createElement('span'); lbl.textContent = action === 'position' ? 'Position' : 'Scale'
+    const grid = document.createElement('div'); grid.className = 'ins-grid-3'; grid.style.flex = '1'
     for (let axis = 0; axis < 3; axis++) {
-      const input = document.createElement('input')
-      input.type = 'number'; input.step = '0.1'
-      input.value = entities[selected].transform?.[action]?.[axis] ?? (action === 'scale' ? 1 : 0)
-      input.onchange = run(() => edit(action, axis, Number(input.value)))
-      grid.append(input)
+      const val = entities[selected].transform?.[action]?.[axis] ?? (action === 'scale' ? 1 : 0)
+      grid.append(axisInput(axis, val, 0.1, `${action} ${'XYZ'[axis]}`, v => edit(action, axis, v)))
     }
-    title.append(grid)
-    tf.append(title)
+    row.append(lbl, grid)
+    tf.add(row)
   }
-  tf.append(button('Remove Entity', () => edit('remove'), false, 'ins-danger'))
+  tf.add(button('Remove Entity', () => edit('remove'), false, 'ins-danger'))
   panel.append(tf)
 }
 
-async function setGraphics(kind, name, value = 0) {
-  model = JSON.parse(await invoke('set_graphics', { kind, name, value }))
-  syncGraphicsBadges()
-  if (pane === 'studio') { inspector(); await refreshStudioFrame() }
-  if (pane === 'scene') draw()
-}
-
-async function updateNode(field, axis, value, skipRender = false) {
-  model = JSON.parse(await invoke('edit_node', { field, axis, value }))
-  if (modelTab) {
-    modelTab.text = model.text + '\n'
-    if (active === modelTab) editor.value = modelTab.text
-    tabBar()
-  }
-  if (!skipRender) {
-    inspector()
-    await refreshStudioFrame()
-  }
-}
-
-async function applyMatPreset(preset) {
-  model = JSON.parse(await invoke('apply_material_preset', { preset }))
-  if (modelTab) {
-    modelTab.text = model.text + '\n'
-    if (active === modelTab) editor.value = modelTab.text
-    tabBar()
-  }
-  inspector()
-  await refreshStudioFrame()
-}
-
-async function setLiveGame(key, value) {
-  model = JSON.parse(await invoke('set_live_game_knob', { key, value }))
-}
-
-async function saveWorldLook() {
-  model = JSON.parse(await invoke('save_world_to_game'))
-  status('Saved lighting, post-FX & physics to game.neon.json')
-}
-
-function syncGraphicsBadges() {
-  const g = model?.graphics
-  if (g) {
-    $('qualitySelect').value = g.preset
-    $('atmosphereSelect').value = g.atmosphere
-    vpState.atmosphere = g.atmosphere
-    vpState.quality = g.preset
-    $('studioBadge').textContent = `${g.preset_label} · ${g.atmosphere_label}`
-  }
-}
-
-async function edit(action, axis = 0, value = 0) {
-  scene.text = await invoke('edit_scene', { text: scene.text, action, index: selected, axis, value })
-  if (action === 'add') selected = JSON.parse(scene.text).entities.length - 1
-  if (action === 'remove') selected = 0
-  if (active === scene) { editor.value = scene.text; highlight() }
-  tabBar(); inspector()
-  if (pane === 'scene') draw()
-}
-
-// Pure NEON Engine Scene Viewport (no WebGL2 / WebGL1 — renders directly via neon-core::render).
-let pending, drawing = false, lastText, needsSettle = false
+/* Scene Viewport — direct neon-core::render RGBA frames */
 function draw(motion = '', x = 0, y = 0, interactive = false) {
   if (pane !== 'scene' || !scene) return
   const isMoving = interactive || motion === 'orbit' || motion === 'pan' || motion === 'zoom' || motion === 'fly'
   if (pending?.motion === motion) { x += pending.x; y += pending.y }
   pending = { motion, x, y, interactive: isMoving }
-  if (isMoving) needsSettle = true
-  else needsSettle = false
+  needsSettle = isMoving
   if (!drawing) requestAnimationFrame(paint)
   drawing = true
   if (isMoving) {
@@ -1034,9 +1815,8 @@ async function paint() {
       if (raw.length > expectedPixels) {
         try {
           sceneMeta = JSON.parse(utf8.decode(raw.subarray(expectedPixels)))
-          const label = `NEON CPU BVH · ${sceneMeta.render_ms.toFixed(0)} ms · ${sceneMeta.triangles} tris`
-          $('gpuBadge').textContent = label
-          $('gpuStatus').textContent = `NEON Engine (${sceneMeta.threads}T)`
+          if ($('gpuBadge')) $('gpuBadge').textContent = `NEON CPU BVH · ${sceneMeta.render_ms.toFixed(0)} ms · ${sceneMeta.triangles} tris`
+          if ($('gpuStatus')) $('gpuStatus').textContent = `NEON (${sceneMeta.threads}T)`
         } catch {}
       }
       renderF3()
@@ -1061,7 +1841,36 @@ async function paint() {
   }
 }
 
-let dragged
+async function edit(action, axis = 0, value = 0) {
+  if (!scene) return
+  const nextText = await invoke('edit_scene', { text: scene.text, action, index: selected, axis, value })
+  scene.text = nextText
+  if (active === scene) {
+    const wasDirty = active.text !== active.original
+    active.text = nextText
+    editor.value = nextText
+    if (wasDirty !== (active.text !== active.original)) tabBar()
+  }
+  if (action === 'add') {
+    try { selected = JSON.parse(scene.text).entities.length - 1 } catch {}
+  }
+  if (action === 'remove') selected = 0
+  if (active === scene) highlight()
+  tabBar(); files(); inspector()
+  if (pane === 'scene') draw()
+}
+
+function snapshotViewport() {
+  return pane === 'studio' ? previewCanvas : view
+}
+
+function viewportBlob() {
+  const canvas = snapshotViewport()
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(Error('Viewport capture failed')), 'image/png')
+  })
+}
+
 view.onpointerdown = event => {
   if (event.button !== 0) return
   view.setPointerCapture(event.pointerId)
@@ -1070,9 +1879,9 @@ view.onpointerdown = event => {
 view.onpointermove = event => {
   if (!view.hasPointerCapture(event.pointerId)) return
   dragged = true
-  draw(event.shiftKey ? 'pan' : 'orbit', event.movementX, event.movementY)
+  draw(event.shiftKey ? 'pan' : 'orbit', event.movementX, event.movementY, true)
 }
-view.onpointerup = run(async event => {
+view.onpointerup = event => run(async () => {
   if (event.button !== 0 || dragged) return
   const rect = view.getBoundingClientRect()
   const idx = await invoke('viewport_pick', {
@@ -1082,9 +1891,35 @@ view.onpointerup = run(async event => {
     y: event.clientY - rect.top,
   })
   if (idx >= 0) { selected = idx; inspector(); draw() }
-})
-view.onwheel = event => { event.preventDefault(); draw('zoom', event.deltaY / 100) }
-new ResizeObserver(() => draw()).observe(view)
+})()
+view.onwheel = event => { event.preventDefault(); draw('zoom', event.deltaY / 100, 0, true) }
+view.oncontextmenu = e => {
+  e.preventDefault()
+  showCtxMenu($('viewportMenu'), e.clientX, e.clientY, [
+    { label: 'Frame All', fn: () => draw('frame') },
+    { label: vpState.wireframe ? 'Shaded Mode' : 'Wireframe Mode', fn: () => { vpState.wireframe = !vpState.wireframe; $('vpMode').classList.toggle('active', vpState.wireframe); draw() } },
+    { label: vpState.grid ? 'Hide Grid' : 'Show Grid', fn: () => { vpState.grid = !vpState.grid; $('vpGrid').classList.toggle('active', vpState.grid); draw() } },
+    { label: vpState.clouds ? 'Hide Clouds' : 'Show Clouds', fn: () => { vpState.clouds = !vpState.clouds; $('vpClouds').classList.toggle('active', vpState.clouds); draw() } },
+    '-',
+    { label: 'Toggle Debug Overlay (F3)', fn: toggleF3 },
+    { label: 'Copy Viewport Image', fn: actions.copyImage },
+    { label: 'Save Viewport PNG…', fn: actions.saveImage },
+  ])
+}
+new ResizeObserver(() => { if (pane === 'scene' && scene) draw() }).observe(view)
+
+/* Studio Viewport & Live Game */
+function syncGraphicsBadges() {
+  const g = model?.graphics
+  if (g) {
+    $('qualitySelect').value = g.preset
+    $('atmosphereSelect').value = g.atmosphere
+    vpState.atmosphere = g.atmosphere
+    vpState.quality = g.preset
+    $('studioBadge').textContent = `${g.preset_label} · ${g.atmosphere_label}`
+    $('studioBadge').classList.toggle('live', !!model?.session && playing)
+  }
+}
 
 async function refreshStudioFrame() {
   const version = ++renderVersion
@@ -1121,6 +1956,8 @@ async function refreshStudioFrame() {
         playing = false
         $('step').disabled = !infoText.startsWith('paused')
         $('play').textContent = '▶ Play'
+        $('play').classList.remove('playing')
+        $('studioBadge').classList.remove('live')
       }
     } else {
       try {
@@ -1142,69 +1979,249 @@ async function refreshStudioFrame() {
 
 async function studio(action, index = 0, axis = 0, value = 0) {
   model = JSON.parse(await (action === 'import'
-    ? invoke('import_model', { path: value })
-    : invoke('studio', { action, index, axis, value })))
+    ? invoke('import_model', { path: String(value) })
+    : invoke('studio', { action, index, axis, value: Number(value) })))
   if (modelTab && ['duplicate', 'remove', 'nudge', 'scale', 'import', ...info.primitives].includes(action)) {
     modelTab.text = model.text + '\n'
     if (active === modelTab) editor.value = modelTab.text
-    tabBar()
+    tabBar(); files()
   }
   $('debug').hidden = !model.session
+  $('step').hidden = !model.session
   if (!model.session || action === 'pause' || action === 'restart') keys.clear()
   $('step').disabled = model.playing
   status(model.status)
   playing = model.playing
-  $('play').textContent = playing ? 'Ⅱ Pause' : '▶ Play'
+  $('play').textContent = playing ? '❚❚ Pause' : '▶ Play'
+  $('play').classList.toggle('playing', playing)
   syncGraphicsBadges()
   inspector()
   await refreshStudioFrame()
+  if (action === 'capture') { toast('Captured studio frame', 'ok'); await refreshProject() }
+  if (action === 'export') { toast('Exported OBJ mesh', 'ok'); await refreshProject() }
 }
 
-function log(lines) {
-  const output = $('log')
-  output.textContent = (output.textContent + lines.join('\n') + '\n').slice(-100000)
-  output.scrollTop = output.scrollHeight
+async function setGraphics(kind, name, value = 0) {
+  model = JSON.parse(await invoke('set_graphics', { kind, name, value: Number(value) }))
+  syncGraphicsBadges()
+  if (pane === 'studio') { inspector(); await refreshStudioFrame() }
+  if (pane === 'scene') draw()
 }
 
-async function task(action) {
-  if (['validate', 'render'].includes(action)) {
-    if (!scene) throw Error('Open a scene first')
-    await save(scene)
+async function updateNode(field, axis, value, skipRender = false) {
+  model = JSON.parse(await invoke('edit_node', { field, axis, value: Number(value) }))
+  if (modelTab) {
+    modelTab.text = model.text + '\n'
+    if (active === modelTab) editor.value = modelTab.text
+    tabBar(); files()
   }
-  const command = await invoke('task', { action, path: scene?.path || '', extra })
-  $('console').hidden = false
-  log([command])
-  if (action === 'stop') return
-  status('Running ' + action)
-  async function poll() {
-    const [running, lines] = await invoke('poll')
-    if (lines.length) log(lines)
-    if (running) setTimeout(run(poll), 150)
-    else status(lines.at(-1) || 'Task complete')
+  if (!skipRender) {
+    inspector()
+    await refreshStudioFrame()
   }
-  await poll()
+}
+
+async function applyMatPreset(preset) {
+  model = JSON.parse(await invoke('apply_material_preset', { preset }))
+  if (modelTab) {
+    modelTab.text = model.text + '\n'
+    if (active === modelTab) editor.value = modelTab.text
+    tabBar(); files()
+  }
+  inspector()
+  await refreshStudioFrame()
+  toast('Applied material: ' + preset, 'ok')
+}
+
+async function setLiveGame(key, value) {
+  model = JSON.parse(await invoke('set_live_game_knob', { key, value: Number(value) }))
+}
+
+async function saveWorldLook() {
+  if (dirtyLevelTab('game.neon.json')) {
+    throw Error('Cannot save the world look while game.neon.json has unsaved editor changes. Save or discard that tab first.')
+  }
+  if (levelBuilderDirty()) {
+    throw Error('Cannot save the world look while the level builder has unsaved changes. Save or discard them first.')
+  }
+  model = JSON.parse(await invoke('save_world_to_game'))
+  const gameText = await invoke('open_file', { path: 'game.neon.json' })
+  const gameTab = tabs.get('game.neon.json')
+  if (gameTab && gameTab.text === gameTab.original) {
+    gameTab.original = gameTab.text = gameText
+    if (active === gameTab) editor.value = gameText
+    tabBar()
+    files()
+  }
+  if (configDoc) {
+    configOriginal = gameText
+    configDoc = JSON.parse(gameText)
+    configBaseline = levelBuilderText(configDoc)
+  }
+  await refreshProject()
+  if (levelMode) inspector()
+  status('Saved lighting, post-FX & physics to game.neon.json')
+  toast('Saved look to game.neon.json', 'ok')
+}
+
+function sendGameInput() {
+  if (!playing || !model?.session) return
+  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0)
+  const str = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0)
+  invoke('game_input', {
+    forward: fwd,
+    strafe: str,
+    jump: keys.has('Space'),
+    sprint: keys.has('ShiftLeft') || keys.has('ShiftRight'),
+  }).catch(() => {})
+}
+setInterval(sendGameInput, 33)
+
+// Studio preview rotates automatically; click/WASD drives live game mode.
+
+/* MCP Workbench */
+function buildTemplateForTool(tool) {
+  const schema = tool?.inputSchema || {}
+  const props = schema.properties || {}
+  const req = new Set(schema.required || [])
+  const out = {}
+  for (const [k, def] of Object.entries(props)) {
+    if (!req.has(k) && Object.keys(props).length > 5) continue
+    if (k === 'path' && active?.path) out[k] = active.path
+    else if (def.default !== undefined) out[k] = def.default
+    else if (Array.isArray(def.enum) && def.enum.length) out[k] = def.enum[0]
+    else if (def.type === 'integer' || def.type === 'number') out[k] = def.minimum ?? 0
+    else if (def.type === 'boolean') out[k] = false
+    else if (def.type === 'array') out[k] = []
+    else if (def.type === 'object') out[k] = {}
+    else out[k] = ''
+  }
+  return JSON.stringify(out, null, 2)
+}
+
+function selectMcpTool(name) {
+  const tool = info?.tools?.find(t => t.name === name)
+  if (!tool) return
+  mcpSelectedTool = tool
+  $('tool').value = tool.name
+  $('mcpToolName').textContent = tool.name
+  $('mcpToolDesc').textContent = tool.description || ''
+  const req = new Set(tool.inputSchema?.required || [])
+  const props = Object.entries(tool.inputSchema?.properties || {})
+  const chips = $('mcpSchemaChips')
+  if (!props.length) {
+    const empty = document.createElement('span')
+    empty.className = 'schema-chip'
+    empty.textContent = 'no parameters'
+    chips.replaceChildren(empty)
+  } else {
+    chips.replaceChildren(...props.map(([k, v]) => {
+      const sp = document.createElement('span')
+      sp.className = 'schema-chip' + (req.has(k) ? ' req' : '')
+      sp.textContent = `${k}: ${v.type || 'any'}${req.has(k) ? ' *' : ''}`
+      sp.title = v.description || ''
+      return sp
+    }))
+  }
+  $('args').value = buildTemplateForTool(tool)
+  for (const b of $('mcpToolList').querySelectorAll('button')) b.classList.toggle('active', b.dataset.tool === name)
+}
+
+function renderMcpTools() {
+  if (!info?.tools) return
+  const q = $('mcpFilter').value.trim().toLowerCase()
+  const filtered = info.tools.filter(t => t.name.toLowerCase().includes(q) || (t.description || '').toLowerCase().includes(q))
+  $('mcpToolCount').textContent = String(info.tools.length)
+  $('tool').replaceChildren(...info.tools.map(t => new Option(t.name, t.name)))
+  $('mcpToolList').replaceChildren(...filtered.map(t => {
+    const b = document.createElement('button')
+    b.className = 'mcp-tool-item' + (t.name === mcpSelectedTool?.name ? ' active' : '')
+    b.dataset.tool = t.name
+    const n = document.createElement('strong'); n.textContent = t.name
+    const d = document.createElement('span'); d.textContent = (t.description || '').slice(0, 72)
+    b.append(n, d)
+    b.onclick = () => selectMcpTool(t.name)
+    return b
+  }))
+  if (!mcpSelectedTool && info.tools.length) selectMcpTool(info.tools[0].name)
+  else if (mcpSelectedTool) $('tool').value = mcpSelectedTool.name
+}
+
+async function runMcpTool() {
+  const name = $('tool').value || mcpSelectedTool?.name
+  if (!name) return
+  const rawArgs = $('args').value || '{}'
+  try { JSON.parse(rawArgs) } catch (e) { toast('Invalid JSON arguments: ' + e.message, 'err'); return }
+  const t0 = performance.now()
+  $('execute').disabled = true
+  $('mcpElapsed').hidden = false
+  $('mcpHistory').hidden = false
+  $('mcpElapsed').textContent = 'Running…'
+  try {
+    const res = await invoke('mcp', { name, args: rawArgs })
+    const ms = Math.round(performance.now() - t0)
+    $('mcpElapsed').textContent = `${ms} ms`
+    let pretty = res
+    try { pretty = JSON.stringify(JSON.parse(res), null, 2) } catch {}
+    $('output').textContent = pretty
+    mcpHistory.unshift({ name, args: rawArgs, ms, ok: true, out: pretty })
+    if (mcpHistory.length > 10) mcpHistory.pop()
+    renderMcpHistory()
+    toast(`MCP ${name} (${ms} ms)`, 'ok')
+  } catch (err) {
+    const ms = Math.round(performance.now() - t0)
+    $('mcpElapsed').textContent = `ERR ${ms} ms`
+    $('output').textContent = String(err)
+    mcpHistory.unshift({ name, args: rawArgs, ms, ok: false, out: String(err) })
+    if (mcpHistory.length > 10) mcpHistory.pop()
+    renderMcpHistory()
+    toast(String(err), 'err')
+  } finally {
+    $('execute').disabled = false
+  }
+}
+
+function renderMcpHistory() {
+  $('mcpHistory').hidden = mcpHistory.length === 0
+  $('mcpHistory').replaceChildren(...mcpHistory.map(h => {
+    const b = document.createElement('button')
+    b.className = 'mcp-hist-chip' + (h.ok ? '' : ' err')
+    b.textContent = `${h.name} · ${h.ms}ms`
+    b.title = 'Click to reload args & output'
+    b.onclick = () => {
+      selectMcpTool(h.name)
+      $('args').value = h.args
+      $('output').textContent = h.out
+      $('mcpElapsed').textContent = `${h.ms} ms`
+    }
+    return b
+  }))
+}
+
+/* Console Log, Tasks & Diagnostics */
+function appendLog(lines) {
+  const out = $('log')
+  out.textContent = (out.textContent + lines.join('\n') + '\n').slice(-120000)
+  out.scrollTop = out.scrollHeight
 }
 
 function showProblems() {
-  $('problemCount').textContent = 'Problems' + (diagnostics.length ? '  ' + diagnostics.length : '')
+  const errs = diagnostics.filter(d => d.severity === 'error').length
+  const warns = diagnostics.filter(d => d.severity !== 'error').length
+  $('dockProblemsBadge').textContent = String(diagnostics.length)
+  $('problemCount').textContent = `${errs} errors · ${warns} warn`
+  $('diagnosticsEmpty').hidden = diagnostics.length > 0
   $('diagnostics').replaceChildren(...diagnostics.map(d => {
     const row = button('', async () => {
       if (!d.path) return
       await open(d.path)
-      const lines = editor.value.split('\n')
-      const start = lines.slice(0, d.line - 1).reduce((n, line) => n + line.length + 1, 0)
-      const offset = Math.min(editor.value.length, start + Math.max(0, d.column - 1))
-      editor.focus()
-      editor.setSelectionRange(offset, offset)
-      editor.scrollTop = Math.max(0, (d.line - 3) * 22)
-      scroll()
+      jumpToLine(d.line || 1, d.column || 1)
     })
-    row.className = d.severity
-    const location = document.createElement('strong')
-    location.textContent = d.path ? d.path + ':' + d.line + ':' + d.column : 'Build'
-    const message = document.createElement('span')
-    message.textContent = d.message
-    row.append(location, message)
+    row.className = d.severity === 'error' ? 'err' : 'warn'
+    const tag = document.createElement('span'); tag.className = 'diag-tag'; tag.textContent = (d.severity || 'info').toUpperCase()
+    const loc = document.createElement('span'); loc.className = 'diag-loc'; loc.textContent = d.path ? `${d.path}:${d.line}:${d.column || 1}` : 'Build'
+    const msg = document.createElement('span'); msg.textContent = d.message
+    row.append(tag, loc, msg)
     if (d.hint) {
       const hint = document.createElement('small')
       hint.textContent = d.hint
@@ -1212,38 +2229,86 @@ function showProblems() {
     }
     return row
   }))
+  gutterKey = ''
   annotate()
+}
+
+async function task(action) {
+  if (['validate', 'render'].includes(action)) {
+    if (!scene) throw Error('Open a scene first')
+    await save(scene)
+  }
+  const quality = ['low', 'medium'].includes(vpState.quality) ? 'preview' : (vpState.quality === 'extra_high' ? 'extra_high' : 'ultra')
+  const command = await invoke('task', {
+    action,
+    path: scene?.path || '',
+    quality,
+    hour: null,
+    useGpu: false,
+  })
+  setBottomOpen(true, 'console')
+  appendLog([command])
+  if (action === 'stop') {
+    taskRunning = false
+    $('dockRunningDot').hidden = true
+    return
+  }
+  taskRunning = true
+  $('dockRunningDot').hidden = false
+  status('Running ' + action + '…')
+  async function poll() {
+    const [running, lines] = await invoke('poll')
+    if (Array.isArray(lines) && lines.length) appendLog(lines)
+    if (running) {
+      setTimeout(run(poll), 150)
+    } else {
+      taskRunning = false
+      $('dockRunningDot').hidden = true
+      const last = Array.isArray(lines) && lines.length ? lines.at(-1) : 'Task complete'
+      status(last)
+      toast(last, /fail|error/i.test(last) ? 'err' : 'ok')
+    }
+  }
+  await poll()
 }
 
 async function buildGame(play) {
   if (building) return
+  if (!hasGame()) { await actions.newGame(); return }
   building = true; files(); $('play').disabled = true
-  status('Building C/C++ game…')
+  status(play ? 'Building & launching C/C++ game…' : 'Building C/C++ game…')
   try {
-    for (const tab of tabs.values()) if (isSource(tab.path) || (play && ['game.neon.json', 'level.neon.json'].includes(tab.path))) await save(tab)
+    for (const tab of tabs.values()) {
+      if (isSource(tab.path) || (play && ['game.neon.json', 'level.neon.json'].includes(tab.path))) await save(tab)
+    }
     const result = JSON.parse(await invoke('build_game', { play }))
-    log([result.log])
-    diagnostics = result.problems
+    if (result.log) appendLog([result.log])
+    diagnostics = result.problems || []
     if (!result.ok && !diagnostics.length) {
-      diagnostics.push({ severity: 'error', message: 'Build failed. Open Console for the compiler output.' })
-      $('console').hidden = false
+      diagnostics.push({ severity: 'error', message: 'Build failed. Open Output Log for compiler output.' })
+      setBottomOpen(true, 'console')
     }
     showProblems()
-    $('problems').hidden = !diagnostics.length
     if (!result.ok) {
+      setBottomOpen(true, diagnostics.length ? 'problems' : 'console')
       if (result.missing_deps?.length && result.winget_available) {
-        if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nDownload and install them automatically using winget now?`)) {
+        if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nInstall them automatically now?`)) {
+          building = false
           await actions.installTools()
+          return
         }
       }
-      status('Fix the highlighted errors before playing.')
+      status('Fix highlighted errors before playing.')
+      toast('Build failed — check Problems', 'err')
       return
     }
     status('Game built successfully')
+    toast(play ? 'Game built & launched!' : 'Game built successfully', 'ok')
+    await refreshProject()
     if (play) { keys.clear(); switchPane('studio') }
   } catch (error) {
     diagnostics = [{ severity: 'error', message: String(error) }]
-    showProblems(); $('problems').hidden = false; report(error)
+    showProblems(); setBottomOpen(true, 'problems'); report(error)
   } finally {
     building = false; $('play').disabled = false; files()
   }
@@ -1251,37 +2316,104 @@ async function buildGame(play) {
 
 async function createSource(name) {
   const paths = await invoke('create_source', { name })
-  for (const p of paths) if (!info.files.includes(p)) info.files.unshift(p)
-  await open(name ? paths[0] : 'src/game.cpp')
+  await refreshProject()
+  await open(name ? paths[0] : (paths.includes('src/game.cpp') ? 'src/game.cpp' : paths[0]))
+  toast('Created ' + (paths[0] || 'source'), 'ok')
 }
 
+/* Actions Registry & Command Palette */
 const actions = {
+  save: () => save(pane === 'studio' ? modelTab : active),
+  saveImage: async () => {
+    const blob = await viewportBlob()
+    const path = await invoke('save_viewport_png', { bytes: Array.from(new Uint8Array(await blob.arrayBuffer())) })
+    if (path) { status('Saved image to ' + path); toast('Saved PNG', 'ok') }
+  },
+  copyImage: async () => {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error('Image copying is unavailable on this system')
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': viewportBlob() })])
+    status('Viewport image copied')
+    toast('Viewport image copied', 'ok')
+  },
+  new: async () => {
+    const path = await invoke('new_scene')
+    await refreshProject()
+    await open(path)
+    switchPane('scene')
+    toast('Created scene ' + path, 'ok')
+  },
+  newModel: async () => {
+    const name = await askInput({ title: 'New 3D Model', sub: 'Creates a .model.json asset for Studio.', placeholder: 'hero_ship', okLabel: 'Create' })
+    if (!name) return
+    const path = await invoke('create_model', { name })
+    await refreshProject()
+    await open(path)
+    toast('Created model ' + path, 'ok')
+  },
   newGame: async () => {
     const created = await invoke('create_game_setup', { name: '' })
-    for (const p of created) if (!info.files.includes(p)) info.files.unshift(p)
-    files()
+    await refreshProject()
     if (created.includes('assets/level.scene.json')) await open('assets/level.scene.json')
     else if (info.files.includes('assets/level.scene.json')) await open('assets/level.scene.json')
-    status(created.length ? `Created game files: ${created.join(', ')}` : 'Game workspace ready — open Level Builder or press Play!')
+    const msg = created.length ? `Created game files: ${created.join(', ')}` : 'Game workspace ready'
+    status(msg)
+    toast(msg, 'ok')
   },
-  installTools: async () => {
-    if (building) return
-    building = true; files()
-    $('console').hidden = false
-    status('Installing missing C/C++ build dependencies via winget…')
-    log(['[winget] Checking and installing missing CMake / MSVC Build Tools…'])
-    try {
-      const result = JSON.parse(await invoke('install_toolchain'))
-      if (result.log) log([result.log])
-      if (result.ok) status('Build tools installed — ready to build and Export!')
-      else status(`Still missing: ${(result.missing_deps || []).join(', ')}. Restart the IDE if needed.`)
-    } catch (error) {
-      log([String(error)])
-      report(error)
-    } finally {
-      building = false; files()
-    }
+  gameCode: () => createSource(''),
+  newSource: () => { $('sourceName').value = ''; $('sourceDialog').showModal(); $('sourceName').focus() },
+  openProject: async () => {
+    const dirty = Array.from(tabs.values()).filter(t => t.text !== t.original)
+    const builderDirty = levelBuilderDirty()
+    if ((dirty.length || builderDirty) && !confirm(`${dirty.length ? `${dirty.length} file${dirty.length === 1 ? '' : 's'} have unsaved changes` : 'The level builder has unsaved changes'}. Switch project and discard them?`)) return
+    const next = await invoke('open_project_dialog')
+    if (!next) return
+    info = JSON.parse(next)
+    info.light = document.documentElement.classList.contains('light')
+    tabs.clear(); active = undefined; scene = undefined; modelTab = undefined; model = undefined
+    levelMode = false; levelDoc = null; levelOriginal = ''; configDoc = null; configOriginal = ''
+    levelBaseline = ''; configBaseline = ''
+    expandedDirs.clear(); diagnostics = []; mcpHistory.length = 0; mcpSelectedTool = null
+    selected = 0; playing = false; keys.clear(); lastText = undefined; sceneMeta = null; studioMeta = null
+    renderVersion++
+    ctx.clearRect(0, 0, view.width, view.height)
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height)
+    $('mcpElapsed').hidden = true
+    $('mcpHistory').hidden = true
+    $('project').textContent = info.name
+    $('projectBtn').title = info.root + ' (click to switch project)'
+    $('engine').textContent = info.cli ? '● Engine Online' : '○ CLI Offline'
+    $('engine').classList.toggle('offline', !info.cli)
+    switchPane('code')
+    files(); tabBar(); updateWelcome(); updateBreadcrumbs(); inspector(); renderMcpTools()
+    toast('Opened ' + info.name, 'ok')
   },
+  refresh: refreshProject,
+  refreshFiles: refreshProject,
+  searchFiles: () => setSidebarView('search'),
+  newFile: () => createFilePrompt(''),
+  newFolder: () => createFolderPrompt(''),
+  build: () => task('build'),
+  test: () => task('test'),
+  validate: () => task('validate'),
+  render: () => task('render'),
+  doctor: () => task('doctor'),
+  stopTask: () => task('stop'),
+  stop: () => task('stop'),
+  closeBottom: () => setBottomOpen(false, dockTab),
+  buildGame: () => buildGame(false),
+  play: () => {
+    if (hasGame() && !model?.session) return buildGame(true)
+    if (pane !== 'studio') switchPane('studio')
+    return studio(playing ? 'pause' : 'play')
+  },
+  step: () => studio('step'),
+  restart: () => studio('restart'),
+  end: () => studio('stop'),
+  capture: () => studio('capture'),
+  export: () => studio('export'),
+  frame: () => draw('frame'),
+  levelBuilder: openLevelBuilder,
+  toggleF3,
   exportExe: async () => {
     if (building) return
     building = true; files()
@@ -1293,49 +2425,73 @@ const actions = {
       const raw = await invoke('export_executable')
       if (!raw) { status('Export canceled'); return }
       const result = JSON.parse(raw)
-      $('console').hidden = false
-      log([result.log || ''])
+      setBottomOpen(true, 'console')
+      if (result.log) appendLog([result.log])
       diagnostics = result.problems || []
       showProblems()
-      $('problems').hidden = !diagnostics.length
       if (!result.ok) {
         if (result.missing_deps?.length && result.winget_available) {
-          if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nDownload and install them automatically using winget now?`)) {
+          if (confirm(`Missing build tools: ${result.missing_deps.join(', ')}.\n\nInstall them automatically now?`)) {
             building = false
             await actions.installTools()
             return
           }
         }
         status('Export failed — check Problems or Output Log.')
+        toast('Export failed', 'err')
         return
       }
       const summary = `Exported ${result.exe} (+${result.dlls_copied} DLLs, +${result.assets_copied} assets) → ${result.folder}`
-      log([summary])
+      appendLog([summary])
       status(summary)
+      toast('Export complete', 'ok')
     } catch (error) {
       report(error)
     } finally {
       building = false; files()
     }
   },
-  levelBuilder: openLevelBuilder,
-  toggleF3,
-  gameCode: () => createSource(''),
-  newSource: () => { $('sourceDialog').showModal(); $('sourceName').focus() },
-  problems: () => $('problems').hidden = !$('problems').hidden,
-  buildGame: () => buildGame(false),
-  capture: () => studio('capture'),
-  export: () => studio('export'),
-  save: () => save(pane === 'studio' ? modelTab : active),
-  saveImage: async () => {
-    const blob = await viewportBlob()
-    const path = await invoke('save_viewport_png', { bytes: Array.from(new Uint8Array(await blob.arrayBuffer())) })
-    if (path) status('Saved image to ' + path)
+  installTools: async () => {
+    if (building) return
+    building = true; files()
+    setBottomOpen(true, 'console')
+    status('Checking and installing C/C++ build dependencies…')
+    try {
+      const result = JSON.parse(await invoke('install_toolchain'))
+      if (result.log) appendLog([result.log])
+      if (result.ok) { status('Build tools installed!'); toast('Build tools installed', 'ok') }
+      else status(`Still missing: ${(result.missing_deps || []).join(', ')}.`)
+    } catch (error) {
+      appendLog([String(error)])
+      report(error)
+    } finally {
+      building = false; files()
+    }
   },
-  copyImage: async () => {
-    if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error('Image copying is unavailable on this system')
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': viewportBlob() })])
-    status('Viewport image copied')
+  toggleSidebar: () => {
+    const hide = shell.classList.toggle('no-sidebar')
+    savePref('hideSidebar', hide ? '1' : '0')
+    $('toggleSidebar').classList.toggle('active', !hide)
+  },
+  toggleInspector: () => {
+    const hide = shell.classList.toggle('no-inspector')
+    savePref('hideInspector', hide ? '1' : '0')
+    $('toggleInspector').classList.toggle('active', !hide)
+  },
+  toggleBottom: () => setBottomOpen($('bottomDock').hidden, dockTab),
+  problems: () => toggleDockTab('problems'),
+  console: () => toggleDockTab('console'),
+  theme: async () => {
+    const light = document.documentElement.classList.toggle('light')
+    info.light = light
+    savePref('light', light ? '1' : '0')
+    highlight()
+    if (pane === 'scene') draw()
+  },
+  gotoLine: async () => {
+    if (!active) return
+    const val = await askInput({ title: 'Go to Line', sub: `Enter line number (1–${editor.value.split('\n').length}).`, placeholder: '42', okLabel: 'Jump' })
+    if (val) jumpToLine(val, 1)
   },
   print: async () => {
     const isViewport = pane === 'scene' || pane === 'studio'
@@ -1351,189 +2507,255 @@ const actions = {
     $('printImage').removeAttribute('src')
     $('printText').textContent = ''
   },
-  step: () => studio('step'),
-  restart: () => studio('restart'),
-  end: () => studio('stop'),
-  newModel: async () => {
-    const name = prompt('New model name')
-    if (!name) return
-    const path = await invoke('create_model', { name })
-    info.files.unshift(path)
-    await open(path)
+  palette: (mode = 'cmds') => {
+    paletteMode = mode
+    $('paletteModeCmds').classList.toggle('active', mode === 'cmds')
+    $('paletteModeFiles').classList.toggle('active', mode === 'files')
+    $('query').value = ''
+    $('query').placeholder = mode === 'files' ? 'Type a file name to open…' : 'Type a command…'
+    paletteIndex = 0
+    renderPalette()
+    if (!$('palette').open) $('palette').showModal()
+    $('query').focus()
   },
-  play: () => {
-    if (hasGame() && !model?.session) return buildGame(true)
-    if (pane !== 'studio') switchPane('studio')
-    return studio(playing ? 'pause' : 'play')
-  },
-  frame: () => draw('frame'),
-  console: () => $('console').hidden = !$('console').hidden,
-  theme: () => { info.light = !info.light; document.documentElement.classList.toggle('light', info.light); highlight() },
-  new: async () => {
-    const path = await invoke('new_scene')
-    info.files.unshift(path)
-    await open(path)
-    switchPane('scene')
-  },
-  palette: () => { $('palette').showModal(); $('query').value = ''; commands(); $('query').focus() }
 }
 
-function snapshotViewport() {
-  const source = pane === 'scene' ? view : pane === 'studio' ? $('preview') : null
-  if (!source || !source.width || !source.height) throw Error('Open a viewport first')
-  const copy = document.createElement('canvas')
-  copy.width = source.width; copy.height = source.height
-  const context = copy.getContext('2d')
-  context.fillStyle = getComputedStyle(source.parentElement).backgroundColor
-  context.fillRect(0, 0, copy.width, copy.height)
-  context.drawImage(source, 0, 0)
-  return copy
-}
-async function viewportBlob() {
-  const blob = await new Promise(resolve => snapshotViewport().toBlob(resolve, 'image/png'))
-  if (!blob) throw Error('Could not create viewport image')
-  return blob
-}
+const commandCatalog = [
+  ['Build Game', 'F7', actions.buildGame],
+  ['Build & Play Game', 'F5', actions.play],
+  ['Export Standalone Executable…', '', actions.exportExe],
+  ['Save Active File', 'Ctrl+S', actions.save],
+  ['New File…', '', actions.newFile],
+  ['New Folder…', '', actions.newFolder],
+  ['New Scene', 'Ctrl+N', actions.new],
+  ['New 3D Model…', '', actions.newModel],
+  ['New Source File…', '', actions.newSource],
+  ['New Playable Game Setup', '', actions.newGame],
+  ['Open / Switch Project…', '', actions.openProject],
+  ['Refresh Project Tree', '', actions.refresh],
+  ['Game & Level Builder', '', openLevelBuilder],
+  ['Search in All Files', 'Ctrl+Shift+F', () => setSidebarView('search')],
+  ['Format JSON', '', formatActiveJson],
+  ['Go to Line…', 'Ctrl+G', actions.gotoLine],
+  ['Build Engine (CMake)', 'Ctrl+B', actions.build],
+  ['Run Engine Tests', 'Ctrl+T', actions.test],
+  ['Validate Scene', 'Ctrl+Shift+V', actions.validate],
+  ['Offline Render Scene', 'Ctrl+Shift+R', actions.render],
+  ['Run Project Doctor', '', actions.doctor],
+  ['Toggle Debug Overlay', 'F3', toggleF3],
+  ['Toggle Explorer Sidebar', 'Ctrl+Shift+E', actions.toggleSidebar],
+  ['Toggle Inspector Panel', 'Ctrl+Shift+I', actions.toggleInspector],
+  ['Toggle Bottom Dock', 'Ctrl+J', actions.toggleBottom],
+  ['Toggle Word Wrap', '', () => $('wrapToggle').click()],
+  ['Toggle Minimap', '', () => $('minimapToggle').click()],
+  ['Toggle Dark / Light Theme', '', actions.theme],
+  ['Pane: Code Editor', 'Ctrl+1', () => switchPane('code')],
+  ['Pane: 3D Scene Viewport', 'Ctrl+2', () => switchPane('scene')],
+  ['Pane: 3D Studio', 'Ctrl+3', () => switchPane('studio')],
+  ['Pane: MCP Workbench', 'Ctrl+4', () => switchPane('mcp')],
+  ['Copy Viewport Image', '', actions.copyImage],
+  ['Save Viewport PNG…', '', actions.saveImage],
+  ['Print Active View', 'Ctrl+P', actions.print],
+  ['Install / Check Build Tools', '', actions.installTools],
+]
 
-const viewportMenu = $('viewportMenu')
-for (const canvas of [view, $('preview')]) canvas.addEventListener('contextmenu', event => {
-  event.preventDefault()
-  viewportMenu.hidden = false
-  viewportMenu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - viewportMenu.offsetWidth - 4)) + 'px'
-  viewportMenu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - viewportMenu.offsetHeight - 4)) + 'px'
-  viewportMenu.querySelector('button').focus()
-})
-document.addEventListener('pointerdown', event => { if (!viewportMenu.contains(event.target)) viewportMenu.hidden = true })
-viewportMenu.addEventListener('click', () => { viewportMenu.hidden = true })
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !viewportMenu.hidden) {
-    viewportMenu.hidden = true
-    event.preventDefault(); event.stopImmediatePropagation()
+function renderPalette() {
+  const q = $('query').value.trim().toLowerCase()
+  if (paletteMode === 'files') {
+    paletteItems = (info?.files || [])
+      .filter(p => p.toLowerCase().includes(q))
+      .slice(0, 60)
+      .map(p => ({ label: p, key: fileExtTag(p).toUpperCase(), fn: () => open(p) }))
+  } else {
+    paletteItems = commandCatalog
+      .filter(([label]) => label.toLowerCase().includes(q))
+      .map(([label, key, fn]) => ({ label, key, fn }))
   }
-})
-
-for (const name of ['build', 'test', 'validate', 'render', 'doctor', 'stop']) actions[name] = () => task(name)
-for (const name of ['code', 'scene', 'studio', 'mcp']) actions[name] = () => switchPane(name)
-
-function commands() {
-  const query = $('query').value.toLowerCase()
-  $('commands').replaceChildren(...Object.keys(actions).filter(name => name.toLowerCase().includes(query)).map(name => button(name, () => {
-    $('palette').close()
-    return actions[name]()
-  })))
+  paletteIndex = Math.max(0, Math.min(paletteIndex, Math.max(0, paletteItems.length - 1)))
+  $('commands').replaceChildren(...paletteItems.map((it, idx) => {
+    const b = document.createElement('button')
+    b.className = 'pal-item' + (idx === paletteIndex ? ' selected' : '')
+    const left = document.createElement('span'); left.className = 'pal-left'
+    const cat = document.createElement('span'); cat.className = 'pal-cat'; cat.textContent = paletteMode === 'files' ? 'FILE' : 'CMD'
+    const lbl = document.createElement('span'); lbl.className = 'pal-label'; lbl.textContent = it.label
+    left.append(cat, lbl)
+    b.append(left)
+    if (it.key) { const k = document.createElement('span'); k.className = 'pal-sub'; k.textContent = it.key; b.append(k) }
+    b.onclick = () => { $('palette').close(); run(it.fn)() }
+    return b
+  }))
 }
-$('query').oninput = commands
-$('query').onkeydown = event => { if (event.key === 'Enter') $('commands').firstElementChild?.click() }
+
+/* Wire Static DOM Controls */
+$('projectBtn').onclick = run(actions.openProject)
+$('buildGame').onclick = run(actions.buildGame)
+$('exportExe').onclick = run(actions.exportExe)
+$('play').onclick = run(actions.play)
+$('save').onclick = run(actions.save)
+$('saveImage').onclick = run(actions.saveImage)
+$('themeBtn').onclick = run(actions.theme)
+$('toggleSidebar').onclick = run(actions.toggleSidebar)
+$('toggleInspector').onclick = run(actions.toggleInspector)
+$('toggleBottom').onclick = run(actions.toggleBottom)
+$('levelBtn').onclick = run(openLevelBuilder)
+$('searchRailBtn').onclick = () => setSidebarView(sidebarView === 'search' ? 'files' : 'search')
+$('searchBackBtn').onclick = () => setSidebarView('files')
 $('filter').oninput = files
-$('cancelSource').onclick = () => $('sourceDialog').close()
-$('sourceForm').onsubmit = event => {
-  event.preventDefault()
-  const name = $('sourceName').value
-  $('sourceDialog').close()
-  run(() => createSource(name))()
+$('collapseFoldersBtn').onclick = () => { expandedDirs.clear(); files() }
+$('projectSearchInput').oninput = () => { clearTimeout(activeSearchTimer); activeSearchTimer = setTimeout(run(runProjectSearch), 180) }
+$('projectSearchCase').onclick = () => { searchCaseSensitive = !searchCaseSensitive; $('projectSearchCase').classList.toggle('active', searchCaseSensitive); run(runProjectSearch)() }
+$('formatJsonBtn').onclick = run(formatActiveJson)
+$('gotoLineBtn').onclick = run(actions.gotoLine)
+$('openFindBtn').onclick = () => openFindBar(false)
+$('wrapToggle').onclick = () => {
+  wordWrap = !wordWrap
+  savePref('wordWrap', wordWrap ? '1' : '0')
+  editorShell.classList.toggle('wrap', wordWrap)
+  editorShell.classList.toggle('no-minimap', !showMinimap || wordWrap)
+  editor.wrap = wordWrap ? 'soft' : 'off'
+  $('wrapToggle').classList.toggle('active', wordWrap)
+  scroll()
+}
+$('minimapToggle').onclick = () => {
+  showMinimap = !showMinimap
+  savePref('minimap', showMinimap ? '1' : '0')
+  editorShell.classList.toggle('no-minimap', !showMinimap || wordWrap)
+  $('minimapToggle').classList.toggle('active', showMinimap)
+  if (showMinimap) renderMinimap()
 }
 
-$('qualitySelect').onchange = run(() => {
-  const q = $('qualitySelect').value
-  extra = q === 'extra_high' || q === 'very_high'
-  vpState.quality = q
-  return setGraphics('preset', q)
-})
-$('atmosphereSelect').onchange = run(() => {
-  const a = $('atmosphereSelect').value
-  vpState.atmosphere = a
-  return setGraphics('atmosphere', a)
-})
-$('vpMode').onclick = () => {
-  vpState.wireframe = !vpState.wireframe
-  $('vpMode').textContent = vpState.wireframe ? 'Wireframe' : 'Lit'
-  $('vpMode').classList.toggle('active', vpState.wireframe)
-  draw()
-}
+$('vpMode').onclick = () => { vpState.wireframe = !vpState.wireframe; $('vpMode').classList.toggle('active', vpState.wireframe); draw() }
 $('vpGrid').onclick = () => { vpState.grid = !vpState.grid; $('vpGrid').classList.toggle('active', vpState.grid); draw() }
 $('vpClouds').onclick = () => { vpState.clouds = !vpState.clouds; $('vpClouds').classList.toggle('active', vpState.clouds); draw() }
 $('vpF3').onclick = toggleF3
 $('studioF3Btn').onclick = toggleF3
-
-$('quality').onclick = () => {
-  extra = !extra
-  $('quality').textContent = extra ? 'Extra High' : 'Preview'
-  status(extra ? '1920 × 1080 · 16 samples · 4 shadow rays' : '1280 × 720 · 4 samples')
+$('step').onclick = () => run(() => studio('step'))()
+$('qualitySelect').onchange = e => {
+  vpState.quality = e.target.value
+  run(() => setGraphics('preset', e.target.value, 0))()
 }
-$('execute').onclick = run(async () => {
-  $('output').textContent = await invoke('mcp', { name: $('tool').value, args: $('args').value })
+$('atmosphereSelect').onchange = e => {
+  vpState.atmosphere = e.target.value
+  run(() => setGraphics('atmosphere', e.target.value, 0))()
+}
+
+$('mcpFilter').oninput = renderMcpTools
+$('tool').onchange = e => selectMcpTool(e.target.value)
+$('execute').onclick = run(runMcpTool)
+$('mcpTemplateBtn').onclick = () => { if (mcpSelectedTool) $('args').value = buildTemplateForTool(mcpSelectedTool) }
+$('mcpFormatBtn').onclick = () => { try { $('args').value = JSON.stringify(JSON.parse($('args').value || '{}'), null, 2) } catch (e) { toast('Invalid JSON: ' + e.message, 'err') } }
+$('mcpCopyBtn').onclick = () => copyText($('output').textContent || '', 'Copied MCP output')
+$('mcpClearBtn').onclick = () => { $('output').textContent = ''; $('mcpElapsed').textContent = ''; $('mcpElapsed').hidden = true; mcpHistory.length = 0; renderMcpHistory() }
+
+$('dockTabProblems').onclick = () => setBottomOpen(true, 'problems')
+$('dockTabConsole').onclick = () => setBottomOpen(true, 'console')
+$('copyLogBtn').onclick = () => copyText($('log').textContent || '', 'Copied console log')
+$('clearLogBtn').onclick = () => { $('log').textContent = '' }
+$('stopTaskBtn').onclick = run(actions.stopTask)
+
+$('sourceForm').onsubmit = e => {
+  e.preventDefault()
+  const name = $('sourceName').value.trim()
+  $('sourceDialog').close()
+  if (!name) return
+  run(() => createSource(name))()
+}
+$('cancelSource').onclick = () => $('sourceDialog').close()
+
+$('paletteModeCmds').onclick = () => actions.palette('cmds')
+$('paletteModeFiles').onclick = () => actions.palette('files')
+$('query').oninput = () => { paletteIndex = 0; renderPalette() }
+$('query').onkeydown = e => {
+  if (e.key === 'ArrowDown') { e.preventDefault(); paletteIndex = Math.min(paletteItems.length - 1, paletteIndex + 1); renderPalette() }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); paletteIndex = Math.max(0, paletteIndex - 1); renderPalette() }
+  else if (e.key === 'Enter' && paletteItems[paletteIndex]) { e.preventDefault(); const fn = paletteItems[paletteIndex].fn; $('palette').close(); run(fn)() }
+}
+
+for (const el of document.querySelectorAll('[data-action]')) {
+  const action = actions[el.dataset.action]
+  if (typeof action === 'function' && !el.onclick) el.onclick = run(action)
+}
+for (const el of document.querySelectorAll('[data-pane]')) el.onclick = () => switchPane(el.dataset.pane)
+for (const el of document.querySelectorAll('[data-task]')) el.onclick = run(() => task(el.dataset.task))
+
+document.addEventListener('click', e => {
+  if (!e.target.closest('.ctx-menu')) hideAllMenus()
 })
-for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclick = run(actions[b.dataset.action || b.dataset.pane])
-
-document.onkeydown = event => {
-  const key = event.key.toLowerCase()
-  if (key === 'f11') {
-    event.preventDefault()
-    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {})
-    else document.exitFullscreen?.().catch(() => {})
-    return
+document.addEventListener('keydown', e => {
+  keys.add(e.code)
+  const mod = e.ctrlKey || e.metaKey
+  const k = e.key.toLowerCase()
+  if (e.key === 'Escape') { hideAllMenus(); return }
+  if (mod && e.shiftKey && k === 'p') { e.preventDefault(); actions.palette('cmds') }
+  else if (mod && e.shiftKey && k === 'f') { e.preventDefault(); setSidebarView('search') }
+  else if (mod && e.shiftKey && k === 'e') { e.preventDefault(); actions.toggleSidebar() }
+  else if (mod && k === 'e') { e.preventDefault(); actions.palette('files') }
+  else if (mod && e.shiftKey && k === 'i') { e.preventDefault(); actions.toggleInspector() }
+  else if (mod && k === 's') { e.preventDefault(); run(actions.save)() }
+  else if (mod && k === 'w') { e.preventDefault(); if (active) run(() => closeTab(active))() }
+  else if (mod && k === 'b') { e.preventDefault(); run(actions.build)() }
+  else if (mod && k === 't') { e.preventDefault(); run(actions.test)() }
+  else if (mod && k === 'j') { e.preventDefault(); actions.toggleBottom() }
+  else if (mod && k === 'n') { e.preventDefault(); run(actions.new)() }
+  else if (mod && k === 'p') { e.preventDefault(); run(actions.print)() }
+  else if (mod && e.shiftKey && k === 'v') { e.preventDefault(); run(actions.validate)() }
+  else if (mod && e.shiftKey && k === 'r') { e.preventDefault(); run(actions.render)() }
+  else if (mod && k === '1') { e.preventDefault(); switchPane('code') }
+  else if (mod && k === '2') { e.preventDefault(); switchPane('scene') }
+  else if (mod && k === '3') { e.preventDefault(); switchPane('studio') }
+  else if (mod && k === '4') { e.preventDefault(); switchPane('mcp') }
+  else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
+  else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
+  else if (e.key === 'F3') { e.preventDefault(); toggleF3() }
+  else if (e.key === 'F10' && model?.session) { e.preventDefault(); run(() => studio('step'))() }
+  else if (e.key === 'F11') { e.preventDefault(); if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else document.exitFullscreen().catch(() => {}) }
+})
+document.addEventListener('keyup', e => keys.delete(e.code))
+window.addEventListener('blur', () => keys.clear())
+window.addEventListener('focus', () => {
+  if (!scene || scene.text !== scene.original) return
+  invoke('reload_scene', { path: scene.path }).then(text => {
+    if (!text || text === scene.text) return
+    scene.original = scene.text = text
+    if (active === scene) { editor.value = text; highlight() }
+    tabBar(); inspector()
+    if (pane === 'scene') draw()
+  }).catch(() => {})
+})
+window.addEventListener('beforeunload', e => {
+  if (Array.from(tabs.values()).some(t => t.text !== t.original) || levelBuilderDirty()) {
+    e.preventDefault(); e.returnValue = ''
   }
-  if (key === 'f3') {
-    event.preventDefault()
-    if (!event.repeat) toggleF3()
-    return
-  }
-  const shortcuts = { s: 'save', p: 'print', b: 'build', t: 'test', j: 'console', n: 'new', 1: 'code', 2: 'scene', 3: 'studio', 4: 'mcp', '.': 'stop' }
-  const name = key === 'f5' ? 'play' : key === 'f7' ? 'buildGame' : event.ctrlKey && (event.shiftKey ? { p: 'palette', r: 'render', v: 'validate' }[key] : shortcuts[key])
-  if (pane === 'studio' && model?.session && !playing && key === 'f10') {
-    event.preventDefault()
-    if (!event.repeat) run(actions.step)()
-  } else if (name) {
-    event.preventDefault()
-    run(actions[name])()
-  } else if (pane === 'studio' && model?.session && ['w', 'a', 's', 'd', ' ', 'shift'].includes(key)) {
-    event.preventDefault()
-    if (!event.repeat) { keys.add(key); sendInput(key === ' ') }
-  } else if (pane === 'studio' && model?.session && key === 'escape') {
-    run(actions.end)()
-  } else if (pane === 'scene' && !event.target.matches('input,textarea,select')) {
-    if (key === 'f') draw('frame')
-    if (key === 'w' || key === 's') draw('fly', key === 'w' ? 1 : -1, 0)
-    if (key === 'a' || key === 'd') draw('fly', 0, key === 'a' ? -1 : 1)
-  }
-}
+})
 
-function sendInput(jump = false) {
-  invoke('game_input', {
-    forward: Number(keys.has('w')) - Number(keys.has('s')),
-    strafe: Number(keys.has('d')) - Number(keys.has('a')),
-    jump,
-    sprint: keys.has('shift'),
-  }).catch(report)
-}
-document.onkeyup = event => { if (keys.delete(event.key.toLowerCase())) sendInput() }
-window.onblur = () => { keys.clear(); if (model?.session) sendInput() }
-window.onbeforeunload = event => {
-  if (Array.from(tabs.values()).some(tab => tab.text !== tab.original)) event.preventDefault()
-}
-
-run(async () => {
+/* Boot */
+async function boot() {
+  applyLayoutPrefs()
+  wireSplitters()
+  const savedLight = pref('light', null)
+  if (savedLight === '1') document.documentElement.classList.add('light')
   info = JSON.parse(await invoke('project'))
-  document.documentElement.classList.toggle('light', info.light)
+  if (savedLight === null && info.light) document.documentElement.classList.add('light')
+  else info.light = document.documentElement.classList.contains('light')
+
   $('project').textContent = info.name
+  $('projectBtn').title = info.root + ' (click to switch project)'
   $('engine').textContent = info.cli ? '● Engine Online' : '○ CLI Offline'
-  $('gpuStatus').textContent = 'NEON Engine (CPU BVH PBR)'
-  for (const tool of info.tools) $('tool').add(new Option(tool.name, tool.name))
+  $('engine').classList.toggle('offline', !info.cli)
   files()
-  const first = hasGame() && info.files.includes('src/game.cpp')
-    ? 'src/game.cpp'
-    : info.files.find(p => p.endsWith('.scene.json')) || info.files.find(p => p.endsWith('.model.json')) || info.files.find(p => /\.(cpp|h|md)$/.test(p))
-  if (first) await open(first)
-  else switchPane('code')
-  setInterval(run(async () => {
-    const tab = scene
-    if (!tab || tab.original !== tab.text) return
-    const original = tab.original
-    const text = await invoke('reload_scene', { path: tab.path })
-    if (text === null || text === original || tab !== scene || tab.text !== original || tab.original !== original) return
-    tab.original = tab.text = text
-    if (active === tab) { editor.value = text; highlight() }
-    inspector(); draw()
-    status('Reloaded ' + tab.path)
-  }), 1500)
-})()
+  renderMcpTools()
+  updateWelcome()
+  updateBreadcrumbs()
+  inspector()
+  showProblems()
+  setBottomOpen(false, 'problems')
+
+  const initial = info.files.find(p => p === 'src/game.cpp')
+    || info.files.find(p => p.endsWith('.scene.json'))
+    || info.files.find(p => p.endsWith('.model.json'))
+    || info.files.find(p => p === 'README.md')
+  if (initial) await open(initial)
+  else status('Ready — ' + info.name)
+}
+
+run(boot)()

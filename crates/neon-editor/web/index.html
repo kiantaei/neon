@@ -3,31 +3,63 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>NEON Studio</title>
+  <title>NEON IDE</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="app.js"></script>
 </head>
 <body>
   <header>
-    <div class="brand">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.14"/>
-        <path d="M8 16V8L16 16V8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <div class="brand" title="NEON IDE — Game Studio">
+      <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="neonLogoGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#38bdf8"/>
+            <stop offset="100%" stop-color="#818cf8"/>
+          </linearGradient>
+        </defs>
+        <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="url(#neonLogoGrad)" stroke-width="1.9" fill="url(#neonLogoGrad)" fill-opacity="0.16"/>
+        <path d="M8.2 15.8V8.2L15.8 15.8V8.2" stroke="#7dd3fc" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <strong>NEON</strong>
     </div>
-    <span id="project" class="pill"></span>
+
+    <button id="projectBtn" class="pill project-pill" data-action="openProject" title="Open another project folder">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+      <span id="project">Project</span>
+    </button>
+
     <div class="toolbar-group">
-      <button data-action="newGame" class="accent-outline" title="Scaffold a complete playable game inside the IDE">＋ New Game</button>
-      <button data-action="buildGame" id="buildGame" title="Build game (F7)">Build</button>
-      <button data-action="exportExe" id="exportExe" title="Choose folder and export standalone game executable, DLLs, and assets">Export</button>
-      <button data-action="play" id="play" class="play-btn" title="Play or pause (F5)">▶ Play</button>
+      <button data-action="newGame" class="accent-outline" title="Scaffold a complete playable game inside the IDE">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+        <span>New Game</span>
+      </button>
+      <button data-action="buildGame" id="buildGame" title="Build C/C++ game (F7)">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg>
+        <span>Build</span>
+      </button>
+      <button data-action="play" id="play" class="play-btn" title="Play or pause (F5)">
+        <svg class="ico play-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4.5l13 7.5-13 7.5V4.5z"/></svg>
+        <span>Play</span>
+      </button>
+      <button data-action="exportExe" id="exportExe" title="Export standalone executable, DLLs, and assets">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+        <span>Export</span>
+      </button>
     </div>
-    <div class="toolbar-group">
+
+    <div class="toolbar-group compact-hide">
       <button data-action="build" title="Build C++ engine (Ctrl+B)">Engine</button>
       <button data-action="test" title="Run engine tests (Ctrl+T)">Test</button>
+      <button data-action="render" title="Render PNG (Ctrl+Shift+R)">Render</button>
     </div>
-    <div class="toolbar-group">
+
+    <button class="cmd-trigger" data-action="palette" title="Command Palette &amp; Quick Open (Ctrl+Shift+P)">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <span>Search commands or files…</span>
+      <kbd>Ctrl+Shift+P</kbd>
+    </button>
+
+    <div class="toolbar-group vp-selects">
       <select id="qualitySelect" aria-label="Graphics quality preset" title="Scalable graphics quality (works on any GPU)">
         <option value="low">Low</option>
         <option value="medium">Medium</option>
@@ -42,19 +74,37 @@
         <option value="cyber_dusk">Cyber Dusk</option>
         <option value="midnight">Midnight</option>
       </select>
-      <button data-action="render" title="Render PNG (Ctrl+Shift+R)">Render PNG</button>
     </div>
+
     <div class="toolbar-end">
-      <button data-action="print" title="Print current document or viewport (Ctrl+P)">Print</button>
-      <button data-action="palette" title="Command palette (Ctrl+Shift+P)">⌘</button>
-      <button data-action="theme" title="Switch dark / light theme">◐</button>
+      <button class="icon-btn" id="toggleSidebar" data-action="toggleSidebar" title="Toggle Content Browser (Ctrl+Shift+E)" aria-label="Toggle sidebar">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+      <button class="icon-btn" id="toggleBottom" data-action="toggleBottom" title="Toggle Bottom Panel (Ctrl+J)" aria-label="Toggle bottom panel">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18"/></svg>
+      </button>
+      <button class="icon-btn" id="toggleInspector" data-action="toggleInspector" title="Toggle Inspector (Ctrl+Shift+I)" aria-label="Toggle inspector">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+      </button>
+      <button class="icon-btn" data-action="print" title="Print current document or viewport (Ctrl+P)" aria-label="Print">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 9V3h12v6M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"/><rect x="6" y="14" width="12" height="7"/></svg>
+      </button>
+      <button class="icon-btn" data-action="theme" id="themeBtn" title="Switch dark / light theme" aria-label="Toggle theme">
+        <svg class="ico theme-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+        <svg class="ico theme-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+      </button>
     </div>
   </header>
-  <main>
-    <div id="activity" aria-label="Activity bar">
+
+  <main id="shell">
+    <nav id="activity" aria-label="Activity bar">
       <button data-pane="code" title="Code Explorer (Ctrl+1)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 6L3 12l5 6M16 6l5 6-5 6M14 4l-4 16"/></svg>
         <span>Code</span>
+      </button>
+      <button id="searchRailBtn" data-action="searchFiles" title="Search Across Project (Ctrl+Shift+F)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <span>Search</span>
       </button>
       <button data-pane="scene" title="3D Scene Viewport (Ctrl+2)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
@@ -65,123 +115,352 @@
         <span>Studio</span>
       </button>
       <button data-action="levelBuilder" id="levelBtn" title="Game &amp; Level Builder">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 17.5h7M17.5 14v7"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><path d="M14 17.5h7M17.5 14v7"/></svg>
         <span>Level</span>
       </button>
       <button data-pane="mcp" title="MCP AI Tools (Ctrl+4)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a4 4 0 014 4v2h1a3 3 0 013 3v3a3 3 0 01-3 3h-1v2a3 3 0 01-3 3h-2a3 3 0 01-3-3v-2H7a3 3 0 01-3-3v-3a3 3 0 013-3h1V6a4 4 0 014-4z"/><circle cx="9.5" cy="12.5" r="1"/><circle cx="14.5" cy="12.5" r="1"/></svg>
         <span>MCP</span>
       </button>
-    </div>
+      <div class="activity-spacer"></div>
+      <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
+        <span>Doctor</span>
+      </button>
+      <button data-action="palette" title="Command Palette (Ctrl+Shift+P)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17l6-5-6-5M12 19h8"/></svg>
+        <span>Cmds</span>
+      </button>
+    </nav>
+
     <aside id="explorer">
-      <h2>Content Browser <button data-action="newSource" title="New C or C++ file">＋ File</button></h2>
-      <button id="starter" data-action="gameCode">＋ Create Game Code</button>
-      <input id="filter" type="search" placeholder="Search assets &amp; source…" aria-label="Find files">
-      <nav id="files"></nav>
-    </aside>
-    <section id="workspace">
-      <nav id="tabs"></nav>
-      <nav id="panes">
-        <button data-pane="code">Code</button>
-        <button data-pane="scene">Viewport</button>
-        <button data-pane="studio">Studio</button>
-        <button data-pane="mcp">MCP</button>
-        <button data-action="saveImage" id="saveImage" title="Save viewport as PNG" hidden>Save PNG…</button>
-        <button data-action="save" id="save">Save</button>
-      </nav>
-      <article id="code">
-        <div id="findBar" role="search" hidden>
-          <input id="findText" aria-label="Find in file" placeholder="Find in file">
-          <span id="findResult" role="status"></span>
-          <button id="findPrev" title="Previous match (Shift+Enter)">↑</button>
-          <button id="findNext" title="Next match (Enter)">↓</button>
-          <button id="findClose" title="Close (Esc)">×</button>
-        </div>
-        <pre id="numbers"></pre><pre id="syntax"></pre>
-        <textarea id="editor" spellcheck="false" wrap="off" aria-label="Source editor"></textarea>
-      </article>
-      <article id="scene" hidden>
-        <canvas id="view"></canvas>
-        <div class="vp-top">
-          <button data-action="frame" title="Frame all entities (F)">Frame All</button>
-          <button id="vpMode" title="Toggle Lit / Wireframe">Lit</button>
-          <button id="vpGrid" class="active" title="Toggle grid">Grid</button>
-          <button id="vpClouds" class="active" title="Toggle procedural sky clouds">Clouds</button>
-          <button id="vpF3" title="Toggle F3 debug overlay">F3 Debug</button>
-          <span id="gpuBadge" class="vp-badge">NEON Engine</span>
-        </div>
-        <pre id="sceneF3" class="f3-overlay" hidden></pre>
-        <div class="overlay vp-hint">LMB Drag Orbit · Shift+Drag Pan · Scroll Zoom · WASD Fly · Click Select · F3 Debug</div>
-      </article>
-      <article id="studio" hidden>
-        <canvas id="preview" width="640" height="360"></canvas>
-        <div class="vp-top studio-bar">
-          <span id="studioBadge" class="vp-badge">High · Golden Hour</span>
-          <button id="studioF3Btn" title="Toggle F3 (Full Debug in Edit / FPS Only in Play)">F3</button>
-          <button data-action="capture" title="Capture 1280×720 PNG to dist/studio-preview.png">Capture 720p</button>
-          <button data-action="export" title="Export OBJ + MTL for the engine">Export OBJ</button>
-        </div>
-        <pre id="studioF3" class="f3-overlay" hidden></pre>
-        <div id="playFps" class="fps-only" hidden>FPS: --</div>
-        <div class="overlay vp-hud" id="studioHud"></div>
-        <div class="overlay" id="debug" hidden>
-          <div class="debug-actions">
-            <button data-action="play">Play / Pause</button>
-            <button id="step" data-action="step" title="Pause then advance one frame">Step F10</button>
-            <button data-action="restart">Restart</button>
-            <button data-action="end">Stop</button>
-            <span class="controls-hint">WASD move · Shift sprint · Space jump · F3 FPS · Esc stop</span>
+      <div id="explorerFilesView" class="sidebar-view">
+        <h2>
+          <span>Explorer</span>
+          <div class="head-actions">
+            <button class="mini-icon" data-action="newFile" title="New file">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M12 11v6M9 14h6"/></svg>
+            </button>
+            <button class="mini-icon" data-action="newFolder" title="New folder">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/><path d="M12 10.5v5M9.5 13h5"/></svg>
+            </button>
+            <button class="mini-icon" data-action="newSource" title="New C or C++ file">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 7l-4 5 4 5M16 7l4 5-4 5"/></svg>
+            </button>
+            <button class="mini-icon" data-action="refreshFiles" title="Refresh project tree">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12a9 9 0 11-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+            </button>
+            <button class="mini-icon" id="collapseFoldersBtn" title="Collapse all folders">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M7 11l5-5 5 5M7 18l5-5 5 5"/></svg>
+            </button>
           </div>
-          <div id="telemetry"></div>
+        </h2>
+        <button id="starter" data-action="gameCode">＋ Create Game Code</button>
+        <div class="filter-wrap">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="filter" type="search" placeholder="Filter files…" aria-label="Find files">
         </div>
-      </article>
-      <article id="mcp" hidden>
-        <h2>MCP Automation Tools</h2>
-        <select id="tool"></select>
-        <textarea id="args" spellcheck="false" aria-label="Tool arguments">{}</textarea>
-        <button id="execute" class="primary">Run Tool</button>
-        <pre id="output"></pre>
-      </article>
-      <div id="problems" hidden>
-        <h2>Problems <button data-action="problems">Hide</button></h2>
-        <nav id="diagnostics"></nav>
+        <nav id="files" aria-label="Project files"></nav>
       </div>
-      <div id="console" hidden>
-        <h2>Output Log <button data-action="stop">Stop</button><button data-action="console">Hide</button></h2>
-        <pre id="log"></pre>
+
+      <div id="explorerSearchView" class="sidebar-view" hidden>
+        <h2>
+          <span>Project Search</span>
+          <div class="head-actions">
+            <button class="mini-icon" id="searchBackBtn" title="Back to Explorer">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M19 12H5m0 0l6-6m-6 6l6 6"/></svg>
+            </button>
+          </div>
+        </h2>
+        <div class="search-box">
+          <input id="projectSearchInput" type="search" placeholder="Search in all files…" aria-label="Search text in project">
+          <button id="projectSearchCase" class="case-toggle" title="Match case">Aa</button>
+        </div>
+        <div id="projectSearchMeta" class="search-meta">Type at least 2 characters to search</div>
+        <nav id="projectSearchResults" aria-label="Search results"></nav>
       </div>
+    </aside>
+
+    <div class="splitter" id="splitLeft" role="separator" aria-orientation="vertical" title="Drag to resize sidebar (double-click to reset)"></div>
+
+    <section id="workspace">
+      <div class="tabstrip">
+        <nav id="tabs" aria-label="Open tabs"></nav>
+        <nav id="panes" aria-label="Workspace mode">
+          <button data-pane="code">Code</button>
+          <button data-pane="scene">Viewport</button>
+          <button data-pane="studio">Studio</button>
+          <button data-pane="mcp">MCP</button>
+          <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
+          <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
+        </nav>
+      </div>
+
+      <div id="workspaceBody">
+        <article id="code">
+          <div id="codeHeader">
+            <div id="breadcrumbs" aria-label="File path"></div>
+            <div class="code-tools">
+              <span id="langBadge" class="lang-badge"></span>
+              <button class="mini-btn" id="formatJsonBtn" title="Format JSON document" hidden>{ } Format</button>
+              <button class="mini-btn" id="gotoLineBtn" title="Go to line (Ctrl+G)">Go to Line</button>
+              <button class="mini-btn" id="openFindBtn" title="Find &amp; Replace (Ctrl+F)">Find</button>
+              <button class="mini-btn" id="wrapToggle" title="Toggle word wrap">Wrap</button>
+              <button class="mini-btn active" id="minimapToggle" title="Toggle minimap">Map</button>
+            </div>
+          </div>
+
+          <div id="welcome">
+            <div class="welcome-inner">
+              <div class="welcome-hero">
+                <svg width="46" height="46" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="#38bdf8" stroke-width="1.5" fill="#38bdf8" fill-opacity="0.12"/>
+                  <path d="M8.2 15.8V8.2L15.8 15.8V8.2" stroke="#7dd3fc" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <h1>NEON Game Studio</h1>
+                  <p id="welcomeSubtitle">Fast C/C++ game engine &amp; real-time studio IDE</p>
+                </div>
+              </div>
+              <div class="welcome-grid">
+                <section class="welcome-card">
+                  <h3>Start</h3>
+                  <button data-action="newGame"><strong>New Playable Game</strong><span>Scaffold rules, level, hero &amp; C++ code</span></button>
+                  <button data-action="new"><strong>New 3D Scene</strong><span>Create a .scene.json world file</span></button>
+                  <button data-action="newModel"><strong>New 3D Model</strong><span>Open the procedural PBR Studio</span></button>
+                  <button data-action="newSource"><strong>New C / C++ Source</strong><span>Add a script under src/</span></button>
+                  <button data-action="openProject"><strong>Open Project Folder…</strong><span>Switch to another NEON workspace</span></button>
+                </section>
+                <section class="welcome-card">
+                  <h3>Project Files</h3>
+                  <div id="welcomeFiles"></div>
+                </section>
+              </div>
+              <div class="welcome-keys">
+                <span><kbd>Ctrl+Shift+P</kbd> Palette</span>
+                <span><kbd>Ctrl+E</kbd> Quick Open</span>
+                <span><kbd>F5</kbd> Build &amp; Play</span>
+                <span><kbd>F7</kbd> Build Game</span>
+                <span><kbd>Ctrl+F</kbd> Find / Replace</span>
+                <span><kbd>Ctrl+G</kbd> Go to Line</span>
+                <span><kbd>Ctrl+/</kbd> Comment</span>
+                <span><kbd>Ctrl+Shift+F</kbd> Project Search</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="editorShell">
+            <div id="findBar" role="search" hidden>
+              <div class="find-row">
+                <input id="findText" aria-label="Find in file" placeholder="Find…">
+                <button id="findCase" class="case-toggle" title="Match case">Aa</button>
+                <span id="findResult" role="status"></span>
+                <button id="findPrev" title="Previous match (Shift+Enter)">↑</button>
+                <button id="findNext" title="Next match (Enter)">↓</button>
+                <button id="findClose" title="Close (Esc)">×</button>
+              </div>
+              <div class="find-row" id="replaceRow" hidden>
+                <input id="replaceText" aria-label="Replace with" placeholder="Replace with…">
+                <button id="replaceOne" title="Replace current match">Replace</button>
+                <button id="replaceAll" title="Replace all matches">All</button>
+              </div>
+            </div>
+            <pre id="numbers" aria-hidden="true"></pre>
+            <pre id="syntax" aria-hidden="true"></pre>
+            <textarea id="editor" spellcheck="false" wrap="off" aria-label="Source editor"></textarea>
+            <div id="minimapWrap" aria-hidden="true">
+              <canvas id="minimap" width="96" height="600"></canvas>
+              <div id="minimapThumb"></div>
+            </div>
+          </div>
+        </article>
+
+        <article id="scene" hidden>
+          <canvas id="view"></canvas>
+          <div class="vp-top">
+            <button data-action="frame" title="Frame all entities (F)">Frame All</button>
+            <button id="vpMode" title="Toggle Lit / Wireframe">Lit</button>
+            <button id="vpGrid" class="active" title="Toggle grid">Grid</button>
+            <button id="vpClouds" class="active" title="Toggle procedural sky clouds">Clouds</button>
+            <button id="vpF3" title="Toggle F3 debug overlay">F3 Debug</button>
+            <span id="gpuBadge" class="vp-badge">NEON Engine</span>
+          </div>
+          <pre id="sceneF3" class="f3-overlay" hidden></pre>
+          <div class="overlay vp-hint">LMB Drag Orbit · Shift+Drag Pan · Scroll Zoom · WASD Fly · Click Select · F3 Debug</div>
+        </article>
+
+        <article id="studio" hidden>
+          <canvas id="preview" width="640" height="360"></canvas>
+          <div class="vp-top studio-bar">
+            <span id="studioBadge" class="vp-badge">High · Golden Hour</span>
+            <button id="studioF3Btn" title="Toggle F3 (Full Debug in Edit / FPS Only in Play)">F3</button>
+            <button data-action="capture" title="Capture 1280×720 PNG to dist/studio-preview.png">Capture 720p</button>
+            <button data-action="export" title="Export OBJ + MTL for the engine">Export OBJ</button>
+          </div>
+          <pre id="studioF3" class="f3-overlay" hidden></pre>
+          <div id="playFps" class="fps-only" hidden>FPS: --</div>
+          <div class="overlay vp-hud" id="studioHud"></div>
+          <div class="overlay" id="debug" hidden>
+            <div class="debug-actions">
+              <button data-action="play">Play / Pause</button>
+              <button id="step" data-action="step" title="Pause then advance one frame (F10)">Step F10</button>
+              <button data-action="restart">Restart</button>
+              <button data-action="end" class="ins-danger">Stop</button>
+              <span class="controls-hint">WASD move · Shift sprint · Space jump · F3 FPS · Esc stop</span>
+            </div>
+            <div id="telemetry"></div>
+          </div>
+        </article>
+
+        <article id="mcp" hidden>
+          <div class="mcp-layout">
+            <aside class="mcp-sidebar">
+              <div class="mcp-side-head">
+                <strong>MCP Tools</strong>
+                <span id="mcpToolCount" class="count-badge">0</span>
+              </div>
+              <div class="filter-wrap">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <input id="mcpFilter" type="search" placeholder="Filter tools…" aria-label="Filter MCP tools">
+              </div>
+              <select id="tool" hidden aria-hidden="true"></select>
+              <nav id="mcpToolList" aria-label="Available MCP tools"></nav>
+            </aside>
+            <div class="mcp-main">
+              <div class="mcp-header">
+                <div>
+                  <h3 id="mcpToolName">Select a tool</h3>
+                  <p id="mcpToolDesc">Inspect the engine, project, scenes, and automation endpoints.</p>
+                </div>
+                <div class="mcp-run-group">
+                  <span id="mcpElapsed" class="count-badge" hidden></span>
+                  <button id="execute" class="primary">Run Tool</button>
+                </div>
+              </div>
+              <div id="mcpSchemaChips" class="mcp-chips"></div>
+              <div class="mcp-section">
+                <div class="mcp-sec-bar">
+                  <span>Arguments (JSON)</span>
+                  <div>
+                    <button class="mini-btn" id="mcpTemplateBtn">Load Template</button>
+                    <button class="mini-btn" id="mcpFormatBtn">Format JSON</button>
+                  </div>
+                </div>
+                <textarea id="args" spellcheck="false" aria-label="Tool arguments">{}</textarea>
+              </div>
+              <div class="mcp-section mcp-output-wrap">
+                <div class="mcp-sec-bar">
+                  <span>Response</span>
+                  <div>
+                    <button class="mini-btn" id="mcpCopyBtn">Copy</button>
+                    <button class="mini-btn" id="mcpClearBtn">Clear</button>
+                  </div>
+                </div>
+                <pre id="output"></pre>
+              </div>
+              <div id="mcpHistory" class="mcp-history" hidden></div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="splitter-h" id="splitBottom" role="separator" aria-orientation="horizontal" title="Drag to resize panel (double-click to reset)" hidden></div>
+
+      <section id="bottomDock" hidden>
+        <div class="dock-tabs">
+          <button id="dockTabProblems" class="active" data-dock="problems">Problems <span id="dockProblemsBadge" class="count-badge" hidden>0</span></button>
+          <button id="dockTabConsole" data-dock="console">Output Log <span id="dockRunningDot" class="pulse-dot" hidden></span></button>
+          <div class="dock-actions">
+            <button class="mini-btn" id="stopTaskBtn" data-action="stop" title="Stop running task">Stop</button>
+            <button class="mini-btn" id="copyLogBtn" title="Copy output log">Copy</button>
+            <button class="mini-btn" id="clearLogBtn" title="Clear output log">Clear</button>
+            <button class="mini-btn" data-action="closeBottom" title="Hide bottom panel (Esc)">×</button>
+          </div>
+        </div>
+        <div id="problems" class="dock-pane">
+          <div id="diagnosticsEmpty" class="empty-note">No problems detected in workspace.</div>
+          <nav id="diagnostics"></nav>
+        </div>
+        <div id="console" class="dock-pane" hidden>
+          <pre id="log"></pre>
+        </div>
+      </section>
     </section>
+
+    <div class="splitter" id="splitRight" role="separator" aria-orientation="vertical" title="Drag to resize inspector (double-click to reset)"></div>
+
     <aside id="inspector" aria-label="Details inspector"></aside>
   </main>
+
   <footer>
-    <button data-action="problems" id="problemCount">Problems</button>
-    <button data-action="console">Output</button>
-    <span id="status" role="status"></span>
+    <button data-action="problems" id="problemCount" title="Toggle Problems panel">
+      <span class="dot-err" aria-hidden="true"></span>0
+      <span class="dot-warn" aria-hidden="true"></span>0
+    </button>
+    <button data-action="console" title="Toggle Output Log (Ctrl+J)">Output</button>
+    <span id="status" role="status">Ready</span>
+    <span id="dirtyCount" class="foot-pill" hidden></span>
     <span id="gpuStatus" class="foot-badge"></span>
+    <span id="langFoot" class="foot-pill" hidden></span>
     <span id="cursor"></span>
+    <span id="encodingFoot" class="foot-pill">UTF-8</span>
     <span id="engine"></span>
   </footer>
-  <div id="viewportMenu" role="menu" hidden>
+
+  <div id="toastStack" aria-live="polite"></div>
+
+  <div id="viewportMenu" class="ctx-menu" role="menu" hidden>
     <button role="menuitem" data-action="saveImage">Save image as…</button>
     <button role="menuitem" data-action="copyImage">Copy image</button>
     <button role="menuitem" data-action="print">Print viewport…</button>
   </div>
+
+  <div id="fileMenu" class="ctx-menu" role="menu" hidden></div>
+  <div id="tabMenu" class="ctx-menu" role="menu" hidden></div>
+
   <div id="printArea" aria-hidden="true">
     <h1 id="printTitle"></h1>
     <pre id="printText"></pre>
     <img id="printImage" alt="Viewport capture">
   </div>
+
   <dialog id="sourceDialog">
     <form id="sourceForm">
       <h2>New C / C++ Source File</h2>
+      <p class="dialog-sub">Created inside <code>src/</code> with starter boilerplate.</p>
       <input id="sourceName" placeholder="player.cpp" aria-label="Source filename" required pattern="[a-zA-Z0-9_]+\.(cpp|c|h|hpp)">
-      <button type="button" id="cancelSource">Cancel</button>
-      <button class="primary">Create</button>
+      <div class="dialog-actions">
+        <button type="button" id="cancelSource">Cancel</button>
+        <button class="primary">Create File</button>
+      </div>
     </form>
   </dialog>
+
+  <dialog id="inputDialog">
+    <form id="inputForm">
+      <h2 id="inputDialogTitle">Input</h2>
+      <p id="inputDialogSub" class="dialog-sub"></p>
+      <input id="inputDialogField" aria-label="Value" required>
+      <div class="dialog-actions">
+        <button type="button" id="inputDialogCancel">Cancel</button>
+        <button class="primary" id="inputDialogOk">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="palette">
-    <input id="query" placeholder="Search commands…" aria-label="Search commands">
-    <nav id="commands"></nav>
+    <div class="palette-head">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="query" placeholder="Type a command or filename…" aria-label="Search commands and files">
+      <button type="button" class="mini-btn" id="paletteModeFiles">Files</button>
+      <button type="button" class="mini-btn active" id="paletteModeCmds">Commands</button>
+    </div>
+    <nav id="commands" role="listbox"></nav>
+    <div class="palette-foot">
+      <span><kbd>↑↓</kbd> navigate</span>
+      <span><kbd>Enter</kbd> run</span>
+      <span><kbd>Esc</kbd> close</span>
+    </div>
   </dialog>
 </body>
 </html>

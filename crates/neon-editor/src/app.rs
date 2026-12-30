@@ -74,54 +74,412 @@ impl Workspace {
             );
         }
     }
+
+    fn project_json(&self) -> String {
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        for entry in self.project.tree() {
+            if entry.is_dir {
+                directories.push(Json::from(entry.relative));
+            } else {
+                files.push(Json::from(entry.relative));
+            }
+        }
+        let tools = McpServer::tool_definitions();
+        Json::obj([
+            ("name", self.project.name().into()),
+            ("root", self.project.root().to_string_lossy().into_owned().into()),
+            ("is_engine", Json::Bool(self.project.is_engine_checkout())),
+            ("files", Json::Array(files)),
+            ("directories", Json::Array(directories)),
+            ("cli", Json::Bool(self.cli.is_some())),
+            ("light", Json::Bool(self.light)),
+            ("tools", Json::Array(tools)),
+            (
+                "primitives",
+                Json::Array(
+                    PrimitiveKind::ALL
+                        .iter()
+                        .map(|k| k.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "presets",
+                Json::Array(
+                    QualityPreset::ALL
+                        .iter()
+                        .map(|p| Json::obj([("id", p.as_str().into()), ("label", p.label().into())]))
+                        .collect(),
+                ),
+            ),
+            (
+                "atmospheres",
+                Json::Array(
+                    AtmospherePreset::ALL
+                        .iter()
+                        .map(|a| Json::obj([("id", a.as_str().into()), ("label", a.label().into())]))
+                        .collect(),
+                ),
+            ),
+        ])
+        .to_compact_string()
+    }
+}
+
+fn clean_relative_path(relative: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = relative.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Enter a valid relative path".into());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for component in std::path::Path::new(&normalized).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Path cannot escape the project folder".into());
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err("Enter a valid relative path".into());
+    }
+    Ok(out)
+}
+
+fn ensure_confined_parent(project: &Project, target: &std::path::Path) -> Result<(), String> {
+    let root = project.root();
+    let mut probe = target.parent();
+    while let Some(dir) = probe {
+        if dir.exists() {
+            let canonical = dir.canonicalize().map_err(|e| e.to_string())?;
+            if !canonical.starts_with(root) {
+                return Err("Path is outside the project folder".into());
+            }
+            return Ok(());
+        }
+        probe = dir.parent();
+    }
+    Err("Parent directory is outside the project folder".into())
+}
+
+fn should_skip_search_path(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    if lower.split('/').any(|seg| matches!(seg, ".git" | "target" | "build" | "dist" | "node_modules" | "__pycache__")) {
+        return true;
+    }
+    matches!(
+        lower.rsplit('.').next(),
+        Some("exe" | "dll" | "lib" | "a" | "obj" | "pdb" | "so" | "dylib" | "png" | "jpg" | "jpeg" | "ico" | "ttf" | "otf" | "woff" | "woff2" | "zip" | "glb" | "gltf" | "bin" | "wav" | "ogg" | "mp3")
+    )
+}
+
+fn create_file_in(project: &Project, relative: &str) -> Result<String, String> {
+    let rel = clean_relative_path(relative)?;
+    let target = project.root().join(&rel);
+    ensure_confined_parent(project, &target)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let canonical = parent.canonicalize().map_err(|e| e.to_string())?;
+        if !canonical.starts_with(project.root()) {
+            return Err("Path is outside the project folder".into());
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "A file already exists at that path".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+    use std::io::Write;
+    if let Err(error) = file.write_all(b"") {
+        let _ = fs::remove_file(&target);
+        return Err(error.to_string());
+    }
+    Ok(project.relative(&target))
+}
+
+fn create_folder_in(project: &Project, relative: &str) -> Result<String, String> {
+    let rel = clean_relative_path(relative)?;
+    let target = project.root().join(&rel);
+    ensure_confined_parent(project, &target)?;
+    if target.exists() {
+        return Err("A file or folder already exists at that path".into());
+    }
+    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    let canonical = target.canonicalize().map_err(|e| e.to_string())?;
+    if !canonical.starts_with(project.root()) {
+        let _ = fs::remove_dir(&target);
+        return Err("Folder is outside the project folder".into());
+    }
+    Ok(project.relative(&target))
+}
+
+fn rename_entry_in(project: &Project, old_relative: &str, new_relative: &str) -> Result<String, String> {
+    let old_rel = clean_relative_path(old_relative)?;
+    let new_rel = clean_relative_path(new_relative)?;
+    let src = project.root().join(&old_rel).canonicalize().map_err(|e| e.to_string())?;
+    if !src.starts_with(project.root()) || src == project.root() {
+        return Err("Cannot rename outside the project folder".into());
+    }
+    let dst = project.root().join(&new_rel);
+    ensure_confined_parent(project, &dst)?;
+    if dst.exists() {
+        return Err("Target path already exists".into());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if !parent.canonicalize().map_err(|e| e.to_string())?.starts_with(project.root()) {
+            return Err("Target folder is outside the project folder".into());
+        }
+    }
+    if dst.starts_with(&src) {
+        return Err("Cannot move a folder into itself".into());
+    }
+    fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    Ok(project.relative(&dst))
+}
+
+fn delete_entry_in(project: &Project, relative: &str) -> Result<(), String> {
+    let rel = clean_relative_path(relative)?;
+    let target = project.root().join(&rel).canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(project.root()) || target == project.root() {
+        return Err("Cannot delete outside the project folder".into());
+    }
+    if target.is_file() {
+        fs::remove_file(&target).map_err(|e| e.to_string())
+    } else if target.is_dir() {
+        fs::remove_dir(&target).map_err(|_| "Folder is not empty (delete files inside first)".into())
+    } else {
+        Err("Entry not found".into())
+    }
+}
+
+fn search_project_files(project: &Project, query: &str, case_sensitive: bool) -> String {
+    const MAX_MATCHES: usize = 200;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
+        return Json::obj([
+            ("matches", Json::Array(Vec::new())),
+            ("truncated", Json::Bool(false)),
+            ("files_searched", Json::number(0.0)),
+        ])
+        .to_compact_string();
+    }
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut files_searched = 0usize;
+    for entry in project.tree() {
+        if entry.is_dir || should_skip_search_path(&entry.relative) {
+            continue;
+        }
+        let Ok(full) = project.resolve(&entry.relative) else { continue };
+        let Ok(canonical) = full.canonicalize() else { continue };
+        if !canonical.starts_with(project.root()) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canonical) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&canonical) else { continue };
+        if text.contains('\0') {
+            continue;
+        }
+        files_searched += 1;
+        for (line_idx, line) in text.split('\n').enumerate() {
+            let byte_col = if case_sensitive {
+                line.find(&needle)
+            } else {
+                line.char_indices().find_map(|(idx, _)| {
+                    line[idx..].to_lowercase().starts_with(&needle).then_some(idx)
+                })
+            };
+            if let Some(byte_col) = byte_col {
+                let col = line[..byte_col].chars().count() + 1;
+                let mut preview = line.trim_end_matches('\r').to_string();
+                if preview.chars().count() > 220 {
+                    preview = preview.chars().take(220).collect::<String>() + "…";
+                }
+                matches.push(Json::obj([
+                    ("path", entry.relative.clone().into()),
+                    ("line", Json::number((line_idx + 1) as f64)),
+                    ("column", Json::number(col as f64)),
+                    ("text", preview.into()),
+                ]));
+                if matches.len() >= MAX_MATCHES {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    Json::obj([
+        ("matches", Json::Array(matches)),
+        ("truncated", Json::Bool(truncated)),
+        ("files_searched", Json::number(files_searched as f64)),
+    ])
+    .to_compact_string()
 }
 
 #[tauri::command]
 fn project(state: Editor) -> String {
     let ws = state.lock().unwrap();
-    let files = ws
-        .project
-        .tree()
-        .into_iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| Json::from(f.relative))
-        .collect();
-    let tools = McpServer::tool_definitions();
-    Json::obj([
-        ("name", ws.project.name().into()),
-        ("files", Json::Array(files)),
-        ("cli", Json::Bool(ws.cli.is_some())),
-        ("light", Json::Bool(ws.light)),
-        ("tools", Json::Array(tools)),
-        (
-            "primitives",
-            Json::Array(
-                PrimitiveKind::ALL
-                    .iter()
-                    .map(|k| k.as_str().into())
-                    .collect(),
-            ),
-        ),
-        (
-            "presets",
-            Json::Array(
-                QualityPreset::ALL
-                    .iter()
-                    .map(|p| Json::obj([("id", p.as_str().into()), ("label", p.label().into())]))
-                    .collect(),
-            ),
-        ),
-        (
-            "atmospheres",
-            Json::Array(
-                AtmospherePreset::ALL
-                    .iter()
-                    .map(|a| Json::obj([("id", a.as_str().into()), ("label", a.label().into())]))
-                    .collect(),
-            ),
-        ),
-    ])
-    .to_compact_string()
+    ws.project_json()
+}
+
+#[tauri::command]
+fn refresh_project(state: Editor) -> String {
+    let mut ws = state.lock().unwrap();
+    if ws.cli.is_none() {
+        ws.cli = ws.project.find_cli(None);
+    }
+    ws.project_json()
+}
+
+#[tauri::command]
+async fn open_project_dialog(state: Editor<'_>) -> Result<Option<String>, String> {
+    let folder = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Open NEON project folder")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(dir) = folder else {
+        return Ok(None);
+    };
+    let new_project = Project::open(&dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
+    let mut ws = state.lock().unwrap();
+    if ws.game_building {
+        return Err("Wait for the game build to finish before switching projects".into());
+    }
+    if ws.studio_rendering {
+        return Err("Wait for the studio render to finish before switching projects".into());
+    }
+    if let Some(job) = ws.job.take() {
+        let _ = job.kill();
+    }
+    if let Some(cache) = ws.scene_cache.as_mut() {
+        cache.clear_all();
+    }
+    if let Some(cache) = ws.preview_cache.as_mut() {
+        cache.clear_all();
+    }
+    let cli = new_project.find_cli(None);
+    ws.studio = Studio::new(&new_project);
+    ws.mcp = McpServer::with_cli(new_project.clone(), cli.clone());
+    ws.project = new_project;
+    ws.cli = cli;
+    ws.camera = Camera::default();
+    ws.scene = None;
+    ws.watched = None;
+    ws.build_pending = false;
+    Ok(Some(ws.project_json()))
+}
+
+#[tauri::command]
+fn create_file(state: Editor, path: String) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    create_file_in(&ws.project, &path)
+}
+
+#[tauri::command]
+fn create_folder(state: Editor, path: String) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    create_folder_in(&ws.project, &path)
+}
+
+#[tauri::command]
+fn rename_entry(state: Editor, old_path: String, new_path: String) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    rename_entry_in(&ws.project, &old_path, &new_path)
+}
+
+#[tauri::command]
+fn delete_entry(state: Editor, path: String) -> Result<(), String> {
+    let ws = state.lock().unwrap();
+    delete_entry_in(&ws.project, &path)
+}
+
+#[tauri::command]
+fn reveal_path(state: Editor, path: String) -> Result<(), String> {
+    let ws = state.lock().unwrap();
+    let target = if path.trim().is_empty() {
+        ws.project.root().to_path_buf()
+    } else {
+        let rel = clean_relative_path(&path)?;
+        let resolved = ws.project.root().join(rel).canonicalize().map_err(|e| e.to_string())?;
+        if !resolved.starts_with(ws.project.root()) {
+            return Err("Path is outside the project folder".into());
+        }
+        resolved
+    };
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target);
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if target.is_file() {
+            target.parent().unwrap_or(ws.project.root())
+        } else {
+            target.as_path()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn search_in_files(state: Editor<'_>, query: String, case_sensitive: bool) -> Result<String, String> {
+    let project = state.lock().unwrap().project.clone();
+    tauri::async_runtime::spawn_blocking(move || search_project_files(&project, &query, case_sensitive))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn format_json(text: String) -> Result<String, String> {
+    let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+    Ok(format!("{}\n", parsed.to_pretty_string()))
 }
 
 #[tauri::command]
@@ -247,6 +605,56 @@ mod tests {
                 .collect::<Vec<_>>().join("\n");
             assert_eq!(plain, text);
         }
+    }
+
+    #[test]
+    fn file_helpers_confine_paths_and_roundtrip() {
+        let root = std::env::temp_dir().join(format!("neon-app-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let project = Project::open(&root).unwrap();
+
+        assert!(create_file_in(&project, "../escape.txt").is_err());
+        assert!(create_file_in(&project, "/abs/path.txt").is_err());
+        assert!(create_folder_in(&project, "a/../../b").is_err());
+
+        let created = create_file_in(&project, "scripts/hello.cpp").unwrap();
+        assert_eq!(created, "scripts/hello.cpp");
+        assert!(create_file_in(&project, "scripts/hello.cpp").is_err());
+        create_folder_in(&project, "scripts/nested").unwrap();
+        assert!(rename_entry_in(&project, "scripts", "scripts/nested/moved").is_err());
+
+        fs::write(project.root().join(&created), "int main() { return 0; }\n").unwrap();
+        let found = Json::parse(&search_project_files(&project, "MAIN", false)).unwrap();
+        assert_eq!(found.get("matches").and_then(Json::as_array).map(|a| a.len()), Some(1));
+
+        fs::write(project.root().join("unicode.txt"), "é MAIN\n").unwrap();
+        let unicode = search_project_files(&project, "main", false);
+        assert!(unicode.contains("\"column\":3"), "unexpected search result: {unicode}");
+
+        let renamed = rename_entry_in(&project, "scripts/hello.cpp", "scripts/world.cpp").unwrap();
+        assert_eq!(renamed, "scripts/world.cpp");
+        delete_entry_in(&project, "scripts/world.cpp").unwrap();
+        delete_entry_in(&project, "scripts/nested").unwrap();
+        delete_entry_in(&project, "scripts").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = root.with_file_name(format!("neon-app-test-outside-{}", std::process::id()));
+            fs::write(&outside, "secret outside project").unwrap();
+            symlink(&outside, project.root().join("outside-link.txt")).unwrap();
+            let result = search_project_files(&project, "secret", false);
+            assert!(!result.contains("outside-link.txt"), "symlink escaped project: {result}");
+            let _ = fs::remove_file(&outside);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_json_pretty_prints_and_rejects_invalid() {
+        assert_eq!(format_json(r#"{"a":1,"b":[2,3]}"#.into()).unwrap(), "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}\n");
+        assert!(format_json("{bad".into()).is_err());
     }
 }
 
@@ -1351,7 +1759,16 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         .manage(Mutex::new(ws))
         .invoke_handler(tauri::generate_handler![
             project,
+            refresh_project,
+            open_project_dialog,
             open_file,
+            create_file,
+            create_folder,
+            rename_entry,
+            delete_entry,
+            reveal_path,
+            search_in_files,
+            format_json,
             reload_scene,
             save_file,
             save_viewport_png,
