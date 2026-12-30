@@ -10,6 +10,7 @@
 //! and unit-tested anywhere, including a machine with no network access.
 
 pub mod buffer;
+pub mod auto_tuner;
 pub mod commands;
 pub mod debug;
 pub mod game;

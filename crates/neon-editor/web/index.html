@@ -421,6 +421,32 @@
               <div class="prof-bar-row"><span>Auto Scale</span><div class="prof-bar accent"><i id="profBarScale"></i></div><em id="profBarScaleVal">100%</em></div>
               <div class="prof-bar-row"><span>RAM Share</span><div class="prof-bar warn"><i id="profBarRam"></i></div><em id="profBarRamVal">--%</em></div>
             </div>
+            <div class="glass-card at-card">
+              <div class="at-head">
+                <div>
+                  <div class="at-title-row">
+                    <h4>Low-Spec Auto-Tuner Agent</h4>
+                    <span id="atTierBadge" class="pt-badge info">Checking…</span>
+                  </div>
+                  <p id="atSummary" class="at-sub">Reads frame ms, draw calls, instancing, RAM, and render scale to tune 8 GB / iGPU laptops.</p>
+                </div>
+                <div class="tool-pane-actions">
+                  <select id="atTargetFps" aria-label="Target FPS">
+                    <option value="60" selected>Target 60 FPS</option>
+                    <option value="30">Target 30 FPS</option>
+                  </select>
+                  <button id="atAnalyzeBtn" class="mini-btn">Analyze</button>
+                  <button id="atApplyAllBtn" class="ins-chip active">Auto-Tune All</button>
+                </div>
+              </div>
+              <div id="atStats" class="at-stats">
+                <span>Health: <strong id="atScore">--</strong></span>
+                <span>Projected: <strong id="atProjected">--</strong></span>
+                <span>Draws Saved: <strong id="atDrawsSaved">0</strong></span>
+                <span>Preset: <strong id="atPreset">--</strong></span>
+              </div>
+              <div id="atActions" class="at-actions"></div>
+            </div>
           </div>
         </article>
 

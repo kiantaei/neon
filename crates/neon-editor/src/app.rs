@@ -1,6 +1,7 @@
 use crate::studio::Studio;
 use crate::game_code;
 use neon_core::{
+    auto_tuner,
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
     npc::{self, NpcAppearance, NpcSpec},
@@ -2185,6 +2186,143 @@ fn playtest_auto_fix(state: Editor, fix_id: String) -> Result<String, String> {
     .to_compact_string())
 }
 
+fn build_autotune_inputs(ws: &Workspace, root: &std::path::Path) -> (Scene, String, auto_tuner::AutoTuneSnapshot) {
+    let scene_rel = resolve_scene_rel(root);
+    let scene_abs = root.join(&scene_rel);
+    let sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        fs::read_to_string(&scene_abs)
+            .ok()
+            .and_then(|t| Scene::parse(&t).ok())
+            .unwrap_or_else(|| Scene::new("Level"))
+    } else {
+        Scene::new("Level")
+    };
+    let (rss_bytes, total_bytes) = tools::memory_snapshot();
+    let last_ms = if ws.studio.last_render_ms > 0.0 {
+        ws.studio.last_render_ms
+    } else {
+        ws.last_scene_ms
+    };
+    let tris = if ws.studio.last_triangles > 0 {
+        ws.studio.last_triangles
+    } else {
+        ws.last_scene_tris
+    };
+    let mut sorted: Vec<f32> = ws.frame_history.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p95_ms = if sorted.is_empty() {
+        last_ms
+    } else {
+        sorted[((sorted.len() - 1) as f32 * 0.95).round() as usize]
+    };
+    let avg_ms = if ws.frame_history.is_empty() {
+        last_ms
+    } else {
+        ws.frame_history.iter().sum::<f32>() / ws.frame_history.len() as f32
+    };
+    let mut instanced_entities = 0usize;
+    let mut unique_meshes: HashSet<String> = HashSet::new();
+    for ent in &sc.entities {
+        if ent.extra.iter().find(|(k, _)| k == "instanced").and_then(|(_, v)| v.as_bool()).unwrap_or(false) {
+            instanced_entities += 1;
+        }
+        let mesh = ent.extra.iter().find(|(k, _)| k == "mesh").and_then(|(_, v)| v.as_str()).unwrap_or("cube");
+        unique_meshes.insert(mesh.to_string());
+    }
+    let draw_calls = if sc.entities.is_empty() {
+        ws.studio.model.nodes.len()
+    } else {
+        (sc.entities.len().saturating_sub(instanced_entities)) + unique_meshes.len()
+    };
+    let snap = auto_tuner::AutoTuneSnapshot {
+        avg_ms,
+        p95_ms,
+        ema_ms: ws.studio.ema_render_ms,
+        render_scale: ws.last_render_scale,
+        auto_scale: ws.studio.auto_scale,
+        dynamic_res: ws.dynamic_res_enabled,
+        quality: ws.studio.quality,
+        draw_calls,
+        instanced_entities,
+        unique_meshes: unique_meshes.len(),
+        triangles: tris,
+        rss_mb: (rss_bytes as f64) / (1024.0 * 1024.0),
+        total_ram_mb: (total_bytes as f64) / (1024.0 * 1024.0),
+        shadows_enabled: ws.studio.shadows,
+        shadow_samples: ws.studio.light.shadow_samples,
+        reflections_enabled: ws.studio.reflections,
+        clouds_enabled: ws.studio.clouds,
+        bloom: ws.studio.bloom,
+    };
+    (sc, scene_rel, snap)
+}
+
+#[tauri::command]
+fn autotune_analyze(state: Editor, target_fps: Option<f32>) -> String {
+    let ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let (sc, scene_rel, snap) = build_autotune_inputs(&ws, &root);
+    let report = auto_tuner::analyze(&sc, &snap, target_fps.unwrap_or(60.0));
+    let mut out = report.to_json();
+    out.set("scene_path", scene_rel.into());
+    out.set("shadows_enabled", Json::Bool(ws.studio.shadows));
+    out.set("shadow_samples", (ws.studio.light.shadow_samples as f64).into());
+    out.to_compact_string()
+}
+
+#[tauri::command]
+fn autotune_apply(state: Editor, action_id: String, target_fps: Option<f32>) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let (mut sc, scene_rel, snap) = build_autotune_inputs(&ws, &root);
+    let fps = target_fps.unwrap_or(60.0);
+    let report = auto_tuner::analyze(&sc, &snap, fps);
+    let mut ts = auto_tuner::TunerState {
+        quality: ws.studio.quality,
+        dynamic_res: ws.dynamic_res_enabled,
+        auto_scale: ws.studio.auto_scale,
+        shadows_enabled: ws.studio.shadows,
+        shadow_samples: ws.studio.light.shadow_samples,
+        reflections_enabled: ws.studio.reflections,
+        clouds_enabled: ws.studio.clouds,
+        bloom: ws.studio.bloom,
+    };
+    let (message, mutated) = auto_tuner::apply_action(&action_id, &mut sc, &mut ts, &report)?;
+    if ts.quality != ws.studio.quality {
+        ws.studio.set_quality(ts.quality);
+    }
+    ws.dynamic_res_enabled = ts.dynamic_res;
+    ws.studio.auto_scale = ts.auto_scale;
+    ws.studio.shadows = ts.shadows_enabled;
+    ws.studio.light.shadow_samples = ts.shadow_samples;
+    ws.studio.reflections = ts.reflections_enabled;
+    ws.studio.clouds = ts.clouds_enabled;
+    ws.studio.bloom = ts.bloom;
+    ws.preview_cache = None;
+    let mut scene_text = String::new();
+    if mutated {
+        let scene_abs = root.join(&scene_rel);
+        if let Some(parent) = scene_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        scene_text = format!("{}\n", sc.to_pretty_string());
+        fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+        ws.scene = Some(sc.clone());
+        ws.scene_cache = None;
+    }
+    let (_, _, post_snap) = build_autotune_inputs(&ws, &root);
+    let post_report = auto_tuner::analyze(&sc, &post_snap, fps);
+    Ok(Json::obj([
+        ("message", message.into()),
+        ("scene_path", scene_rel.into()),
+        ("scene_text", scene_text.into()),
+        ("report", post_report.to_json()),
+    ])
+    .to_compact_string())
+}
+
 pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
     let cli = workspace_project.find_cli(cli.as_deref());
     let ws = Workspace {
@@ -2266,7 +2404,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             npc_inspect_glb,
             npc_create_and_spawn,
             playtest_run,
-            playtest_auto_fix
+            playtest_auto_fix,
+            autotune_analyze,
+            autotune_apply
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())

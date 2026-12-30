@@ -83,6 +83,7 @@ pub struct Studio {
     pub reflections: bool,
     pub fxaa: bool,
     pub anamorphic: bool,
+    pub shadows: bool,
     pub sun_elevation: f32,
     pub sun_azimuth: f32,
     pub last_render_ms: f32,
@@ -128,6 +129,7 @@ impl Studio {
             reflections: true,
             fxaa: true,
             anamorphic: true,
+            shadows: true,
             sun_elevation: 25.0,
             sun_azimuth: -38.0,
             last_render_ms: 0.0,
@@ -559,6 +561,12 @@ impl Studio {
         self.reflections = s.reflections;
         self.fxaa = s.fxaa;
         self.anamorphic = s.anamorphic;
+        self.shadows = s.shadows;
+        self.light.shadow_samples = match preset {
+            QualityPreset::Low => 1,
+            QualityPreset::Medium => 3,
+            _ => 6,
+        };
         self.note(Stream::Ide, format!("graphics: preset set to {}", preset.label()));
     }
 
@@ -589,6 +597,8 @@ impl Studio {
             "reflections" => self.reflections = value > 0.5,
             "fxaa" => self.fxaa = value > 0.5,
             "anamorphic" => self.anamorphic = value > 0.5,
+            "shadows" => self.shadows = value > 0.5,
+            "shadow_samples" => self.light.shadow_samples = value.round().clamp(0.0, 8.0) as u32,
             "sun_elevation" => {
                 self.sun_elevation = value.clamp(4.0, 88.0);
                 self.light = self.light.with_sun_angles(self.sun_elevation, self.sun_azimuth);
@@ -613,6 +623,9 @@ impl Studio {
         s.reflections = self.reflections && (!realtime || matches!(self.quality, QualityPreset::High | QualityPreset::VeryHigh | QualityPreset::ExtraHigh));
         s.fxaa = self.fxaa;
         s.anamorphic = self.anamorphic;
+        if !self.shadows {
+            s.shadows = false;
+        }
         if realtime {
             s.sampling = 1;
             s.ambient_occlusion = s.ambient_occlusion.min(if self.playing { 0 } else { 2 });

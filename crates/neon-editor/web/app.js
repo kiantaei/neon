@@ -2607,6 +2607,7 @@ const commandCatalog = [
   ['Pane: NPC Creator', 'Ctrl+7', () => switchPane('npcs')],
   ['Pane: Auto Playtest & Bug-Hunter', 'Ctrl+8', () => switchPane('playtest')],
   ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
+  ['Auto-Tune for Low-Spec Laptop (8 GB / iGPU)', '', () => { switchPane('profiler'); return applyAutoTune('all') }],
   ['Copy Viewport Image', '', actions.copyImage],
   ['Save Viewport PNG…', '', actions.saveImage],
   ['Print Active View', 'Ctrl+P', actions.print],
@@ -2920,6 +2921,7 @@ async function refreshProfiler() {
   $('profBarRamVal').textContent = `${ramPct.toFixed(1)}%`
 
   drawProfilerChart(Array.isArray(p.history) ? p.history : [])
+  await refreshAutoTuner().catch(() => {})
 }
 
 function drawProfilerChart(samples) {
@@ -2963,6 +2965,82 @@ $('profDynResBtn')?.addEventListener('click', run(async () => {
   await refreshProfiler()
   toast(`Auto dynamic resolution ${!cur ? 'enabled' : 'disabled'}`, 'ok')
 }))
+
+function renderAutoTuner(r) {
+  const badge = $('atTierBadge')
+  if (badge) {
+    badge.textContent = r.low_spec_detected ? '8 GB / iGPU Mode' : 'Standard Headroom'
+    badge.className = 'pt-badge ' + (r.low_spec_detected ? 'warning' : 'info')
+  }
+  if ($('atSummary')) $('atSummary').textContent = r.summary || 'Profiler analysis complete.'
+  if ($('atScore')) $('atScore').textContent = `${r.health_score ?? 100}/100`
+  if ($('atProjected')) {
+    const cur = Number(r.current_ms || 0)
+    const next = Number(r.estimated_ms_after || 0)
+    $('atProjected').textContent = cur > 0
+      ? `${cur.toFixed(1)} → ${next.toFixed(1)} ms`
+      : `${(r.target_ms || 16.7).toFixed(1)} ms budget`
+  }
+  if ($('atDrawsSaved')) $('atDrawsSaved').textContent = `-${r.estimated_draw_calls_saved ?? 0}`
+  if ($('atPreset')) $('atPreset').textContent = r.recommended_quality || 'High'
+  const allBtn = $('atApplyAllBtn')
+  if (allBtn) {
+    const list = Array.isArray(r.actions) ? r.actions : []
+    allBtn.disabled = !list.length
+  }
+  const wrap = $('atActions')
+  if (!wrap) return
+  const list = Array.isArray(r.actions) ? r.actions : []
+  if (!list.length) {
+    const ok = document.createElement('div')
+    ok.className = 'at-empty'
+    ok.textContent = `Clean frame budget for ${r.target_fps || 60} FPS — no low-spec optimizations needed right now.`
+    wrap.replaceChildren(ok)
+    return
+  }
+  wrap.replaceChildren(...list.map(a => {
+    const card = document.createElement('div')
+    const sev = a.severity || 'info'
+    card.className = 'at-item ' + sev
+    const top = document.createElement('div'); top.className = 'at-item-top'
+    const meta = document.createElement('div'); meta.className = 'at-item-meta'
+    const bSev = document.createElement('span'); bSev.className = 'pt-badge ' + (sev === 'critical' ? 'error' : sev); bSev.textContent = sev
+    const bCat = document.createElement('span'); bCat.className = 'pt-badge'; bCat.textContent = a.category || 'tune'
+    const title = document.createElement('span'); title.textContent = a.title || a.id
+    meta.append(bSev, bCat, title)
+    const applyBtn = button('Apply', () => applyAutoTune(a.id))
+    applyBtn.className = 'ins-chip active'
+    top.append(meta, applyBtn)
+    const vals = document.createElement('div'); vals.className = 'at-item-vals'
+    const saveTag = a.estimated_ms_saved > 0 ? `  (est. -${Number(a.estimated_ms_saved).toFixed(1)} ms)` : ''
+    vals.textContent = `${a.current_value}  →  ${a.recommended_value}${saveTag}`
+    const reason = document.createElement('div'); reason.className = 'at-item-reason'; reason.textContent = a.reason || ''
+    card.append(top, vals, reason)
+    return card
+  }))
+}
+
+async function refreshAutoTuner() {
+  const targetFps = Number($('atTargetFps')?.value || 60)
+  const r = JSON.parse(await invoke('autotune_analyze', { targetFps }))
+  renderAutoTuner(r)
+  return r
+}
+
+async function applyAutoTune(actionId) {
+  const targetFps = Number($('atTargetFps')?.value || 60)
+  const res = JSON.parse(await invoke('autotune_apply', { actionId, targetFps }))
+  if (res.scene_text) syncSceneTab(res.scene_path, res.scene_text)
+  await refreshProject()
+  await refreshProfiler()
+  if (res.report) renderAutoTuner(res.report)
+  status(res.message || 'Auto-tune applied')
+  toast(res.message || 'Auto-tune applied', 'ok')
+}
+
+$('atAnalyzeBtn')?.addEventListener('click', run(refreshAutoTuner))
+$('atApplyAllBtn')?.addEventListener('click', run(() => applyAutoTune('all')))
+$('atTargetFps')?.addEventListener('change', run(refreshAutoTuner))
 
 async function loadTriggers(preset = '') {
   if (!preset && triggerLoaded) return
