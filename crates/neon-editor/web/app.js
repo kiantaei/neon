@@ -7,6 +7,7 @@ const ctx = view.getContext('2d', { alpha: false, desynchronized: true })
 const previewCanvas = $('preview')
 const previewCtx = previewCanvas.getContext('2d', { alpha: false, desynchronized: true })
 let sceneImgData = null, studioImgData = null, lastF3Update = 0, settleTimer = 0
+const utf8 = new TextDecoder()
 let info, active, scene, pane, selected = 0, extra = true, playing = false
 let model, renderVersion = 0, highlightTimer, highlightVersion = 0
 let modelTab
@@ -65,10 +66,17 @@ function tabBar() {
     row.append(button(title, () => open(tab.path)), button('×', async () => {
       if (tab.text !== tab.original && !confirm('Discard changes to ' + tab.path + '?')) return
       tabs.delete(tab.path)
-      if (modelTab === tab) modelTab = undefined
+      if (modelTab === tab) {
+        modelTab = undefined
+        studioImgData = null
+        previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height)
+        studioMeta = null
+      }
       if (scene === tab) {
+        clearTimeout(settleTimer)
         scene = undefined
         lastText = undefined
+        sceneImgData = null
         ctx.clearRect(0, 0, view.width, view.height)
         sceneMeta = null
         renderF3()
@@ -1025,7 +1033,7 @@ async function paint() {
       ctx.putImageData(sceneImgData, 0, 0)
       if (raw.length > expectedPixels) {
         try {
-          sceneMeta = JSON.parse(new TextDecoder().decode(raw.subarray(expectedPixels)))
+          sceneMeta = JSON.parse(utf8.decode(raw.subarray(expectedPixels)))
           const label = `NEON CPU BVH · ${sceneMeta.render_ms.toFixed(0)} ms · ${sceneMeta.triangles} tris`
           $('gpuBadge').textContent = label
           $('gpuStatus').textContent = `NEON Engine (${sceneMeta.threads}T)`
@@ -1104,7 +1112,7 @@ async function refreshStudioFrame() {
   lastPlayStamp = now
   playFps = Math.min(999, Math.round(playFps * 0.65 + (1000 / dtMs) * 0.35))
   if (bytes.length > start + size) {
-    const infoText = new TextDecoder().decode(bytes.subarray(start + size))
+    const infoText = utf8.decode(bytes.subarray(start + size))
     if (model?.session) {
       studioMeta = null
       $('telemetry').textContent = infoText
@@ -1340,6 +1348,8 @@ const actions = {
       await $('printImage').decode()
     } else $('printText').textContent = active.text
     window.print()
+    $('printImage').removeAttribute('src')
+    $('printText').textContent = ''
   },
   step: () => studio('step'),
   restart: () => studio('restart'),

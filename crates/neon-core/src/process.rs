@@ -245,6 +245,10 @@ impl Job {
                     match line {
                         Ok(text) => {
                             if let Ok(mut guard) = lines.lock() {
+                                if guard.len() >= 20_000 {
+                                    let drain = guard.len() - 10_000;
+                                    guard.drain(..drain);
+                                }
                                 guard.push(LogLine { stream, text });
                             }
                         }
@@ -345,6 +349,18 @@ impl Job {
     }
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.finished.store(true, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +417,25 @@ mod tests {
             "collected: {collected:?}"
         );
         assert_eq!(job.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn dropping_running_job_terminates_quickly() {
+        #[cfg(unix)]
+        let (program, args) = sh("sleep 5");
+        #[cfg(windows)]
+        let (program, args) = (
+            PathBuf::from("cmd"),
+            vec!["/C".to_string(), "ping -n 10 127.0.0.1 > nul".to_string()],
+        );
+        let cwd = std::env::temp_dir();
+        let job = Job::spawn(&program, &args, &cwd).unwrap();
+        let started = Instant::now();
+        drop(job);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "dropping a running Job should kill and reap it promptly"
+        );
     }
 
     #[test]

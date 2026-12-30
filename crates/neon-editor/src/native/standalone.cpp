@@ -17,13 +17,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -114,45 +117,108 @@ struct SharedRenderer {
     }
 };
 
-// ---- Procedural Async Audio FX (zero external assets) -----------------------
-void play_tone(float freq_start, float freq_end, float seconds, float volume, bool enabled) {
+// ---- Bounded RAII Procedural Audio Worker (zero leaked threads/handles) ----
+struct AudioFx {
 #ifdef _WIN32
-    if (!enabled) return;
-    std::thread([=]() {
-        const int rate = 22050;
-        const int samples = std::max(64, int(rate * seconds));
-        std::vector<int16_t> pcm(samples);
-        float phase = 0.0f;
-        for (int i = 0; i < samples; ++i) {
-            float t = float(i) / float(samples);
-            float f = freq_start + (freq_end - freq_start) * t;
-            phase += 2.0f * kPi * f / float(rate);
-            float env = (1.0f - t) * std::min(1.0f, t * 22.0f);
-            float wave = std::sin(phase) * 0.7f + std::sin(phase * 2.0f) * 0.2f;
-            pcm[i] = static_cast<int16_t>(std::clamp(wave * env * volume, -1.0f, 1.0f) * 30000.0f);
+    struct Tone { float f0, f1, sec, vol; };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Tone> queue;
+    bool stopping = false;
+    std::thread worker;
+    bool started = false;
+
+    void ensure_started() {
+        if (started) return;
+        started = true;
+        worker = std::thread([this]() {
+            std::vector<int16_t> pcm;
+            for (;;) {
+                Tone tone{};
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv.wait(lock, [this]() { return stopping || !queue.empty(); });
+                    if (stopping && queue.empty()) return;
+                    tone = queue.front();
+                    queue.pop_front();
+                }
+                const int rate = 22050;
+                const int samples = std::max(64, int(rate * tone.sec));
+                pcm.resize(size_t(samples));
+                float phase = 0.0f;
+                for (int i = 0; i < samples; ++i) {
+                    float t = float(i) / float(samples);
+                    float f = tone.f0 + (tone.f1 - tone.f0) * t;
+                    phase += 2.0f * kPi * f / float(rate);
+                    float env = (1.0f - t) * std::min(1.0f, t * 22.0f);
+                    float wave = std::sin(phase) * 0.7f + std::sin(phase * 2.0f) * 0.2f;
+                    pcm[size_t(i)] = static_cast<int16_t>(std::clamp(wave * env * tone.vol, -1.0f, 1.0f) * 30000.0f);
+                }
+                WAVEFORMATEX fmt{};
+                fmt.wFormatTag = WAVE_FORMAT_PCM;
+                fmt.nChannels = 1;
+                fmt.nSamplesPerSec = rate;
+                fmt.wBitsPerSample = 16;
+                fmt.nBlockAlign = 2;
+                fmt.nAvgBytesPerSec = rate * 2;
+                HWAVEOUT hwo = nullptr;
+                if (waveOutOpen(&hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+                    WAVEHDR hdr{};
+                    hdr.lpData = reinterpret_cast<LPSTR>(pcm.data());
+                    hdr.dwBufferLength = DWORD(pcm.size() * sizeof(int16_t));
+                    if (waveOutPrepareHeader(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+                        if (waveOutWrite(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+                            const int wait_ms = int(tone.sec * 1000.0f) + 35;
+                            std::unique_lock<std::mutex> lock(mu);
+                            cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [this]() { return stopping; });
+                            if (stopping) waveOutReset(hwo);
+                        }
+                        waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
+                    }
+                    waveOutClose(hwo);
+                }
+            }
+        });
+    }
+
+    void play(float f0, float f1, float sec, float vol, bool enabled) {
+        if (!enabled) return;
+        std::lock_guard<std::mutex> lock(mu);
+        if (stopping) return;
+        ensure_started();
+        if (queue.size() >= 6) queue.pop_front();
+        queue.push_back({f0, f1, sec, vol});
+        cv.notify_one();
+    }
+
+    void shutdown() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!started) return;
+            stopping = true;
+            queue.clear();
+            cv.notify_all();
+            to_join = std::move(worker);
+            started = false;
         }
-        WAVEFORMATEX fmt{};
-        fmt.wFormatTag = WAVE_FORMAT_PCM;
-        fmt.nChannels = 1;
-        fmt.nSamplesPerSec = rate;
-        fmt.wBitsPerSample = 16;
-        fmt.nBlockAlign = 2;
-        fmt.nAvgBytesPerSec = rate * 2;
-        HWAVEOUT hwo = nullptr;
-        if (waveOutOpen(&hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
-            WAVEHDR hdr{};
-            hdr.lpData = reinterpret_cast<LPSTR>(pcm.data());
-            hdr.dwBufferLength = DWORD(pcm.size() * sizeof(int16_t));
-            waveOutPrepareHeader(hwo, &hdr, sizeof(hdr));
-            waveOutWrite(hwo, &hdr, sizeof(hdr));
-            Sleep(DWORD(seconds * 1000.0f) + 35);
-            waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
-            waveOutClose(hwo);
-        }
-    }).detach();
+        if (to_join.joinable()) to_join.join();
+    }
+
+    ~AudioFx() { shutdown(); }
 #else
-    (void)freq_start; (void)freq_end; (void)seconds; (void)volume; (void)enabled;
+    void play(float, float, float, float, bool) {}
+    void shutdown() {}
 #endif
+};
+
+AudioFx& audio_fx() {
+    static AudioFx fx;
+    return fx;
+}
+
+void play_tone(float freq_start, float freq_end, float seconds, float volume, bool enabled) {
+    audio_fx().play(freq_start, freq_end, seconds, volume, enabled);
 }
 
 // ---- Minimal JSON helpers ---------------------------------------------------
@@ -730,14 +796,16 @@ struct GpuPresenter {
     bool present(HWND hwnd, const uint32_t* bgra, int w, int h) {
         if (!ensure_target(hwnd, UINT32(w), UINT32(h))) return false;
         D2D1_RECT_U dst_rect = D2D1::RectU(0, 0, UINT32(w), UINT32(h));
-        if (FAILED(bitmap->CopyFromMemory(&dst_rect, bgra, UINT32(w * 4)))) {
+        HRESULT hr = bitmap->CopyFromMemory(&dst_rect, bgra, UINT32(w * 4));
+        if (FAILED(hr)) {
+            if (hr == D2DERR_RECREATE_TARGET) discard_target();
             return false;
         }
         D2D1_SIZE_F sz = target->GetSize();
         target->BeginDraw();
         target->DrawBitmap(bitmap, D2D1::RectF(0.0f, 0.0f, sz.width, sz.height),
                            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        HRESULT hr = target->EndDraw();
+        hr = target->EndDraw();
         if (hr == D2DERR_RECREATE_TARGET) {
             discard_target();
         }
@@ -781,7 +849,12 @@ void toggle_fullscreen(HWND hwnd) {
 bool g_mute_toggle = false;
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_DESTROY || msg == WM_CLOSE) { g_quit = true; PostQuitMessage(0); return 0; }
+    if (msg == WM_DESTROY || msg == WM_CLOSE) {
+        g_quit = true;
+        g_gpu.discard_target();
+        PostQuitMessage(0);
+        return 0;
+    }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_SIZE) { g_gpu.resize(hwnd); return 0; }
     if (msg == WM_KEYDOWN) {
@@ -939,6 +1012,7 @@ int main(int argc, char** argv) {
             next_frame = after + kFrameBudget;
         }
     }
+    audio_fx().shutdown();
     g_gpu.shutdown();
     timeEndPeriod(1);
     return 0;

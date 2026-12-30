@@ -404,15 +404,20 @@ pub fn build(project: &Project, play: bool) -> Result<(Json, Option<Script>), St
 
 pub struct Script {
     child: Child,
-    request: mpsc::Sender<String>,
+    request: Option<mpsc::Sender<String>>,
     response: mpsc::Receiver<String>,
+    worker: Option<std::thread::JoinHandle<()>>,
     _build: BuildDir,
 }
 
 impl Drop for Script {
     fn drop(&mut self) {
+        self.request.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -438,7 +443,7 @@ impl Script {
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let (request, incoming) = mpsc::channel::<String>();
         let (outgoing, response) = mpsc::channel();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             while let Ok(frame) = incoming.recv() {
                 if writeln!(input, "{frame}").is_err() {
                     break;
@@ -459,15 +464,17 @@ impl Script {
         });
         Ok(Self {
             child,
-            request,
+            request: Some(request),
             response,
+            worker: Some(worker),
             _build: build,
         })
     }
 
     pub fn tick(&mut self, game: &mut Runtime, input: Input) -> Result<usize, String> {
         let config = &mut game.config;
-        self.request
+        let sender = self.request.as_ref().ok_or("Game process stopped")?;
+        sender
             .send(format!(
                 "{} {} {} {} {} {} {} {} {} {} {} {} {}",
                 game.position.x,

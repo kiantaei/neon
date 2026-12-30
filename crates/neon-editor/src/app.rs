@@ -4,7 +4,7 @@ use neon_core::{
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
     process::Job,
-    render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, SurfacePattern},
+    render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
@@ -24,6 +24,22 @@ struct Workspace {
     build_pending: bool,
     game_building: bool,
     studio_rendering: bool,
+    scene_cache: Option<RenderCache>,
+    preview_cache: Option<RenderCache>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(cache) = self.scene_cache.as_mut() {
+            cache.clear_all();
+        }
+        if let Some(cache) = self.preview_cache.as_mut() {
+            cache.clear_all();
+        }
+        if let Some(job) = self.job.as_ref() {
+            let _ = job.kill();
+        }
+    }
 }
 
 type Editor<'a> = State<'a, Mutex<Workspace>>;
@@ -268,6 +284,9 @@ fn edit_scene(
     }
     let result = scene.to_pretty_string();
     ws.scene = Some(scene);
+    if let Some(cache) = ws.scene_cache.as_mut() {
+        cache.clear_meshes();
+    }
     Ok(result)
 }
 
@@ -368,10 +387,13 @@ async fn viewport_render(
 ) -> Result<tauri::ipc::Response, String> {
     let tw = (width.clamp(160, 960)) as usize;
     let th = (height.clamp(120, 540)) as usize;
-    let (rscene, camera, settings, entity_boxes, meta_seed, sel_name, sel_pos, quality_label, atmo_label, entity_count) = {
+    let (rscene, camera, settings, entity_boxes, meta_seed, sel_name, sel_pos, quality_label, atmo_label, entity_count, mut scene_cache) = {
         let mut ws = state.lock().unwrap();
         if let Some(text) = text {
             ws.scene = Some(Scene::parse(&text)?);
+            if let Some(cache) = ws.scene_cache.as_mut() {
+                cache.clear_meshes();
+            }
         }
         match motion.as_str() {
             "orbit" => ws.camera.orbit(x, y),
@@ -460,11 +482,12 @@ async fn viewport_render(
             ws.studio.quality.label().to_string(),
             ws.studio.atmosphere.label().to_string(),
             scene.entities.len(),
+            ws.scene_cache.take().unwrap_or_default(),
         )
     };
 
     // Release the Workspace mutex before rendering so UI/input IPC stays instant.
-    let payload = tauri::async_runtime::spawn_blocking(move || {
+    let (payload, scene_cache) = tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
         let mut frame = if wireframe {
             render::Frame {
@@ -480,7 +503,7 @@ async fn viewport_render(
                 triangles: 0,
             }
         } else {
-            render::render(&rscene, &camera, settings)
+            render::render_cached(&rscene, &camera, settings, &mut scene_cache)
         };
         let render_ms = started.elapsed().as_secs_f32() * 1000.0;
 
@@ -544,10 +567,17 @@ async fn viewport_render(
 
         let mut payload = frame.pixels;
         payload.extend_from_slice(meta.as_bytes());
-        payload
+        (payload, scene_cache)
     })
     .await
     .map_err(|e| e.to_string())?;
+
+    {
+        let mut ws = state.lock().unwrap();
+        if ws.scene_cache.is_none() {
+            ws.scene_cache = Some(scene_cache);
+        }
+    }
 
     Ok(tauri::ipc::Response::new(payload))
 }
@@ -825,6 +855,9 @@ fn select_model(state: Editor, path: String, text: String) -> Result<(), String>
     ws.studio.model = document;
     ws.studio.model_path = Some(file);
     ws.studio.select(0);
+    if let Some(cache) = ws.preview_cache.as_mut() {
+        cache.clear_meshes();
+    }
     Ok(())
 }
 
@@ -965,6 +998,9 @@ fn edit_node(
         return Err("Stop playback to edit the model".into());
     }
     ws.studio.set_node_prop(&field, axis, value);
+    if let Some(cache) = ws.preview_cache.as_mut() {
+        cache.clear_meshes();
+    }
     Ok(studio_state(&ws.studio))
 }
 
@@ -975,6 +1011,9 @@ fn apply_material_preset(state: Editor, preset: String) -> Result<String, String
         return Err("Stop playback to edit the model".into());
     }
     ws.studio.apply_material_preset(&preset);
+    if let Some(cache) = ws.preview_cache.as_mut() {
+        cache.clear_meshes();
+    }
     Ok(studio_state(&ws.studio))
 }
 
@@ -1023,38 +1062,44 @@ fn studio(
     value: f32,
 ) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
-    let studio = &mut ws.studio;
-    if studio.game.is_some() && !matches!(action.as_str(), "step" | "rate" | "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
+    if ws.studio.game.is_some() && !matches!(action.as_str(), "step" | "rate" | "play" | "pause" | "stop" | "restart" | "refresh" | "capture" | "input") {
         return Err("Stop playback to edit the model".into());
     }
-    if matches!(action.as_str(), "play" | "step" | "restart") && studio.script_error.is_some() {
+    if matches!(action.as_str(), "play" | "step" | "restart") && ws.studio.script_error.is_some() {
         return Err("Stop the failed game and rebuild with F5".into());
     }
+    let mut mutated_model = false;
     match action.as_str() {
-        "play" => studio.play()?,
-        "step" => studio.step_frame()?,
-        "rate" if [0.25, 0.5, 1.0].contains(&value) => studio.time_scale = value,
-        "pause" => studio.pause(),
-        "stop" => studio.stop(),
-        "restart" => studio.restart(),
-        "select" => studio.select(index),
-        "duplicate" => studio.duplicate(),
-        "remove" => studio.remove(),
-        "save" => studio.save_model(),
-        "export" => studio.export_model(),
-        "capture" => studio.capture(),
-        "scale" => studio.scale(value),
-        "nudge" if axis < 3 => studio.nudge(axis, value),
+        "play" => ws.studio.play()?,
+        "step" => ws.studio.step_frame()?,
+        "rate" if [0.25, 0.5, 1.0].contains(&value) => ws.studio.time_scale = value,
+        "pause" => ws.studio.pause(),
+        "stop" => ws.studio.stop(),
+        "restart" => ws.studio.restart(),
+        "select" => ws.studio.select(index),
+        "duplicate" => { ws.studio.duplicate(); mutated_model = true; }
+        "remove" => { ws.studio.remove(); mutated_model = true; }
+        "save" => ws.studio.save_model(),
+        "export" => ws.studio.export_model(),
+        "capture" => ws.studio.capture(),
+        "scale" => { ws.studio.scale(value); mutated_model = true; }
+        "nudge" if axis < 3 => { ws.studio.nudge(axis, value); mutated_model = true; }
         "refresh" => {}
         other => {
             if let Some(kind) = PrimitiveKind::parse(other) {
-                studio.add_primitive(kind);
+                ws.studio.add_primitive(kind);
+                mutated_model = true;
             } else {
-                studio.steer(other);
+                ws.studio.steer(other);
             }
         }
     }
-    Ok(studio_state(studio))
+    if mutated_model {
+        if let Some(cache) = ws.preview_cache.as_mut() {
+            cache.clear_meshes();
+        }
+    }
+    Ok(studio_state(&ws.studio))
 }
 
 #[tauri::command]
@@ -1062,6 +1107,9 @@ fn import_model(state: Editor, path: String) -> Result<String, String> {
     let mut ws = state.lock().unwrap();
     let file = ws.path(&path)?;
     ws.studio.import_model(&file)?;
+    if let Some(cache) = ws.preview_cache.as_mut() {
+        cache.clear_meshes();
+    }
     Ok(studio_state(&ws.studio))
 }
 
@@ -1171,6 +1219,7 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
             roughness: f64,
             metallic: f64,
             node_count: usize,
+            cache: RenderCache,
         },
     }
 
@@ -1180,32 +1229,34 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
             return Ok(tauri::ipc::Response::new(Vec::new()));
         }
         ws.studio_rendering = true;
-        let studio = &mut ws.studio;
-        studio.advance();
-        let settings = studio.build_settings(640, 360, true);
-        if let (Some(game), Some(viewport)) = (studio.game.clone(), studio.take_viewport()) {
+        ws.studio.advance();
+        let settings = ws.studio.build_settings(640, 360, true);
+        if let (Some(game), Some(viewport)) = (ws.studio.game.clone(), ws.studio.take_viewport()) {
+            ws.preview_cache = None;
             Job::Play {
-                paused_label: if !studio.playing && !game.status.is_over() { "paused · " } else { "" },
+                paused_label: if !ws.studio.playing && !game.status.is_over() { "paused · " } else { "" },
                 game,
                 viewport,
-                light: studio.light,
+                light: ws.studio.light,
                 settings,
-                time_scale: studio.time_scale,
-                script_error: studio.script_error.clone(),
+                time_scale: ws.studio.time_scale,
+                script_error: ws.studio.script_error.clone(),
             }
         } else {
-            let node = studio.model.nodes.get(studio.selected);
+            let preview_cache = ws.preview_cache.take().unwrap_or_default();
+            let node = ws.studio.model.nodes.get(ws.studio.selected);
             Job::Preview {
-                model: studio.model.clone(),
-                light: studio.light,
+                model: ws.studio.model.clone(),
+                light: ws.studio.light,
                 settings,
-                quality_label: studio.quality.label().to_string(),
-                atmo_label: studio.atmosphere.label().to_string(),
-                seed: studio.active_seed(),
+                quality_label: ws.studio.quality.label().to_string(),
+                atmo_label: ws.studio.atmosphere.label().to_string(),
+                seed: ws.studio.active_seed(),
                 node_name: node.map(|n| n.name.clone()).unwrap_or_default(),
                 roughness: node.map(|n| n.roughness as f64).unwrap_or(0.0),
                 metallic: node.map(|n| n.metallic as f64).unwrap_or(0.0),
-                node_count: studio.model.nodes.len(),
+                node_count: ws.studio.model.nodes.len(),
+                cache: preview_cache,
             }
         }
     };
@@ -1225,11 +1276,11 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
                 if game.on_ground { "grounded" } else { "airborne" }
             );
             let footer = script_error.unwrap_or(debug);
-            (frame, ms, tris, footer, Some(viewport))
+            (frame, ms, tris, footer, Some(viewport), None)
         }
-        Job::Preview { model, light, settings, quality_label, atmo_label, seed, node_name, roughness, metallic, node_count } => {
+        Job::Preview { model, light, settings, quality_label, atmo_label, seed, node_name, roughness, metallic, node_count, mut cache } => {
             let started = std::time::Instant::now();
-            let frame = model.render_preview_lit(light, settings);
+            let frame = model.render_preview_lit_cached(light, settings, &mut cache);
             let ms = started.elapsed().as_secs_f32() * 1000.0;
             let tris = frame.triangles;
             let mut cam = Camera::default();
@@ -1253,16 +1304,19 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
                 ("nodes", Json::number(node_count as f64)),
             ])
             .to_compact_string();
-            (frame, ms, tris, footer, None)
+            (frame, ms, tris, footer, None, Some(cache))
         }
     })
     .await;
 
     let mut ws = state.lock().unwrap();
     ws.studio_rendering = false;
-    let (frame, ms, tris, footer, returned_vp) = rendered.map_err(|e| e.to_string())?;
+    let (frame, ms, tris, footer, returned_vp, returned_cache) = rendered.map_err(|e| e.to_string())?;
     if let Some(vp) = returned_vp {
         ws.studio.restore_viewport(vp);
+    }
+    if ws.preview_cache.is_none() {
+        ws.preview_cache = returned_cache;
     }
     ws.studio.record_render_stats(ms, tris);
     drop(ws);
@@ -1290,6 +1344,8 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         build_pending: false,
         game_building: false,
         studio_rendering: false,
+        scene_cache: None,
+        preview_cache: None,
     };
     tauri::Builder::default()
         .manage(Mutex::new(ws))

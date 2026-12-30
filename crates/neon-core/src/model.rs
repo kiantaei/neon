@@ -658,6 +658,17 @@ impl ModelDocument {
         light: render::Light,
         settings: render::Settings,
     ) -> render::Frame {
+        let mut cache = render::RenderCache::new();
+        self.render_preview_lit_cached(light, settings, &mut cache)
+    }
+
+    /// Renders a studio preview frame reusing BVHs and framebuffers stored in `cache`.
+    pub fn render_preview_lit_cached(
+        &self,
+        light: render::Light,
+        settings: render::Settings,
+        cache: &mut render::RenderCache,
+    ) -> render::Frame {
         let mut scene = self.render_scene();
         scene.light = light;
         let mut camera = crate::viewport::Camera::default();
@@ -668,12 +679,14 @@ impl ModelDocument {
                 Instance::new(floor, Vec3::new(0.0, floor_y, 0.0)).with_material(
                     Material::new([0.075, 0.085, 0.115])
                         .with_roughness(0.28)
-                        .with_metallic(0.38),
+                        .with_metallic(0.38)
+                        .with_clearcoat(0.45)
+                        .with_pattern(render::SurfacePattern::GridTile),
                 ),
             );
             camera.frame(minimum, maximum);
         }
-        render::render(&scene, &camera, settings)
+        render::render_cached(&scene, &camera, settings, cache)
     }
 }
 

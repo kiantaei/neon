@@ -48,6 +48,16 @@ pub struct RenderCache {
     fxaa_dst: Vec<u8>,
 }
 
+/// Shrinks oversized scratch buffers cleanly without thrashing steady-state frames.
+#[inline]
+fn resize_bounded<T: Clone>(buf: &mut Vec<T>, len: usize, fill: T) {
+    buf.resize(len, fill);
+    let max_keep = len.saturating_mul(3).max(65_536);
+    if buf.capacity() > max_keep {
+        buf.shrink_to(len.max(1024));
+    }
+}
+
 impl RenderCache {
     /// Creates an empty render cache.
     pub fn new() -> Self {
@@ -57,6 +67,19 @@ impl RenderCache {
     /// Drops cached object-space mesh BVHs.
     pub fn clear_meshes(&mut self) {
         self.meshes.clear();
+    }
+
+    /// Releases cached buffers back to zero heap footprint.
+    pub fn clear_all(&mut self) {
+        self.meshes.clear();
+        self.prepared = Vec::new();
+        self.hdr_full = Vec::new();
+        self.hdr_down = Vec::new();
+        self.hdr_scaled = Vec::new();
+        self.bloom_bright = Vec::new();
+        self.bloom_temp = Vec::new();
+        self.pixels = Vec::new();
+        self.fxaa_dst = Vec::new();
     }
 }
 
@@ -1065,7 +1088,7 @@ pub fn render_cached(
     let occluders = need_bvh.then(|| Occluders::new_cached(&scene.instances, &scene.meshes, &mut cache.meshes));
 
     let total_pixels = render_width * render_height;
-    cache.hdr_full.resize(total_pixels, [0.0; 3]);
+    resize_bounded(&mut cache.hdr_full, total_pixels, [0.0; 3]);
     let total_chunks = render_height.div_ceil(CHUNK_ROWS).max(1);
     let base_band = Band {
         width: render_width,
@@ -1158,9 +1181,11 @@ pub fn render_cached(
 
     let pixels = if settings.fxaa && out_width >= 4 && out_height >= 4 {
         apply_fxaa_into(&cache.pixels, out_width, out_height, &mut cache.fxaa_dst);
-        cache.fxaa_dst.clone()
+        std::mem::take(&mut cache.fxaa_dst)
     } else {
-        cache.pixels.clone()
+        let out = std::mem::take(&mut cache.pixels);
+        cache.fxaa_dst = Vec::new();
+        out
     };
 
     Frame {
@@ -1880,9 +1905,9 @@ fn render_band_into(
         let mut borrow = cell.borrow_mut();
         let (depth, visible) = &mut *borrow;
         depth.clear();
-        depth.resize(len, f32::INFINITY);
+        resize_bounded(depth, len, f32::INFINITY);
         visible.clear();
-        visible.resize(len, NO_TRIANGLE);
+        resize_bounded(visible, len, NO_TRIANGLE);
 
         let aspect = width as f32 / band.height.max(1) as f32;
         let inv_h = 1.0 / band.height.max(1) as f32;
@@ -2123,6 +2148,8 @@ fn downsample_hdr_into(
     out: &mut Vec<[f32; 3]>,
 ) {
     out.resize(width * height, [0.0; 3]);
+    let max_keep = (width * height).saturating_mul(3).max(65_536);
+    if out.capacity() > max_keep { out.shrink_to((width * height).max(1024)); }
     let inv = 1.0 / (sampling * sampling) as f32;
     for y in 0..height {
         for x in 0..width {
@@ -2194,7 +2221,7 @@ fn apply_bloom_cached(
 ) {
     let bw = (width / 2).max(1);
     let bh = (height / 2).max(1);
-    bright.resize(bw * bh, [0.0; 3]);
+    resize_bounded(bright, bw * bh, [0.0; 3]);
     let knee = threshold * 0.35 + 1e-4;
     for y in 0..bh {
         let sy = (y * 2).min(height - 1);
@@ -2211,7 +2238,7 @@ fn apply_bloom_cached(
     }
 
     const KERNEL: [f32; 5] = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
-    temp.resize(bw * bh, [0.0; 3]);
+    resize_bounded(temp, bw * bh, [0.0; 3]);
     for _pass in 0..2 {
         for y in 0..bh {
             let row = y * bw;
@@ -2303,7 +2330,7 @@ fn apply_bloom_cached(
 }
 
 fn postprocess_tonemap_into(hdr: &[[f32; 3]], width: usize, height: usize, s: &Settings, out: &mut Vec<u8>) {
-    out.resize(width * height * 4, 255);
+    resize_bounded(out, width * height * 4, 255);
     let inv_w = 1.0 / width.max(1) as f32;
     let inv_h = 1.0 / height.max(1) as f32;
     let ca = s.chromatic_aberration.clamp(0.0, 0.01);
@@ -2840,5 +2867,37 @@ mod tests {
         let mut pos_m = Material::new([0.4, 0.4, 0.45]).with_pattern(SurfacePattern::GridTile);
         let pos_n = apply_surface_pattern(Vec3::new(1.98, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0), &mut pos_m);
         assert!(neg_n.x < 0.0 && pos_n.x < 0.0, "negative seam normal must match wrapped positive edge: {neg_n:?} vs {pos_n:?}");
+    }
+
+    #[test]
+    fn render_cache_shrinks_and_clears_scratch_buffers() {
+        let scene = ground_and_box();
+        let cam = camera();
+        let mut cache = RenderCache::new();
+
+        // Large high-res pass expands internal scratch capacity.
+        let big = Settings::for_preset(QualityPreset::ExtraHigh, 320, 180);
+        let frame_big = render_cached(&scene, &cam, big, &mut cache);
+        assert_eq!(frame_big.pixels.len(), 320 * 180 * 4);
+        assert!(cache.hdr_full.capacity() >= 320 * 180);
+
+        // Downscaling to a tiny frame must shrink overly large scratch buffers instead of pinning them.
+        let small = Settings::for_preset(QualityPreset::Low, 64, 36);
+        let frame_small = render_cached(&scene, &cam, small, &mut cache);
+        assert_eq!(frame_small.pixels.len(), 64 * 36 * 4);
+        assert!(
+            cache.hdr_full.capacity() <= 65_536,
+            "oversized hdr_full buffer stayed pinned at {}",
+            cache.hdr_full.capacity()
+        );
+
+        // Clearing releases everything back to zero heap capacity.
+        cache.clear_all();
+        assert_eq!(cache.hdr_full.capacity(), 0);
+        assert_eq!(cache.hdr_scaled.capacity(), 0);
+        assert_eq!(cache.bloom_bright.capacity(), 0);
+        assert_eq!(cache.bloom_temp.capacity(), 0);
+        assert_eq!(cache.prepared.capacity(), 0);
+        assert_eq!(cache.pixels.capacity(), 0);
     }
 }
