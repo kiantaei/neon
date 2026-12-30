@@ -74,6 +74,28 @@ std::string GraphicsSettings::preset_name() const {
     return graphics_preset_name(preset);
 }
 
+GraphicsQualityPreset GraphicsSettings::recommended_preset_for_hardware(u64 total_ram_bytes,
+                                                                        u32 logical_threads,
+                                                                        bool integrated_gpu) {
+    constexpr u64 kGiB = 1024ULL * 1024ULL * 1024ULL;
+    if (total_ram_bytes > 0 && total_ram_bytes <= 10ULL * kGiB) {
+        return GraphicsQualityPreset::Low;
+    }
+    if (integrated_gpu) {
+        if (logical_threads <= 8 || (total_ram_bytes > 0 && total_ram_bytes <= 12ULL * kGiB)) {
+            return GraphicsQualityPreset::Low;
+        }
+        return GraphicsQualityPreset::Medium;
+    }
+    if (logical_threads <= 6) {
+        return GraphicsQualityPreset::Medium;
+    }
+    if (logical_threads <= 12 || (total_ram_bytes > 0 && total_ram_bytes <= 16ULL * kGiB)) {
+        return GraphicsQualityPreset::High;
+    }
+    return GraphicsQualityPreset::ExtraHigh;
+}
+
 GraphicsSettings GraphicsSettings::for_preset(GraphicsQualityPreset p) {
     GraphicsSettings s;
     switch (p) {

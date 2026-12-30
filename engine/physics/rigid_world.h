@@ -10,7 +10,7 @@
 #include "core/math/vec.h"
 #include "core/types.h"
 
-#include <map>
+#include <array>
 #include <utility>
 #include <vector>
 
@@ -63,6 +63,8 @@ public:
     void step(f32 dt);
 
 private:
+    static constexpr usize kMaxContacts = 4;
+
     struct Contact {
         math::Vec3 point;
         math::Vec3 local_a; // used to match points between steps
@@ -75,9 +77,43 @@ private:
     struct Manifold {
         u32 a = 0, b = 0;
         math::Vec3 normal; // from A toward B
-        std::vector<Contact> contacts;
+        std::array<Contact, kMaxContacts> contacts{};
+        u8 contact_count = 0;
+        u64 key() const { return (static_cast<u64>(a) << 32) | static_cast<u64>(b); }
     };
-    using Manifolds = std::map<std::pair<u32, u32>, Manifold>;
+    struct Span {
+        u32 index = 0;
+        math::Vec3 lo;
+        math::Vec3 hi;
+    };
+    struct InvInertia {
+        f32 xx = 0.0f, xy = 0.0f, xz = 0.0f;
+        f32 yy = 0.0f, yz = 0.0f, zz = 0.0f;
+        math::Vec3 mul(const math::Vec3& v) const {
+            return {xx * v.x + xy * v.y + xz * v.z,
+                    xy * v.x + yy * v.y + yz * v.z,
+                    xz * v.x + yz * v.y + zz * v.z};
+        }
+    };
+    struct SolverContact {
+        math::Vec3 ra;
+        math::Vec3 rb;
+        f32 kn = 0.0f;
+        f32 kt1 = 0.0f;
+        f32 kt2 = 0.0f;
+        f32 bias = 0.0f;
+        Contact* contact = nullptr;
+    };
+    struct SolverManifold {
+        u32 a = 0, b = 0;
+        math::Vec3 normal;
+        math::Vec3 t1;
+        math::Vec3 t2;
+        f32 mu = 0.0f;
+        u32 first = 0;
+        u32 count = 0;
+    };
+    using Manifolds = std::vector<Manifold>;
     struct State {
         bool sleeping = false;
         f32 still_for = 0.0f; // seconds spent below the sleep speed
@@ -88,9 +124,9 @@ private:
     bool collide(const RigidBody& a, const RigidBody& b, Manifold& out) const;
     void wake_disturbed();
     void detect();
+    void compute_islands();
     void wake_islands();
     void sleep_islands(f32 dt);
-    std::vector<u32> islands() const; // island label of every body
     bool inactive(u32 index) const {
         return bodies_[index].mass <= 0.0f || state_[index].sleeping;
     }
@@ -100,6 +136,16 @@ private:
     std::vector<State> state_;
     bool sleeping_enabled_ = true;
     Manifolds manifolds_;
+    Manifolds next_manifolds_;
+    std::vector<Span> spans_;
+    std::vector<math::Vec3> push_;
+    std::vector<math::Vec3> turn_;
+    std::vector<InvInertia> inv_inertia_;
+    std::vector<SolverManifold> solver_manifolds_;
+    std::vector<SolverContact> solver_contacts_;
+    std::vector<u32> island_parent_;
+    std::vector<u8> island_restless_;
+    std::vector<u8> island_touching_;
     math::Vec3 gravity_{0.0f, -9.81f, 0.0f};
     u32 iterations_;
     usize contact_count_ = 0;

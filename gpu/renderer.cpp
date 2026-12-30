@@ -141,7 +141,7 @@ float shadow_sample(sampler2D depthMap, vec4 sc, vec3 N, float coverage) {
     mat2 rot = mat2(cs, -sn, sn, cs);
     float sum = 0.0;
     float radius = uShadowTexel * uShadowSoftness;
-    if (uSunFilter.x > 0.0 && samples >= 4) {
+    if (uSunFilter.x > 0.0 && samples >= 12) {
         float totalGap = 0.0;
         float blockers = 0.0;
         for (int j = 0; j < 8; ++j) {
@@ -175,7 +175,9 @@ float shadow_factor(vec3 position, vec3 N) {
 }
 
 vec3 f_schlick(vec3 f0, float cos_theta) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    float m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    float m2 = m * m;
+    return f0 + (1.0 - f0) * (m2 * m2 * m);
 }
 float d_ggx(float ndh, float rough) {
     float a = rough * rough;
@@ -213,8 +215,11 @@ vec3 shade_pbr(vec3 world_pos, vec3 N, vec3 albedo, float rough, float metallic,
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     // Shadow (shadow_override >= 0 overrides sun shadow).
-    float sh = shadow_override >= 0.0 ? shadow_override : shadow_factor(world_pos, N);
     float ndl = max(dot(N, uSunDir), 0.0);
+    float sh = 0.0;
+    if (ndl > 0.0) {
+        sh = shadow_override >= 0.0 ? shadow_override : shadow_factor(world_pos, N);
+    }
     vec3 color = vec3(0.0);
 
     if (ndl > 0.0 && sh > 0.001) {
@@ -257,7 +262,8 @@ vec3 shade_pbr(vec3 world_pos, vec3 N, vec3 albedo, float rough, float metallic,
             if (spot <= 0.001) continue;
         }
         float x = clamp(d / radius, 0.0, 1.0);
-        float att = pow(1.0 - x * x, 2.0) / (1.0 + 0.22 * d + 0.07 * d2 / max(radius * 0.18, 1.0));
+        float fall = 1.0 - x * x;
+        float att = (fall * fall) / (1.0 + 0.22 * d + 0.07 * d2 / max(radius * 0.18, 1.0));
         att *= spot;
         float l_ndl = max(dot(N, L), 0.0);
         if (l_ndl <= 0.001 && uNightFactor < 0.8) continue;
@@ -275,7 +281,9 @@ vec3 shade_pbr(vec3 world_pos, vec3 N, vec3 albedo, float rough, float metallic,
     float dist = length(uCamPos - world_pos);
     float fog = 1.0 - exp(-uFogDensity * dist);
     fog *= clamp(1.0 - max(world_pos.y - 80.0, 0.0) * 0.004, 0.35, 1.0);
-    float sun_amt = pow(max(dot(-V, uSunDir), 0.0), 6.0);
+    float sd = max(dot(-V, uSunDir), 0.0);
+    float sd2 = sd * sd;
+    float sun_amt = sd2 * sd2 * sd2;
     vec3 fog_col = mix(uFogColor, uSunColor * 0.16, sun_amt * (1.0 - uNightFactor * 0.85) * 0.7);
     color = mix(color, fog_col, clamp(fog, 0.0, 0.96));
     return color;
@@ -441,7 +449,7 @@ void main() {
     }
 
     // Procedural drifting clouds with sun-lit edges.
-    if (dir.y > 0.0) {
+    if (dir.y > 0.0 && uClouds > 0.0) {
         vec2 cp = dir.xz / (dir.y + 0.14) * 1.4 + vec2(uTime * 0.012, uTime * 0.004);
         float c = fbm(cp);
         float cov = smoothstep(0.50, 0.76, c);
@@ -492,7 +500,9 @@ void main() {
     vec3 N = wave_normal(vWorldPos.xz, uTime);
     vec3 V = normalize(uCamPos - vWorldPos);
     float ndv = max(dot(N, V), 0.0);
-    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+    float om = 1.0 - ndv;
+    float om2 = om * om;
+    float fres = 0.02 + 0.98 * (om2 * om2 * om);
 
     vec3 deep = mix(vec3(0.008, 0.055, 0.075), vec3(0.004, 0.012, 0.026), uNightFactor);
     // Sunset turquoise shallow tint + neon horizon reflection.
@@ -876,6 +886,7 @@ void destroy_mesh_gl(GpuMesh& m) {
     }
     m.base_tex = m.normal_tex = m.emissive_tex = 0;
     m.index_count = 0;
+    m.inst_capacity_bytes = 0;
 }
 
 void delete_tex(unsigned& t) {
@@ -888,6 +899,17 @@ void delete_fbo(unsigned& f) {
 
 void delete_rb(unsigned& r) {
     if (r) { g_gl.DeleteRenderbuffers(1, &r); r = 0; }
+}
+
+void upload_dynamic_vbo(unsigned vbo, usize& capacity_bytes, const void* data, usize bytes) {
+    if (bytes == 0) return;
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+    if (bytes > capacity_bytes) {
+        capacity_bytes = std::max(bytes, capacity_bytes + capacity_bytes / 2);
+    }
+    // Orphan buffer with steady high-water capacity to avoid reallocations and stalls.
+    g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(capacity_bytes), nullptr, GL_DYNAMIC_DRAW);
+    g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<long long>(bytes), data);
 }
 
 const char* kPointPosNames[32] = {
@@ -1017,7 +1039,8 @@ bool Renderer::create_mesh(const render::Mesh& m, const render::Material& mat, G
 
     // Per-instance stream: 7 vec4 attributes at locations 4..10, stride 112 bytes.
     g_gl.BindBuffer(GL_ARRAY_BUFFER, out.inst_vbo);
-    g_gl.BufferData(GL_ARRAY_BUFFER, 64 * 28 * static_cast<long long>(sizeof(f32)), nullptr, GL_DYNAMIC_DRAW);
+    out.inst_capacity_bytes = 64 * 28 * sizeof(f32);
+    g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(out.inst_capacity_bytes), nullptr, GL_DYNAMIC_DRAW);
     for (unsigned k = 0; k < 7; ++k) {
         const unsigned loc = 4 + k;
         g_gl.EnableVertexAttribArray(loc);
@@ -1160,6 +1183,7 @@ void Renderer::destroy_fbo(FboTex& f) {
 void Renderer::rebuild_targets() {
     if (!ctx_ || !ctx_->valid) return;
     std::string err;
+    update_render_dimensions();
 
     // Clean previous size-dependent targets.
     for (auto& lvl : bloom_) { destroy_fbo(lvl[0]); destroy_fbo(lvl[1]); }
@@ -1175,7 +1199,7 @@ void Renderer::rebuild_targets() {
     // rendering can target it directly as a fallback).
     ::glGenTextures(1, &hdr_tex_);
     ::glBindTexture(GL_TEXTURE_2D, hdr_tex_);
-    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width_, height_, 0, GL_RGBA, GL_FLOAT, nullptr);
+    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, render_w_, render_h_, 0, GL_RGBA, GL_FLOAT, nullptr);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1183,7 +1207,7 @@ void Renderer::rebuild_targets() {
 
     ::glGenTextures(1, &hdr_depth_tex_);
     ::glBindTexture(GL_TEXTURE_2D, hdr_depth_tex_);
-    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width_, height_, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, render_w_, render_h_, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1208,12 +1232,12 @@ void Renderer::rebuild_targets() {
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, hdr_msaa_fbo_);
         g_gl.GenRenderbuffers(1, &hdr_msaa_color_);
         g_gl.BindRenderbuffer(GL_RENDERBUFFER, hdr_msaa_color_);
-        g_gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_samples_, GL_RGBA16F, width_, height_);
+        g_gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_samples_, GL_RGBA16F, render_w_, render_h_);
         g_gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, hdr_msaa_color_);
 
         g_gl.GenRenderbuffers(1, &hdr_msaa_depth_);
         g_gl.BindRenderbuffer(GL_RENDERBUFFER, hdr_msaa_depth_);
-        g_gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_samples_, GL_DEPTH_COMPONENT24, width_, height_);
+        g_gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_samples_, GL_DEPTH_COMPONENT24, render_w_, render_h_);
         g_gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, hdr_msaa_depth_);
 
         g_gl.DrawBuffers(1, color_att);
@@ -1229,16 +1253,113 @@ void Renderer::rebuild_targets() {
 
     // Bloom mip chain (half, quarter, eighth resolution), ping-pong.
     for (int l = 0; l < 3; ++l) {
-        const int w = std::max(1, width_ >> (l + 1));
-        const int h = std::max(1, height_ >> (l + 1));
+        const int w = std::max(1, render_w_ >> (l + 1));
+        const int h = std::max(1, render_h_ >> (l + 1));
         for (int p = 0; p < 2; ++p) {
             make_fbo_color_tex(w, h, GL_RGBA16F, bloom_[l][p].fbo, bloom_[l][p].tex, false, &err);
             bloom_[l][p].w = w; bloom_[l][p].h = h;
         }
     }
-    make_fbo_color_tex(width_, height_, GL_RGBA8, ldr_.fbo, ldr_.tex, false, &err);
-    ldr_.w = width_; ldr_.h = height_;
+    make_fbo_color_tex(render_w_, render_h_, GL_RGBA8, ldr_.fbo, ldr_.tex, false, &err);
+    ldr_.w = render_w_; ldr_.h = render_h_;
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void Renderer::update_render_dimensions() {
+    render_w_ = std::max(64, static_cast<int>(std::lround(static_cast<f32>(width_) * render_scale_)));
+    render_h_ = std::max(64, static_cast<int>(std::lround(static_cast<f32>(height_) * render_scale_)));
+}
+
+void Renderer::set_render_scale(f32 scale) {
+    const f32 clamped = std::clamp(scale, 0.5f, 1.0f);
+    const int prev_w = render_w_, prev_h = render_h_;
+    render_scale_ = clamped;
+    update_render_dimensions();
+    if ((render_w_ != prev_w || render_h_ != prev_h) && ctx_ && ctx_->valid && world_prog_) {
+        rebuild_targets();
+    }
+}
+
+void Renderer::cache_uniform_locations() {
+    auto load_world = [](unsigned prog, WorldUniforms& u) {
+        u = {};
+        auto loc = [prog](const char* name) { return g_gl.GetUniformLocation(prog, name); };
+        u.view_proj = loc("uViewProj");
+        u.light_vp = loc("uLightVP");
+        u.near_light_vp = loc("uNearLightVP");
+        u.shadow_map = loc("uShadowMap");
+        u.near_shadow_map = loc("uNearShadowMap");
+        u.local_shadows = loc("uLocalShadows");
+        u.base_color_map = loc("uBaseColorMap");
+        u.normal_map = loc("uNormalMap");
+        u.emissive_map = loc("uEmissiveMap");
+        u.has_base_tex = loc("uHasBaseTex");
+        u.has_normal_tex = loc("uHasNormalTex");
+        u.has_emissive_tex = loc("uHasEmissiveTex");
+        u.uv_transform = loc("uUvTransform");
+        u.texture_saturation = loc("uTextureSaturation");
+        u.mat_albedo = loc("uMatAlbedo");
+        u.mat_emissive = loc("uMatEmissive");
+        u.roughness = loc("uRoughness");
+        u.metallic = loc("uMetallic");
+        u.normal_strength = loc("uNormalStrength");
+        u.cam_pos = loc("uCamPos");
+        u.sun_dir = loc("uSunDir");
+        u.sun_color = loc("uSunColor");
+        u.sky_zenith = loc("uSkyZenith");
+        u.sky_horizon = loc("uSkyHorizon");
+        u.ground_color = loc("uGroundColor");
+        u.fog_color = loc("uFogColor");
+        u.fog_density = loc("uFogDensity");
+        u.night_factor = loc("uNightFactor");
+        u.wetness = loc("uWetness");
+        u.time = loc("uTime");
+        u.shadow_texel = loc("uShadowTexel");
+        u.sun_filter = loc("uSunFilter");
+        u.bias_scale = loc("uBiasScale");
+        u.shadow_softness = loc("uShadowSoftness");
+        u.shadow_samples = loc("uShadowSamples");
+        u.point_count = loc("uPointCount");
+        for (int i = 0; i < 32; ++i) {
+            u.pt_pos[i] = loc(kPointPosNames[i]);
+            u.pt_col[i] = loc(kPointColNames[i]);
+            u.spot_dir[i] = loc(kSpotDirNames[i]);
+        }
+    };
+    load_world(world_prog_, u_world_);
+    load_world(water_prog_, u_water_);
+    u_depth_.light_vp = g_gl.GetUniformLocation(depth_prog_, "uLightVP");
+    u_sky_.inv_view_proj = g_gl.GetUniformLocation(sky_prog_, "uInvViewProj");
+    u_sky_.cam_pos = g_gl.GetUniformLocation(sky_prog_, "uCamPos");
+    u_sky_.sun_dir = g_gl.GetUniformLocation(sky_prog_, "uSunDir");
+    u_sky_.sky_zenith = g_gl.GetUniformLocation(sky_prog_, "uSkyZenith");
+    u_sky_.sky_horizon = g_gl.GetUniformLocation(sky_prog_, "uSkyHorizon");
+    u_sky_.sun_color = g_gl.GetUniformLocation(sky_prog_, "uSunColor");
+    u_sky_.night_factor = g_gl.GetUniformLocation(sky_prog_, "uNightFactor");
+    u_sky_.time = g_gl.GetUniformLocation(sky_prog_, "uTime");
+    u_sky_.clouds = g_gl.GetUniformLocation(sky_prog_, "uClouds");
+    u_bright_.tex = g_gl.GetUniformLocation(bright_prog_, "uTex");
+    u_bright_.threshold = g_gl.GetUniformLocation(bright_prog_, "uThreshold");
+    u_blur_.tex = g_gl.GetUniformLocation(blur_prog_, "uTex");
+    u_blur_.dir = g_gl.GetUniformLocation(blur_prog_, "uDir");
+    u_comp_.hdr = g_gl.GetUniformLocation(comp_prog_, "uHdr");
+    u_comp_.bloom0 = g_gl.GetUniformLocation(comp_prog_, "uBloom0");
+    u_comp_.bloom1 = g_gl.GetUniformLocation(comp_prog_, "uBloom1");
+    u_comp_.bloom2 = g_gl.GetUniformLocation(comp_prog_, "uBloom2");
+    u_comp_.exposure = g_gl.GetUniformLocation(comp_prog_, "uExposure");
+    u_comp_.bloom_strength = g_gl.GetUniformLocation(comp_prog_, "uBloomStrength");
+    u_comp_.bloom_mips = g_gl.GetUniformLocation(comp_prog_, "uBloomMips");
+    u_comp_.vignette = g_gl.GetUniformLocation(comp_prog_, "uVignette");
+    u_comp_.chroma = g_gl.GetUniformLocation(comp_prog_, "uChroma");
+    u_fxaa_.tex = g_gl.GetUniformLocation(fxaa_prog_, "uTex");
+    u_fxaa_.inv_res = g_gl.GetUniformLocation(fxaa_prog_, "uInvRes");
+    u_part_.view_proj = g_gl.GetUniformLocation(part_prog_, "uViewProj");
+    u_part_.cam_right = g_gl.GetUniformLocation(part_prog_, "uCamRight");
+    u_part_.cam_up = g_gl.GetUniformLocation(part_prog_, "uCamUp");
+    u_cone_.view_proj = g_gl.GetUniformLocation(cone_prog_, "uViewProj");
+    u_cone_.cam_pos = g_gl.GetUniformLocation(cone_prog_, "uCamPos");
+    u_cone_.time = g_gl.GetUniformLocation(cone_prog_, "uTime");
+    u_hud_.screen_size = g_gl.GetUniformLocation(hud_prog_, "uScreenSize");
 }
 
 bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string* error,
@@ -1248,6 +1369,7 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
     if (!ctx.valid) { if (error) *error = "GL context invalid"; return false; }
     width_ = std::max(64, width);
     height_ = std::max(64, height);
+    update_render_dimensions();
     shadow_size_ = std::max(512, shadow_size);
 
     bool failed = false;
@@ -1277,10 +1399,7 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
         return false;
     }
 
-    u_world_.prog = world_prog_; u_depth_.prog = depth_prog_; u_sky_.prog = sky_prog_;
-    u_water_.prog = water_prog_; u_bright_.prog = bright_prog_; u_blur_.prog = blur_prog_;
-    u_comp_.prog = comp_prog_; u_fxaa_.prog = fxaa_prog_; u_part_.prog = part_prog_;
-    u_cone_.prog = cone_prog_; u_hud_.prog = hud_prog_;
+    cache_uniform_locations();
 
     // 1x1 white fallback texture.
     const u8 white_px[4] = {255, 255, 255, 255};
@@ -1303,7 +1422,8 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
     g_gl.GenBuffers(1, &hud_vbo_);
     g_gl.BindVertexArray(hud_vao_);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, hud_vbo_);
-    g_gl.BufferData(GL_ARRAY_BUFFER, 4096, nullptr, GL_DYNAMIC_DRAW);
+    hud_vbo_capacity_bytes_ = 4096;
+    g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(hud_vbo_capacity_bytes_), nullptr, GL_DYNAMIC_DRAW);
     g_gl.EnableVertexAttribArray(0);
     g_gl.VertexAttribPointer(0, 2, GL_FLOAT, 0, 6 * sizeof(f32), reinterpret_cast<const void*>(0));
     g_gl.EnableVertexAttribArray(1);
@@ -1327,7 +1447,8 @@ bool Renderer::initialize(GpuGlContext& ctx, int width, int height, std::string*
     g_gl.VertexAttribDivisor(0, 0);
 
     g_gl.BindBuffer(GL_ARRAY_BUFFER, part_inst_vbo_);
-    g_gl.BufferData(GL_ARRAY_BUFFER, 1024 * 10 * static_cast<long long>(sizeof(f32)), nullptr, GL_DYNAMIC_DRAW);
+    part_inst_capacity_bytes_ = 1024 * 10 * sizeof(f32);
+    g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(part_inst_capacity_bytes_), nullptr, GL_DYNAMIC_DRAW);
     g_gl.EnableVertexAttribArray(1);
     g_gl.VertexAttribPointer(1, 4, GL_FLOAT, 0, 10 * sizeof(f32), reinterpret_cast<const void*>(0));
     g_gl.VertexAttribDivisor(1, 1);
@@ -1379,15 +1500,19 @@ void Renderer::shutdown() {
     hdr_msaa_fbo_ = hdr_msaa_color_ = hdr_msaa_depth_ = 0;
     hdr_tex_fbo_ = hdr_tex_ = hdr_depth_tex_ = 0;
     hud_vao_ = hud_vbo_ = part_vao_ = part_vbo_ = part_inst_vbo_ = fullscreen_vao_ = 0;
+    hud_vbo_capacity_bytes_ = part_inst_capacity_bytes_ = 0;
     white_tex_ = 0;
     msaa_samples_ = 0;
-    u_world_.locs.clear(); u_depth_.locs.clear(); u_sky_.locs.clear(); u_water_.locs.clear();
-    u_bright_.locs.clear(); u_blur_.locs.clear(); u_comp_.locs.clear(); u_fxaa_.locs.clear();
-    u_part_.locs.clear(); u_cone_.locs.clear(); u_hud_.locs.clear();
+    u_world_ = {}; u_water_ = {}; u_depth_ = {}; u_sky_ = {}; u_bright_ = {};
+    u_blur_ = {}; u_comp_ = {}; u_fxaa_ = {}; u_part_ = {}; u_cone_ = {}; u_hud_ = {};
     items_.clear(); particles_.clear(); lights_.clear();
     owned_textures_.clear();
     shadow_batches_.clear();
     opaque_batches_.clear(); trans_batches_.clear(); water_batches_.clear(); volumetric_batches_.clear();
+    opaque_map_.clear(); water_map_.clear(); vol_map_.clear(); shadow_map_.clear();
+    transparent_scratch_.clear(); shadow_filtered_.clear(); light_order_.clear();
+    shadow_batch_count_ = opaque_batch_count_ = trans_batch_count_ = 0;
+    water_batch_count_ = volumetric_batch_count_ = 0;
     ctx_ = nullptr;
 }
 
@@ -1396,6 +1521,7 @@ void Renderer::resize(int width, int height) {
     height = std::max(64, height);
     if (width == width_ && height == height_) return;
     width_ = width; height_ = height;
+    update_render_dimensions();
     if (ctx_ && ctx_->valid && world_prog_) rebuild_targets();
 }
 
@@ -1410,7 +1536,7 @@ bool Renderer::set_shadow_map_size(int size, std::string* error) {
     unsigned new_tex = 0, new_fbo = 0, new_near = 0;
     ::glGenTextures(1, &new_tex);
     ::glBindTexture(GL_TEXTURE_2D, new_tex);
-    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1521,24 +1647,31 @@ int Renderer::max_live_texture_width() const {
 
 void Renderer::prepare_batches(const math::Mat4& view_proj) {
     frame_stats_ = {};
-    shadow_batches_.clear();
-    opaque_batches_.clear();
-    trans_batches_.clear();
-    water_batches_.clear();
-    volumetric_batches_.clear();
+    shadow_batch_count_ = opaque_batch_count_ = trans_batch_count_ = 0;
+    water_batch_count_ = volumetric_batch_count_ = 0;
+    opaque_map_.clear();
+    water_map_.clear();
+    vol_map_.clear();
+    shadow_map_.clear();
+    transparent_scratch_.clear();
 
-    std::unordered_map<const GpuMesh*, usize> opaque_map, water_map, vol_map, shadow_map;
-    std::vector<const DrawItem*> transparent;
-    auto push_into = [](std::vector<Batch>& list, std::unordered_map<const GpuMesh*, usize>& map,
+    auto next_batch = [](std::vector<Batch>& list, usize& count, const GpuMesh* mesh) -> Batch& {
+        if (count == list.size()) list.emplace_back();
+        Batch& b = list[count++];
+        b.mesh = mesh;
+        b.draws.clear();
+        b.instance_data.clear();
+        return b;
+    };
+    auto push_into = [&](std::vector<Batch>& list, usize& count,
+                         std::unordered_map<const GpuMesh*, usize>& map,
                         const DrawItem& item) {
         auto it = map.find(item.mesh);
         usize idx = 0;
         if (it == map.end()) {
-            idx = list.size();
+            idx = count;
             map[item.mesh] = idx;
-            Batch b;
-            b.mesh = item.mesh;
-            list.push_back(std::move(b));
+            next_batch(list, count, item.mesh);
         } else {
             idx = it->second;
         }
@@ -1552,19 +1685,19 @@ void Renderer::prepare_batches(const math::Mat4& view_proj) {
         if ((f & DF_Water) && !water_enabled_) continue;
         ++frame_stats_.submitted;
         if (!(f & (DF_Volumetric | DF_Marker | DF_Water | DF_Transparent | DF_Additive | DF_NoShadow))
-            && item.alpha >= 0.995f) push_into(shadow_batches_, shadow_map, item);
+            && item.alpha >= 0.995f) push_into(shadow_batches_, shadow_batch_count_, shadow_map_, item);
         if (!item.mesh->bounds.visible(view_proj * item.matrix)) continue;
         ++frame_stats_.visible;
-        if (f & (DF_Volumetric | DF_Marker)) push_into(volumetric_batches_, vol_map, item);
-        else if (f & DF_Water) push_into(water_batches_, water_map, item);
+        if (f & (DF_Volumetric | DF_Marker)) push_into(volumetric_batches_, volumetric_batch_count_, vol_map_, item);
+        else if (f & DF_Water) push_into(water_batches_, water_batch_count_, water_map_, item);
         else if ((f & (DF_Transparent | DF_Additive)) || item.alpha < 0.995f)
-            transparent.push_back(&item);
+            transparent_scratch_.push_back(&item);
         else
-            push_into(opaque_batches_, opaque_map, item);
+            push_into(opaque_batches_, opaque_batch_count_, opaque_map_, item);
     }
 
     // View-space depth preserves the order across different meshes and blend modes.
-    std::stable_sort(transparent.begin(), transparent.end(), [&](const DrawItem* a, const DrawItem* b) {
+    std::stable_sort(transparent_scratch_.begin(), transparent_scratch_.end(), [&](const DrawItem* a, const DrawItem* b) {
         const auto depth = [&](const DrawItem* item) {
             const auto& bounds = item->mesh->bounds;
             const auto center = bounds.valid ? (bounds.minimum + bounds.maximum) * 0.5f : math::Vec3{};
@@ -1574,18 +1707,17 @@ void Renderer::prepare_batches(const math::Mat4& view_proj) {
         };
         return depth(a) > depth(b);
     });
-    for (const DrawItem* item : transparent) {
-        if (trans_batches_.empty() || trans_batches_.back().mesh != item->mesh ||
-            ((trans_batches_.back().draws.front()->flags ^ item->flags) & (DF_Additive | DF_DoubleSided))) {
-            Batch batch;
-            batch.mesh = item->mesh;
-            trans_batches_.push_back(std::move(batch));
+    for (const DrawItem* item : transparent_scratch_) {
+        if (trans_batch_count_ == 0 || trans_batches_[trans_batch_count_ - 1].mesh != item->mesh ||
+            ((trans_batches_[trans_batch_count_ - 1].draws.front()->flags ^ item->flags) & (DF_Additive | DF_DoubleSided))) {
+            next_batch(trans_batches_, trans_batch_count_, item->mesh);
         }
-        trans_batches_.back().draws.push_back(item);
+        trans_batches_[trans_batch_count_ - 1].draws.push_back(item);
     }
 
-    auto pack = [](std::vector<Batch>& list) {
-        for (auto& b : list) {
+    auto pack = [](std::vector<Batch>& list, usize count) {
+        for (usize bi = 0; bi < count; ++bi) {
+            Batch& b = list[bi];
             b.instance_data.clear();
             b.instance_data.reserve(b.draws.size() * INSTANCE_FLOATS);
             for (const DrawItem* d : b.draws) {
@@ -1605,34 +1737,36 @@ void Renderer::prepare_batches(const math::Mat4& view_proj) {
             }
         }
     };
-    pack(shadow_batches_);
-    pack(opaque_batches_);
-    pack(trans_batches_);
-    pack(water_batches_);
-    pack(volumetric_batches_);
+    pack(shadow_batches_, shadow_batch_count_);
+    pack(opaque_batches_, opaque_batch_count_);
+    pack(trans_batches_, trans_batch_count_);
+    pack(water_batches_, water_batch_count_);
+    pack(volumetric_batches_, volumetric_batch_count_);
 }
 
-void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, const math::Mat4* shadow_view) {
+void Renderer::draw_batch_list(const std::vector<Batch>& list, usize count, unsigned prog,
+                               bool blending, const math::Mat4* shadow_view) {
     const bool is_shadow = shadow_view != nullptr;
     const bool is_world = (prog == world_prog_);
     const bool is_water = (prog == water_prog_);
 
-    for (const auto& b : list) {
+    for (usize bi = 0; bi < count; ++bi) {
+        const Batch& b = list[bi];
         if (b.draws.empty() || !b.mesh) continue;
         const GpuMesh* m = b.mesh;
 
-        std::vector<f32> filtered;
         const std::vector<f32>* upload = &b.instance_data;
         if (is_shadow) {
+            shadow_filtered_.clear();
             for (usize i = 0; i < b.draws.size(); ++i) {
                 if (!m->bounds.visible(*shadow_view * b.draws[i]->matrix)) continue;
                 const f32* src = &b.instance_data[i * INSTANCE_FLOATS];
-                filtered.insert(filtered.end(), src, src + INSTANCE_FLOATS);
+                shadow_filtered_.insert(shadow_filtered_.end(), src, src + INSTANCE_FLOATS);
             }
-            if (filtered.empty()) continue;
-            upload = &filtered;
-            auto& count = shadow_view == &near_light_vp_ ? frame_stats_.near_casters : frame_stats_.far_casters;
-            count += filtered.size() / INSTANCE_FLOATS;
+            if (shadow_filtered_.empty()) continue;
+            upload = &shadow_filtered_;
+            auto& caster_count = shadow_view == &near_light_vp_ ? frame_stats_.near_casters : frame_stats_.far_casters;
+            caster_count += shadow_filtered_.size() / INSTANCE_FLOATS;
         }
 
         if (m->double_sided) {
@@ -1643,21 +1777,21 @@ void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, co
         }
 
         if (!is_shadow) {
-            UniformMap& uniforms = is_water ? u_water_ : u_world_;
-            g_gl.Uniform4f(uniforms.get("uUvTransform"), m->uv_offset.x, m->uv_offset.y,
+            const WorldUniforms& uniforms = is_water ? u_water_ : u_world_;
+            g_gl.Uniform4f(uniforms.uv_transform, m->uv_offset.x, m->uv_offset.y,
                            std::cos(m->uv_rotation), std::sin(m->uv_rotation));
-            g_gl.Uniform1f(uniforms.get("uTextureSaturation"), std::clamp(m->texture_saturation, 0.0f, 3.0f));
+            g_gl.Uniform1f(uniforms.texture_saturation, std::clamp(m->texture_saturation, 0.0f, 3.0f));
             if (is_world) {
-                UniformMap& u = u_world_;
-                g_gl.Uniform3f(u.get("uMatAlbedo"), m->material.albedo.x, m->material.albedo.y, m->material.albedo.z);
-                g_gl.Uniform3f(u.get("uMatEmissive"), m->material.emission.x, m->material.emission.y, m->material.emission.z);
-                g_gl.Uniform1f(u.get("uRoughness"), m->material.roughness);
-                g_gl.Uniform1f(u.get("uMetallic"), m->material.metallic);
-                g_gl.Uniform1f(u.get("uNormalStrength"), m->normal_strength);
+                const WorldUniforms& u = u_world_;
+                g_gl.Uniform3f(u.mat_albedo, m->material.albedo.x, m->material.albedo.y, m->material.albedo.z);
+                g_gl.Uniform3f(u.mat_emissive, m->material.emission.x, m->material.emission.y, m->material.emission.z);
+                g_gl.Uniform1f(u.roughness, m->material.roughness);
+                g_gl.Uniform1f(u.metallic, m->material.metallic);
+                g_gl.Uniform1f(u.normal_strength, m->normal_strength);
             } else if (is_water) {
-                UniformMap& u = u_water_;
-                g_gl.Uniform3f(u.get("uMatAlbedo"), m->material.albedo.x, m->material.albedo.y, m->material.albedo.z);
-                g_gl.Uniform1f(u.get("uRoughness"), m->material.roughness);
+                const WorldUniforms& u = u_water_;
+                g_gl.Uniform3f(u.mat_albedo, m->material.albedo.x, m->material.albedo.y, m->material.albedo.z);
+                g_gl.Uniform1f(u.roughness, m->material.roughness);
             }
             // Texture units: 0 = shadow map (kept bound by caller), 1 = base, 2 = normal, 3 = emissive.
             g_gl.ActiveTexture(GL_TEXTURE0 + 1);
@@ -1668,13 +1802,11 @@ void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, co
             ::glBindTexture(GL_TEXTURE_2D, m->emissive_tex ? m->emissive_tex : white_tex_);
             g_gl.ActiveTexture(GL_TEXTURE0);
             if (is_world) {
-                g_gl.Uniform1i(u_world_.get("uHasBaseTex"), m->base_tex ? 1 : 0);
-                g_gl.Uniform1i(u_world_.get("uHasNormalTex"), m->normal_tex ? 1 : 0);
-                g_gl.Uniform1i(u_world_.get("uHasEmissiveTex"), m->emissive_tex ? 1 : 0);
+                g_gl.Uniform1i(u_world_.has_base_tex, m->base_tex ? 1 : 0);
+                g_gl.Uniform1i(u_world_.has_normal_tex, m->normal_tex ? 1 : 0);
+                g_gl.Uniform1i(u_world_.has_emissive_tex, m->emissive_tex ? 1 : 0);
             }
 
-            GLboolean blending = GL_FALSE;
-            ::glGetBooleanv(GL_BLEND, &blending);
             if (blending && (m->double_sided || (b.draws[0]->flags & DF_DoubleSided))) {
                 ::glDisable(GL_CULL_FACE);
             }
@@ -1686,9 +1818,7 @@ void Renderer::draw_batch_list(const std::vector<Batch>& list, unsigned prog, co
             }
         }
 
-        g_gl.BindBuffer(GL_ARRAY_BUFFER, m->inst_vbo);
-        g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(upload->size() * sizeof(f32)),
-                        upload->data(), GL_DYNAMIC_DRAW);
+        upload_dynamic_vbo(m->inst_vbo, m->inst_capacity_bytes, upload->data(), upload->size() * sizeof(f32));
         g_gl.BindVertexArray(m->vao);
         g_gl.DrawElementsInstanced(GL_TRIANGLES, static_cast<int>(m->index_count), GL_UNSIGNED_INT, nullptr,
                                    static_cast<int>(upload->size() / INSTANCE_FLOATS));
@@ -1713,8 +1843,8 @@ void Renderer::apply_world_uniforms(const CameraView& cam, const Environment& en
     (void)volumetric_pass;
     // Choose up to 32 most relevant dynamic lights for this frame (near view target,
     // weighted by intensity).
-    std::vector<usize> order(lights_.size());
-    for (usize i = 0; i < order.size(); ++i) order[i] = i;
+    light_order_.resize(lights_.size());
+    for (usize i = 0; i < light_order_.size(); ++i) light_order_[i] = i;
     auto score = [&](usize idx) {
         const auto& l = lights_[idx];
         const float dx = l.pos.x - cam.target.x, dy = l.pos.y - cam.target.y, dz = l.pos.z - cam.target.z;
@@ -1724,65 +1854,61 @@ void Renderer::apply_world_uniforms(const CameraView& cam, const Environment& en
     const int count = std::max(0, std::min(std::min(static_cast<int>(lights_.size()), max_lights_), 32));
     if (count <= 0) {
         // Still bind program matrices/shadow uniforms below with zero lights.
-    } else if (static_cast<int>(order.size()) > count) {
-        std::partial_sort(order.begin(), order.begin() + count, order.end(),
+    } else if (static_cast<int>(light_order_.size()) > count) {
+        std::partial_sort(light_order_.begin(), light_order_.begin() + count, light_order_.end(),
                           [&](usize a, usize b) { return score(a) > score(b); });
     } else {
-        std::sort(order.begin(), order.end(), [&](usize a, usize b) { return score(a) > score(b); });
+        std::sort(light_order_.begin(), light_order_.end(), [&](usize a, usize b) { return score(a) > score(b); });
     }
 
     unsigned progs[2] = {world_prog_, water_prog_};
-    UniformMap* maps[2] = {&u_world_, &u_water_};
+    const WorldUniforms* maps[2] = {&u_world_, &u_water_};
     for (int k = 0; k < 2; ++k) {
         unsigned p = progs[k];
         if (!p) continue;
-        UniformMap& u = *maps[k];
+        const WorldUniforms& u = *maps[k];
         g_gl.UseProgram(p);
-        g_gl.UniformMatrix4fv(u.get("uViewProj"), 1, 0, view_proj.m);
-        g_gl.UniformMatrix4fv(u.get("uLightVP"), 1, 0, light_vp.m);
-        g_gl.Uniform1i(u.get("uShadowMap"), 0);
-        g_gl.Uniform1i(u.get("uNearShadowMap"), 4);
-        g_gl.Uniform1i(u.get("uLocalShadows"), local_shadows_ ? 1 : 0);
-        g_gl.UniformMatrix4fv(u.get("uNearLightVP"), 1, 0, near_light_vp_.m);
-        g_gl.Uniform1i(u.get("uBaseColorMap"), 1);
-        g_gl.Uniform1i(u.get("uNormalMap"), 2);
-        g_gl.Uniform1i(u.get("uEmissiveMap"), 3);
-        g_gl.Uniform3f(u.get("uCamPos"), cam.position.x, cam.position.y, cam.position.z);
-        g_gl.Uniform3f(u.get("uSunDir"), env.sun_dir.x, env.sun_dir.y, env.sun_dir.z);
-        g_gl.Uniform3f(u.get("uSunColor"), env.sun_color.x, env.sun_color.y, env.sun_color.z);
-        g_gl.Uniform3f(u.get("uSkyZenith"), env.sky_zenith.x, env.sky_zenith.y, env.sky_zenith.z);
-        g_gl.Uniform3f(u.get("uSkyHorizon"), env.sky_horizon.x, env.sky_horizon.y, env.sky_horizon.z);
-        g_gl.Uniform3f(u.get("uGroundColor"), env.ground_color.x, env.ground_color.y, env.ground_color.z);
-        g_gl.Uniform3f(u.get("uFogColor"), env.fog_color.x, env.fog_color.y, env.fog_color.z);
-        g_gl.Uniform1f(u.get("uFogDensity"), env.fog_density);
-        g_gl.Uniform1f(u.get("uNightFactor"), env.night_factor);
-        g_gl.Uniform1f(u.get("uWetness"), env.wetness);
-        g_gl.Uniform1f(u.get("uTime"), env.time_seconds);
-        g_gl.Uniform1f(u.get("uShadowTexel"), 1.0f / static_cast<float>(shadow_size_));
-        g_gl.Uniform3f(u.get("uSunFilter"), std::tan(std::clamp(env.sun_angular_radius_deg, 0.0f, 5.0f) * PI / 180.0f),
+        g_gl.UniformMatrix4fv(u.view_proj, 1, 0, view_proj.m);
+        g_gl.UniformMatrix4fv(u.light_vp, 1, 0, light_vp.m);
+        g_gl.Uniform1i(u.shadow_map, 0);
+        g_gl.Uniform1i(u.near_shadow_map, 4);
+        g_gl.Uniform1i(u.local_shadows, local_shadows_ ? 1 : 0);
+        g_gl.UniformMatrix4fv(u.near_light_vp, 1, 0, near_light_vp_.m);
+        g_gl.Uniform1i(u.base_color_map, 1);
+        g_gl.Uniform1i(u.normal_map, 2);
+        g_gl.Uniform1i(u.emissive_map, 3);
+        g_gl.Uniform3f(u.cam_pos, cam.position.x, cam.position.y, cam.position.z);
+        g_gl.Uniform3f(u.sun_dir, env.sun_dir.x, env.sun_dir.y, env.sun_dir.z);
+        g_gl.Uniform3f(u.sun_color, env.sun_color.x, env.sun_color.y, env.sun_color.z);
+        g_gl.Uniform3f(u.sky_zenith, env.sky_zenith.x, env.sky_zenith.y, env.sky_zenith.z);
+        g_gl.Uniform3f(u.sky_horizon, env.sky_horizon.x, env.sky_horizon.y, env.sky_horizon.z);
+        g_gl.Uniform3f(u.ground_color, env.ground_color.x, env.ground_color.y, env.ground_color.z);
+        g_gl.Uniform3f(u.fog_color, env.fog_color.x, env.fog_color.y, env.fog_color.z);
+        g_gl.Uniform1f(u.fog_density, env.fog_density);
+        g_gl.Uniform1f(u.night_factor, env.night_factor);
+        g_gl.Uniform1f(u.wetness, env.wetness);
+        g_gl.Uniform1f(u.time, env.time_seconds);
+        g_gl.Uniform1f(u.shadow_texel, 1.0f / static_cast<float>(shadow_size_));
+        g_gl.Uniform3f(u.sun_filter, std::tan(std::clamp(env.sun_angular_radius_deg, 0.0f, 5.0f) * PI / 180.0f),
                        2 * std::max(25.0f, env.shadow_extent), std::clamp(env.near_shadow_fraction, 0.1f, 1.0f));
-        g_gl.Uniform1f(u.get("uBiasScale"), std::clamp(env.shadow_bias_scale, 0.0f, 8.0f));
-        g_gl.Uniform1f(u.get("uShadowSoftness"), shadow_softness_);
-        g_gl.Uniform1i(u.get("uShadowSamples"), shadow_pcf_samples_);
-        g_gl.Uniform1i(u.get("uPointCount"), count);
+        g_gl.Uniform1f(u.bias_scale, std::clamp(env.shadow_bias_scale, 0.0f, 8.0f));
+        g_gl.Uniform1f(u.shadow_softness, shadow_softness_);
+        g_gl.Uniform1i(u.shadow_samples, shadow_pcf_samples_);
+        g_gl.Uniform1i(u.point_count, count);
         for (int i = 0; i < count; ++i) {
-            const auto& l = lights_[order[i]];
-            g_gl.Uniform4f(u.get(kPointPosNames[i]), l.pos.x, l.pos.y, l.pos.z, std::max(0.5f, l.radius));
-            g_gl.Uniform4f(u.get(kPointColNames[i]), l.color.x, l.color.y, l.color.z, l.intensity);
-            g_gl.Uniform4f(u.get(kSpotDirNames[i]), l.dir.x, l.dir.y, l.dir.z, l.spot_cos);
+            const auto& l = lights_[light_order_[i]];
+            g_gl.Uniform4f(u.pt_pos[i], l.pos.x, l.pos.y, l.pos.z, std::max(0.5f, l.radius));
+            g_gl.Uniform4f(u.pt_col[i], l.color.x, l.color.y, l.color.z, l.intensity);
+            g_gl.Uniform4f(u.spot_dir[i], l.dir.x, l.dir.y, l.dir.z, l.spot_cos);
         }
     }
 }
 
-void Renderer::draw_cones_and_markers(const CameraView& cam) {
-    if (volumetric_batches_.empty()) return;
-    const math::Mat4 vp = math::Mat4::perspective(cam.fov_deg * (PI / 180.0f),
-                                                 static_cast<f32>(width_) / std::max(1, height_),
-                                                 0.25f, 1500.0f) *
-                          math::Mat4::look_at(cam.position, cam.target, cam.up);
+void Renderer::draw_cones_and_markers(const CameraView& cam, const math::Mat4& view_proj) {
+    if (volumetric_batch_count_ == 0) return;
     g_gl.UseProgram(cone_prog_);
-    g_gl.UniformMatrix4fv(u_cone_.get("uViewProj"), 1, 0, vp.m);
-    g_gl.Uniform3f(u_cone_.get("uCamPos"), cam.position.x, cam.position.y, cam.position.z);
+    g_gl.UniformMatrix4fv(u_cone_.view_proj, 1, 0, view_proj.m);
+    g_gl.Uniform3f(u_cone_.cam_pos, cam.position.x, cam.position.y, cam.position.z);
     // uTime is set by render() before this call and persists on the program object.
     ::glEnable(GL_BLEND);
     ::glBlendFunc(GL_ONE, GL_ONE); // Premultiplied additive output from CONE_FS.
@@ -1790,11 +1916,11 @@ void Renderer::draw_cones_and_markers(const CameraView& cam) {
     ::glEnable(GL_DEPTH_TEST);
     ::glDisable(GL_CULL_FACE);
 
-    for (const auto& b : volumetric_batches_) {
+    for (usize bi = 0; bi < volumetric_batch_count_; ++bi) {
+        const Batch& b = volumetric_batches_[bi];
         if (b.draws.empty()) continue;
-        g_gl.BindBuffer(GL_ARRAY_BUFFER, b.mesh->inst_vbo);
-        g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(b.instance_data.size() * sizeof(f32)),
-                        b.instance_data.data(), GL_DYNAMIC_DRAW);
+        upload_dynamic_vbo(b.mesh->inst_vbo, b.mesh->inst_capacity_bytes,
+                           b.instance_data.data(), b.instance_data.size() * sizeof(f32));
         g_gl.BindVertexArray(b.mesh->vao);
         g_gl.DrawElementsInstanced(GL_TRIANGLES, static_cast<int>(b.mesh->index_count), GL_UNSIGNED_INT,
                                    nullptr, static_cast<int>(b.draws.size()));
@@ -1805,7 +1931,7 @@ void Renderer::draw_cones_and_markers(const CameraView& cam) {
     ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
-void Renderer::draw_particles(const CameraView& cam) {
+void Renderer::draw_particles(const CameraView& cam, const math::Mat4& view_proj) {
     if (!particles_enabled_ || max_particles_ <= 0 || particles_.empty()) return;
     part_alpha_buf_.clear();
     part_add_buf_.clear();
@@ -1828,15 +1954,10 @@ void Renderer::draw_particles(const CameraView& cam) {
     math::Vec3 up = math::cross(right, fwd);
     if (right.length_sq() < 1e-6f) right = math::Vec3(1, 0, 0);
 
-    // Reconstruct view_proj consistent with render() main camera.
-    const f32 aspect = static_cast<f32>(width_) / std::max(1, height_);
-    const math::Mat4 vp = math::Mat4::perspective(cam.fov_deg * (PI / 180.0f), aspect, 0.25f, 1400.0f) *
-                          math::Mat4::look_at(cam.position, cam.target, cam.up);
-
     g_gl.UseProgram(part_prog_);
-    g_gl.UniformMatrix4fv(u_part_.get("uViewProj"), 1, 0, vp.m);
-    g_gl.Uniform3f(u_part_.get("uCamRight"), right.x, right.y, right.z);
-    g_gl.Uniform3f(u_part_.get("uCamUp"), up.x, up.y, up.z);
+    g_gl.UniformMatrix4fv(u_part_.view_proj, 1, 0, view_proj.m);
+    g_gl.Uniform3f(u_part_.cam_right, right.x, right.y, right.z);
+    g_gl.Uniform3f(u_part_.cam_up, up.x, up.y, up.z);
 
     ::glEnable(GL_DEPTH_TEST);
     ::glDepthMask(GL_FALSE);
@@ -1846,16 +1967,14 @@ void Renderer::draw_particles(const CameraView& cam) {
 
     if (!part_alpha_buf_.empty()) {
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        g_gl.BindBuffer(GL_ARRAY_BUFFER, part_inst_vbo_);
-        g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(part_alpha_buf_.size() * sizeof(f32)),
-                        part_alpha_buf_.data(), GL_DYNAMIC_DRAW);
+        upload_dynamic_vbo(part_inst_vbo_, part_inst_capacity_bytes_,
+                           part_alpha_buf_.data(), part_alpha_buf_.size() * sizeof(f32));
         g_gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<int>(part_alpha_buf_.size() / 10));
     }
     if (!part_add_buf_.empty()) {
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-        g_gl.BindBuffer(GL_ARRAY_BUFFER, part_inst_vbo_);
-        g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(part_add_buf_.size() * sizeof(f32)),
-                        part_add_buf_.data(), GL_DYNAMIC_DRAW);
+        upload_dynamic_vbo(part_inst_vbo_, part_inst_capacity_bytes_,
+                           part_add_buf_.data(), part_add_buf_.size() * sizeof(f32));
         g_gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<int>(part_add_buf_.size() / 10));
     }
 
@@ -1922,8 +2041,8 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     const auto shadow_pass = [&](unsigned target, const math::Mat4& matrix) {
         g_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, target, 0);
         ::glClear(GL_DEPTH_BUFFER_BIT);
-        g_gl.UniformMatrix4fv(u_depth_.get("uLightVP"), 1, 0, matrix.m);
-        draw_batch_list(shadow_batches_, depth_prog_, &matrix);
+        g_gl.UniformMatrix4fv(u_depth_.light_vp, 1, 0, matrix.m);
+        draw_batch_list(shadow_batches_, shadow_batch_count_, depth_prog_, false, &matrix);
     };
     shadow_pass(shadow_tex_, light_vp);
     if (local_shadows_) shadow_pass(near_shadow_tex_, near_light_vp_);
@@ -1936,22 +2055,22 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     // ---- Pass 2: main HDR scene ----
     const unsigned scene_fbo = (msaa_samples_ > 0 && hdr_msaa_fbo_) ? hdr_msaa_fbo_ : hdr_tex_fbo_;
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
-    ::glViewport(0, 0, width_, height_);
+    ::glViewport(0, 0, render_w_, render_h_);
     ::glDepthMask(GL_TRUE);
     ::glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     ::glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // Sky background.
     neon::gpu::bind_pipeline(g_gl, sky_prog_, neon::gpu::Pass::fullscreen);
-    g_gl.UniformMatrix4fv(u_sky_.get("uInvViewProj"), 1, 0, inv_view_proj.m);
-    g_gl.Uniform3f(u_sky_.get("uCamPos"), cam.position.x, cam.position.y, cam.position.z);
-    g_gl.Uniform3f(u_sky_.get("uSunDir"), env.sun_dir.x, env.sun_dir.y, env.sun_dir.z);
-    g_gl.Uniform3f(u_sky_.get("uSkyZenith"), env.sky_zenith.x, env.sky_zenith.y, env.sky_zenith.z);
-    g_gl.Uniform3f(u_sky_.get("uSkyHorizon"), env.sky_horizon.x, env.sky_horizon.y, env.sky_horizon.z);
-    g_gl.Uniform3f(u_sky_.get("uSunColor"), env.sun_color.x, env.sun_color.y, env.sun_color.z);
-    g_gl.Uniform1f(u_sky_.get("uNightFactor"), env.night_factor);
-    g_gl.Uniform1f(u_sky_.get("uTime"), env.time_seconds);
-    g_gl.Uniform1f(u_sky_.get("uClouds"), sky_clouds_ ? 1.0f : 0.0f);
+    g_gl.UniformMatrix4fv(u_sky_.inv_view_proj, 1, 0, inv_view_proj.m);
+    g_gl.Uniform3f(u_sky_.cam_pos, cam.position.x, cam.position.y, cam.position.z);
+    g_gl.Uniform3f(u_sky_.sun_dir, env.sun_dir.x, env.sun_dir.y, env.sun_dir.z);
+    g_gl.Uniform3f(u_sky_.sky_zenith, env.sky_zenith.x, env.sky_zenith.y, env.sky_zenith.z);
+    g_gl.Uniform3f(u_sky_.sky_horizon, env.sky_horizon.x, env.sky_horizon.y, env.sky_horizon.z);
+    g_gl.Uniform3f(u_sky_.sun_color, env.sun_color.x, env.sun_color.y, env.sun_color.z);
+    g_gl.Uniform1f(u_sky_.night_factor, env.night_factor);
+    g_gl.Uniform1f(u_sky_.time, env.time_seconds);
+    g_gl.Uniform1f(u_sky_.clouds, sky_clouds_ ? 1.0f : 0.0f);
     ::glDepthMask(GL_FALSE);
     draw_fullscreen(sky_prog_);
     ::glEnable(GL_DEPTH_TEST);
@@ -1963,49 +2082,49 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     g_gl.UseProgram(world_prog_);
     g_gl.ActiveTexture(GL_TEXTURE0);
     ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
-    draw_batch_list(opaque_batches_, world_prog_);
+    draw_batch_list(opaque_batches_, opaque_batch_count_, world_prog_, false);
 
     // Animated water.
-    if (water_enabled_ && !water_batches_.empty()) {
+    if (water_enabled_ && water_batch_count_ > 0) {
         g_gl.UseProgram(water_prog_);
         g_gl.ActiveTexture(GL_TEXTURE0);
         ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
         ::glEnable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        draw_batch_list(water_batches_, water_prog_);
+        draw_batch_list(water_batches_, water_batch_count_, water_prog_, true);
         ::glDisable(GL_BLEND);
         ::glDepthMask(GL_TRUE);
     }
 
     // Alpha + additive transparent meshes (glass windows etc.).
-    if (!trans_batches_.empty()) {
+    if (trans_batch_count_ > 0) {
         g_gl.UseProgram(world_prog_);
         g_gl.ActiveTexture(GL_TEXTURE0);
         ::glBindTexture(GL_TEXTURE_2D, shadow_tex_);
         ::glEnable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         ::glDepthMask(GL_FALSE);
-        draw_batch_list(trans_batches_, world_prog_);
+        draw_batch_list(trans_batches_, trans_batch_count_, world_prog_, true);
         ::glDepthMask(GL_TRUE);
         ::glDisable(GL_BLEND);
         ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
 
     // Volumetric light beams & scrolling mission beacons (additive premultiplied).
-    if (!volumetric_batches_.empty()) {
+    if (volumetric_batch_count_ > 0) {
         g_gl.UseProgram(cone_prog_);
-        g_gl.Uniform1f(u_cone_.get("uTime"), env.time_seconds);
-        draw_cones_and_markers(cam);
+        g_gl.Uniform1f(u_cone_.time, env.time_seconds);
+        draw_cones_and_markers(cam, view_proj);
     }
 
     // Billboard particles (smoke alpha first, then additive fire/sparks/shockwaves).
-    draw_particles(cam);
+    draw_particles(cam, view_proj);
 
     // ---- Pass 3: resolve MSAA ----
     if (msaa_samples_ > 0 && hdr_msaa_fbo_) {
         g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, hdr_msaa_fbo_);
         g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, hdr_tex_fbo_);
-        g_gl.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        g_gl.BlitFramebuffer(0, 0, render_w_, render_h_, 0, 0, render_w_, render_h_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
@@ -2015,14 +2134,14 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, bloom_[0][0].fbo);
         ::glViewport(0, 0, bloom_[0][0].w, bloom_[0][0].h);
         g_gl.UseProgram(bright_prog_);
-        g_gl.Uniform1i(u_bright_.get("uTex"), 0);
-        g_gl.Uniform1f(u_bright_.get("uThreshold"), bloom_threshold_);
+        g_gl.Uniform1i(u_bright_.tex, 0);
+        g_gl.Uniform1f(u_bright_.threshold, bloom_threshold_);
         ::glBindTexture(GL_TEXTURE_2D, hdr_tex_);
         draw_fullscreen(bright_prog_);
 
         for (int l = 0; l < bloom_mips_; ++l) {
             g_gl.UseProgram(blur_prog_);
-            g_gl.Uniform1i(u_blur_.get("uTex"), 0);
+            g_gl.Uniform1i(u_blur_.tex, 0);
             // Horizontal blur: level 0 from bright output, deeper levels from previous mip.
             const unsigned src_tex = (l == 0) ? bloom_[0][0].tex : bloom_[l - 1][0].tex;
             const int src_w = (l == 0) ? bloom_[0][0].w : bloom_[l - 1][0].w;
@@ -2030,34 +2149,34 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
             g_gl.BindFramebuffer(GL_FRAMEBUFFER, bloom_[l][1].fbo);
             ::glViewport(0, 0, bloom_[l][1].w, bloom_[l][1].h);
             ::glBindTexture(GL_TEXTURE_2D, src_tex);
-            g_gl.Uniform2f(u_blur_.get("uDir"), 1.0f / static_cast<f32>(src_w), 0.0f);
+            g_gl.Uniform2f(u_blur_.dir, 1.0f / static_cast<f32>(src_w), 0.0f);
             draw_fullscreen(blur_prog_);
             // Vertical blur back into [0].
             g_gl.BindFramebuffer(GL_FRAMEBUFFER, bloom_[l][0].fbo);
             ::glViewport(0, 0, bloom_[l][0].w, bloom_[l][0].h);
             ::glBindTexture(GL_TEXTURE_2D, bloom_[l][1].tex);
-            g_gl.Uniform2f(u_blur_.get("uDir"), 0.0f, 1.0f / static_cast<f32>(src_h));
+            g_gl.Uniform2f(u_blur_.dir, 0.0f, 1.0f / static_cast<f32>(src_h));
             draw_fullscreen(blur_prog_);
         }
     }
 
     // ---- Pass 5: HDR composite (ACES tonemap + bloom + gamma + vignette + optional chroma) ----
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, ldr_.fbo);
-    ::glViewport(0, 0, width_, height_);
+    ::glViewport(0, 0, render_w_, render_h_);
     g_gl.UseProgram(comp_prog_);
     g_gl.ActiveTexture(GL_TEXTURE0); ::glBindTexture(GL_TEXTURE_2D, hdr_tex_);
     g_gl.ActiveTexture(GL_TEXTURE0 + 1); ::glBindTexture(GL_TEXTURE_2D, bloom_[0][0].tex);
     g_gl.ActiveTexture(GL_TEXTURE0 + 2); ::glBindTexture(GL_TEXTURE_2D, bloom_[1][0].tex);
     g_gl.ActiveTexture(GL_TEXTURE0 + 3); ::glBindTexture(GL_TEXTURE_2D, bloom_[2][0].tex);
-    g_gl.Uniform1i(u_comp_.get("uHdr"), 0);
-    g_gl.Uniform1i(u_comp_.get("uBloom0"), 1);
-    g_gl.Uniform1i(u_comp_.get("uBloom1"), 2);
-    g_gl.Uniform1i(u_comp_.get("uBloom2"), 3);
-    g_gl.Uniform1f(u_comp_.get("uExposure"), env.exposure);
-    g_gl.Uniform1f(u_comp_.get("uBloomStrength"), bloom_enabled_ ? env.bloom_strength : 0.0f);
-    g_gl.Uniform1i(u_comp_.get("uBloomMips"), bloom_mips_);
-    g_gl.Uniform1f(u_comp_.get("uVignette"), vignette_);
-    g_gl.Uniform1f(u_comp_.get("uChroma"), chroma_);
+    g_gl.Uniform1i(u_comp_.hdr, 0);
+    g_gl.Uniform1i(u_comp_.bloom0, 1);
+    g_gl.Uniform1i(u_comp_.bloom1, 2);
+    g_gl.Uniform1i(u_comp_.bloom2, 3);
+    g_gl.Uniform1f(u_comp_.exposure, env.exposure);
+    g_gl.Uniform1f(u_comp_.bloom_strength, bloom_enabled_ ? env.bloom_strength : 0.0f);
+    g_gl.Uniform1i(u_comp_.bloom_mips, bloom_mips_);
+    g_gl.Uniform1f(u_comp_.vignette, vignette_);
+    g_gl.Uniform1f(u_comp_.chroma, chroma_);
     draw_fullscreen(comp_prog_);
     g_gl.ActiveTexture(GL_TEXTURE0);
     ::glBindTexture(GL_TEXTURE_2D, 0);
@@ -2068,13 +2187,14 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
         ::glViewport(0, 0, width_, height_);
         g_gl.UseProgram(fxaa_prog_);
         ::glBindTexture(GL_TEXTURE_2D, ldr_.tex);
-        g_gl.Uniform1i(u_fxaa_.get("uTex"), 0);
-        g_gl.Uniform2f(u_fxaa_.get("uInvRes"), 1.0f / static_cast<f32>(width_), 1.0f / static_cast<f32>(height_));
+        g_gl.Uniform1i(u_fxaa_.tex, 0);
+        g_gl.Uniform2f(u_fxaa_.inv_res, 1.0f / static_cast<f32>(render_w_), 1.0f / static_cast<f32>(render_h_));
         draw_fullscreen(fxaa_prog_);
     } else {
+        const GLenum blit_filter = (render_w_ != width_ || render_h_ != height_) ? GL_LINEAR : GL_NEAREST;
         g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, ldr_.fbo);
         g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        g_gl.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        g_gl.BlitFramebuffer(0, 0, render_w_, render_h_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, blit_filter);
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
@@ -2222,11 +2342,10 @@ void Renderer::hud_flush() {
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     ::glViewport(0, 0, width_, height_);
     neon::gpu::bind_pipeline(g_gl, hud_prog_, neon::gpu::Pass::overlay);
-    g_gl.Uniform2f(u_hud_.get("uScreenSize"), static_cast<f32>(width_), static_cast<f32>(height_));
+    g_gl.Uniform2f(u_hud_.screen_size, static_cast<f32>(width_), static_cast<f32>(height_));
     g_gl.BindVertexArray(hud_vao_);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, hud_vbo_);
-    g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<long long>(hud_verts_.size() * sizeof(f32)),
-                    hud_verts_.data(), GL_DYNAMIC_DRAW);
+    upload_dynamic_vbo(hud_vbo_, hud_vbo_capacity_bytes_,
+                       hud_verts_.data(), hud_verts_.size() * sizeof(f32));
     ::glDrawArrays(GL_TRIANGLES, 0, static_cast<int>(hud_verts_.size() / 6));
     g_gl.BindVertexArray(0);
     ::glDisable(GL_BLEND);
@@ -2257,4 +2376,3 @@ bool Renderer::capture_png(const std::string& path, std::string* error) const {
 } // namespace neon
 
 #endif // _WIN32
-

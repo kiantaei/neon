@@ -160,6 +160,52 @@ struct QueueCompare {
     }
 };
 
+// Reusable per-thread A* scratch storage avoids 3 full-grid heap allocations and
+// zero-fills on every query while keeping find_path() const and thread-safe.
+// Bounded to 262,144 cells (~4 MB max) so one-off huge grids do not stay pinned on 8 GB RAM systems.
+constexpr usize kMaxCachedAStarCells = 262144;
+struct AStarScratch {
+    std::vector<f32> costs;
+    std::vector<usize> parents;
+    std::vector<u32> cost_stamp;
+    std::vector<u32> closed_stamp;
+    std::vector<QueueItem> heap;
+    std::vector<NavigationPathPoint> reversed;
+    u32 stamp = 0;
+
+    u32 prepare(usize cells) {
+        if (cost_stamp.size() < cells) {
+            costs.resize(cells);
+            parents.resize(cells);
+            cost_stamp.assign(cells, 0);
+            closed_stamp.assign(cells, 0);
+            stamp = 1;
+        } else {
+            ++stamp;
+            if (stamp == 0) {
+                std::fill(cost_stamp.begin(), cost_stamp.end(), 0);
+                std::fill(closed_stamp.begin(), closed_stamp.end(), 0);
+                stamp = 1;
+            }
+        }
+        heap.clear();
+        reversed.clear();
+        return stamp;
+    }
+
+    void trim_if_huge() {
+        if (cost_stamp.size() > kMaxCachedAStarCells) {
+            std::vector<f32>().swap(costs);
+            std::vector<usize>().swap(parents);
+            std::vector<u32>().swap(cost_stamp);
+            std::vector<u32>().swap(closed_stamp);
+            std::vector<QueueItem>().swap(heap);
+            std::vector<NavigationPathPoint>().swap(reversed);
+            stamp = 0;
+        }
+    }
+};
+
 } // namespace
 
 usize NavigationGrid::index(usize x, usize y) const {
@@ -259,11 +305,29 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
          !grid_.fits(grid_to_world(goal_x, goal_y, grid_), settings.radius))) return path;
     const usize start_index = grid_.index(start_x, start_y);
     const usize goal_index = grid_.index(goal_x, goal_y);
-    constexpr f32 infinity = std::numeric_limits<f32>::infinity();
-    std::vector<f32> costs(grid_.cells.size(), infinity);
-    std::vector<usize> parents(grid_.cells.size(), grid_.cells.size());
-    std::vector<bool> closed(grid_.cells.size(), false);
-    std::priority_queue<QueueItem, std::vector<QueueItem>, QueueCompare> open;
+    const usize cell_count = grid_.cells.size();
+    thread_local AStarScratch scratch;
+    const u32 stamp = scratch.prepare(cell_count);
+    struct TrimGuard {
+        AStarScratch& s;
+        ~TrimGuard() { s.trim_if_huge(); }
+    } guard{scratch};
+    auto& costs = scratch.costs;
+    auto& parents = scratch.parents;
+    auto& cost_stamp = scratch.cost_stamp;
+    auto& closed_stamp = scratch.closed_stamp;
+    auto& heap = scratch.heap;
+    const QueueCompare cmp{};
+    const auto push_heap = [&](const QueueItem& item) {
+        heap.push_back(item);
+        std::push_heap(heap.begin(), heap.end(), cmp);
+    };
+    const auto pop_heap = [&]() -> QueueItem {
+        std::pop_heap(heap.begin(), heap.end(), cmp);
+        const QueueItem item = heap.back();
+        heap.pop_back();
+        return item;
+    };
     const auto heuristic = [&](usize cell) {
         const usize x = cell % grid_.width;
         const usize y = cell / grid_.width;
@@ -274,15 +338,16 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
         return octile_distance(x, y, goal_x, goal_y);
     };
     costs[start_index] = 0.0f;
-    open.push({heuristic(start_index), 0.0f, start_index});
+    cost_stamp[start_index] = stamp;
+    parents[start_index] = cell_count;
+    push_heap({heuristic(start_index), 0.0f, start_index});
 
     constexpr std::ptrdiff_t directions[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1},
                                         {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
-    while (!open.empty()) {
-        const QueueItem current = open.top();
-        open.pop();
-        if (closed[current.index] || current.cost != costs[current.index]) continue;
-        closed[current.index] = true;
+    while (!heap.empty()) {
+        const QueueItem current = pop_heap();
+        if (closed_stamp[current.index] == stamp || current.cost != costs[current.index]) continue;
+        closed_stamp[current.index] = stamp;
         ++path.visited_nodes;
         if (settings.maximum_expansions != 0 && path.visited_nodes > settings.maximum_expansions) {
             path.found = false;
@@ -291,7 +356,8 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
         }
         if (current.index == goal_index) {
             path.found = true;
-            std::vector<NavigationPathPoint> reversed;
+            auto& reversed = scratch.reversed;
+            reversed.clear();
             usize cursor = goal_index;
             while (true) {
                 const usize x = cursor % grid_.width;
@@ -299,7 +365,7 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
                 reversed.push_back({x, y, grid_to_world(x, y, grid_)});
                 if (cursor == start_index) break;
                 cursor = parents[cursor];
-                if (cursor == grid_.cells.size()) {
+                if (cursor == cell_count) {
                     path.found = false;
                     reversed.clear();
                     break;
@@ -327,17 +393,18 @@ NavigationPath NavigationGridNavigator::find_path(usize start_x, usize start_y,
                  !grid_.walkable(static_cast<usize>(x), static_cast<usize>(y + dy))))
                 continue;
             const usize neighbor = grid_.index(nx, ny);
-            if (closed[neighbor]) continue;
+            if (closed_stamp[neighbor] == stamp) continue;
             const f32 step_cost = dx != 0 && dy != 0 ? kSqrtTwo : 1.0f;
             if (settings.radius > 0 &&
                 !grid_.sweep_clear(grid_to_world(static_cast<usize>(x), static_cast<usize>(y), grid_),
                                    grid_to_world(nx, ny, grid_), settings.radius)) continue;
             const u32 weight = grid_.costs.empty() ? 1 : std::max(1u, grid_.costs[neighbor]);
             const f32 candidate = costs[current.index] + step_cost * static_cast<f32>(weight);
-            if (candidate < costs[neighbor]) {
+            if (cost_stamp[neighbor] != stamp || candidate < costs[neighbor]) {
                 costs[neighbor] = candidate;
+                cost_stamp[neighbor] = stamp;
                 parents[neighbor] = current.index;
-                open.push({candidate + heuristic(neighbor), candidate, neighbor});
+                push_heap({candidate + heuristic(neighbor), candidate, neighbor});
             }
         }
     }
@@ -402,20 +469,19 @@ CrowdStepResult CrowdSimulator::step(const CrowdSteeringSettings& settings) {
         const f32 arrival_speed = std::min(agent.maximum_speed, target_distance / settings.delta_seconds);
         math::Vec3 desired = normalized_or_zero(to_target) * arrival_speed;
         math::Vec3 separation;
+        const f32 sep_radius_sq = settings.separation_radius * settings.separation_radius;
         for (usize j = 0; j < result.agents.size(); ++j) {
             if (i == j) continue;
             math::Vec3 offset = agent.position - result.agents[j].position;
             f32 distance_squared = length_squared(offset);
-            f32 distance = std::sqrt(std::max(0.0f, distance_squared));
-            f32 weight = 0.0f;
-            if (distance <= kEpsilon) {
+            if (distance_squared >= sep_radius_sq) continue;
+            if (distance_squared <= kEpsilon * kEpsilon) {
                 offset = i < j ? math::Vec3(-1.0f, 0.0f, 0.0f) : math::Vec3(1.0f, 0.0f, 0.0f);
-                distance = 0.0f;
-                weight = 1.0f;
-            } else if (distance < settings.separation_radius) {
-                weight = (settings.separation_radius - distance) / settings.separation_radius;
-            }
-            if (weight > 0.0f) {
+                separation += offset;
+                ++result.collisions_avoided;
+            } else {
+                const f32 distance = std::sqrt(distance_squared);
+                const f32 weight = (settings.separation_radius - distance) / settings.separation_radius;
                 separation += normalized_or_zero(offset) * weight;
                 ++result.collisions_avoided;
             }

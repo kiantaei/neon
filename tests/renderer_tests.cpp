@@ -30,6 +30,26 @@ TEST_CASE("Ultra is a distinct engine preset and keeps authored lighting", "[ren
     REQUIRE(settings.time_of_day == 17.5f);
 }
 
+TEST_CASE("Hardware preset recommendation targets low-spec and integrated GPUs", "[render]") {
+    using namespace render;
+    constexpr u64 kGiB = 1024ULL * 1024ULL * 1024ULL;
+    // 8 GB RAM, 4C/8T Ryzen 5 7520U + integrated Radeon 610M -> Low
+    REQUIRE(GraphicsSettings::recommended_preset_for_hardware(8ULL * kGiB, 8, true) ==
+            GraphicsQualityPreset::Low);
+    REQUIRE(GraphicsSettings::recommended_preset_for_hardware(8ULL * kGiB, 12, false) ==
+            GraphicsQualityPreset::Low);
+    REQUIRE(GraphicsSettings::recommended_preset_for_hardware(16ULL * kGiB, 16, true) ==
+            GraphicsQualityPreset::Medium);
+    REQUIRE(GraphicsSettings::recommended_preset_for_hardware(16ULL * kGiB, 12, false) ==
+            GraphicsQualityPreset::High);
+    REQUIRE(GraphicsSettings::recommended_preset_for_hardware(32ULL * kGiB, 16, false) ==
+            GraphicsQualityPreset::ExtraHigh);
+    const auto low = GraphicsSettings::for_preset(GraphicsQualityPreset::Low);
+    REQUIRE(low.render_scale == Catch::Approx(0.75f));
+    REQUIRE(low.shadow_pcf_samples == 4);
+    REQUIRE_FALSE(low.sky_clouds);
+}
+
 TEST_CASE("Solar hours preserve local lights and drive both sky and shadows", "[render]") {
     render::RenderSettings settings;
     render::Daylight sky;

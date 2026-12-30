@@ -783,6 +783,7 @@ bool GameView::apply_graphics(const render::GraphicsSettings& gs, std::string* e
     if (!r_->set_shadow_map_size(gs.shadow_map_size, error)) return false;
     if (r_->requested_msaa_samples() != gs.msaa_samples) r_->set_msaa_samples(gs.msaa_samples);
     if (r_->anisotropy() != gs.anisotropic_filtering) r_->set_anisotropy(gs.anisotropic_filtering);
+    r_->set_render_scale(gs.render_scale);
     r_->set_shadow_pcf_samples(gs.soft_shadows ? gs.shadow_pcf_samples : 1);
     r_->set_shadow_softness(gs.shadow_softness);
     r_->set_mipmaps_enabled(gs.mipmaps);

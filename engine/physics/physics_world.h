@@ -129,6 +129,12 @@ private:
         f32 restitution = 0.0f;
         f32 friction = 0.0f;
     };
+    struct Aabb {
+        u32 index;
+        f32 min_x, max_x;
+        f32 min_y, max_y;
+        f32 min_z, max_z;
+    };
 
     bool valid_handle(BodyHandle handle) const;
     void integrate_and_collide(f32 dt);
@@ -146,6 +152,7 @@ private:
     math::Vec3 gravity_{0.0f, -9.81f, 0.0f};
     usize solver_iterations_;
     std::vector<Contact> contacts_;
+    std::vector<Aabb> broadphase_boxes_;
     PhysicsTelemetry telemetry_;
 };
 

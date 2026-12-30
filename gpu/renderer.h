@@ -47,6 +47,7 @@ enum DrawFlag : u32 {
 
 struct GpuMesh {
     unsigned vao = 0, vbo = 0, ebo = 0, inst_vbo = 0;
+    mutable usize inst_capacity_bytes = 0;
     unsigned index_count = 0;
     unsigned base_tex = 0, normal_tex = 0, emissive_tex = 0;
     render::Material material;
@@ -249,10 +250,16 @@ public:
     int max_particles() const { return max_particles_; }
     void set_sky_clouds_enabled(bool e) { sky_clouds_ = e; }
     bool sky_clouds_enabled() const { return sky_clouds_; }
+    void set_render_scale(f32 scale);
+    f32 render_scale() const { return render_scale_; }
+    int render_width() const { return render_w_; }
+    int render_height() const { return render_h_; }
 
 private:
     GpuGlContext* ctx_ = nullptr;
     int width_ = 1280, height_ = 720;
+    int render_w_ = 1280, render_h_ = 720;
+    f32 render_scale_ = 1.0f;
     int shadow_size_ = 2048;
     int msaa_samples_ = 0;
     int requested_msaa_samples_ = 0;
@@ -282,22 +289,38 @@ private:
     unsigned post_prog_ = 0, bright_prog_ = 0, blur_prog_ = 0, comp_prog_ = 0, fxaa_prog_ = 0;
     unsigned part_prog_ = 0, cone_prog_ = 0, hud_prog_ = 0;
 
-    // Cached uniform locations.
-    struct UniformMap {
-        std::unordered_map<std::string, int> locs;
-        unsigned prog = 0;
-        int get(const char* name) {
-            auto it = locs.find(name);
-            if (it != locs.end()) return it->second;
-            int l = g_gl.GetUniformLocation(prog, name);
-            locs[name] = l;
-            return l;
-        }
+    // Plain cached uniform locations resolved once at initialize() (no string hashing per frame).
+    struct WorldUniforms {
+        int view_proj = -1, light_vp = -1, near_light_vp = -1;
+        int shadow_map = -1, near_shadow_map = -1, local_shadows = -1;
+        int base_color_map = -1, normal_map = -1, emissive_map = -1;
+        int has_base_tex = -1, has_normal_tex = -1, has_emissive_tex = -1;
+        int uv_transform = -1, texture_saturation = -1;
+        int mat_albedo = -1, mat_emissive = -1, roughness = -1, metallic = -1, normal_strength = -1;
+        int cam_pos = -1, sun_dir = -1, sun_color = -1;
+        int sky_zenith = -1, sky_horizon = -1, ground_color = -1;
+        int fog_color = -1, fog_density = -1, night_factor = -1, wetness = -1, time = -1;
+        int shadow_texel = -1, sun_filter = -1, bias_scale = -1, shadow_softness = -1, shadow_samples = -1;
+        int point_count = -1;
+        int pt_pos[32]{}, pt_col[32]{}, spot_dir[32]{};
     };
-    UniformMap u_world_, u_depth_, u_sky_, u_water_, u_bright_, u_blur_, u_comp_, u_fxaa_, u_part_, u_cone_, u_hud_;
-
-    // Uniform array locations cached in contiguous arrays.
-    int loc_pt_pos_[32]{}, loc_pt_col_[32]{}, loc_spot_[32]{};
+    WorldUniforms u_world_{}, u_water_{};
+    struct { int light_vp = -1; } u_depth_{};
+    struct {
+        int inv_view_proj = -1, cam_pos = -1, sun_dir = -1;
+        int sky_zenith = -1, sky_horizon = -1, sun_color = -1;
+        int night_factor = -1, time = -1, clouds = -1;
+    } u_sky_{};
+    struct { int tex = -1, threshold = -1; } u_bright_{};
+    struct { int tex = -1, dir = -1; } u_blur_{};
+    struct {
+        int hdr = -1, bloom0 = -1, bloom1 = -1, bloom2 = -1;
+        int exposure = -1, bloom_strength = -1, bloom_mips = -1, vignette = -1, chroma = -1;
+    } u_comp_{};
+    struct { int tex = -1, inv_res = -1; } u_fxaa_{};
+    struct { int view_proj = -1, cam_right = -1, cam_up = -1; } u_part_{};
+    struct { int view_proj = -1, cam_pos = -1, time = -1; } u_cone_{};
+    struct { int screen_size = -1; } u_hud_{};
 
     // Shadow map.
     FrameStats frame_stats_;
@@ -317,10 +340,12 @@ private:
 
     unsigned fullscreen_vao_ = 0;
     unsigned hud_vao_ = 0, hud_vbo_ = 0;
+    usize hud_vbo_capacity_bytes_ = 0;
     std::vector<f32> hud_verts_;
 
     // Instanced particle buffers & textures.
     unsigned part_vao_ = 0, part_vbo_ = 0, part_inst_vbo_ = 0;
+    usize part_inst_capacity_bytes_ = 0;
     unsigned soft_tex_ = 0, ring_tex_ = 0;
     std::vector<f32> part_alpha_buf_, part_add_buf_;
 
@@ -337,15 +362,25 @@ private:
     };
     std::vector<Batch> shadow_batches_;
     std::vector<Batch> opaque_batches_, trans_batches_, water_batches_, volumetric_batches_;
+    // Reusable per-frame scratch storage (avoids heap churn on 8 GB RAM / 4 MB L3 systems).
+    std::unordered_map<const GpuMesh*, usize> opaque_map_, water_map_, vol_map_, shadow_map_;
+    std::vector<const DrawItem*> transparent_scratch_;
+    std::vector<f32> shadow_filtered_;
+    std::vector<usize> light_order_;
+    usize shadow_batch_count_ = 0, opaque_batch_count_ = 0, trans_batch_count_ = 0;
+    usize water_batch_count_ = 0, volumetric_batch_count_ = 0;
 
+    void cache_uniform_locations();
+    void update_render_dimensions();
     bool make_fbo_color_tex(int w, int h, int internal_fmt, unsigned& fbo, unsigned& tex, bool depth_renderbuffer, std::string* error);
     void destroy_fbo(FboTex& f);
     void rebuild_targets();
     void prepare_batches(const math::Mat4& view_proj);
-    void draw_batch_list(const std::vector<Batch>& list, unsigned prog, const math::Mat4* shadow_view = nullptr);
+    void draw_batch_list(const std::vector<Batch>& list, usize count, unsigned prog,
+                         bool blending, const math::Mat4* shadow_view = nullptr);
     void draw_fullscreen(unsigned prog);
-    void draw_particles(const CameraView& cam);
-    void draw_cones_and_markers(const CameraView& cam);
+    void draw_particles(const CameraView& cam, const math::Mat4& view_proj);
+    void draw_cones_and_markers(const CameraView& cam, const math::Mat4& view_proj);
     void apply_world_uniforms(const CameraView& cam, const Environment& env, const math::Mat4& view_proj,
                               const math::Mat4& light_vp, bool volumetric_pass = false);
 };

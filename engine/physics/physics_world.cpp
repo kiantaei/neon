@@ -191,34 +191,25 @@ void PhysicsWorld::apply_plane_ccd(BodySlot& slot, const math::Vec3& old_positio
 
 void PhysicsWorld::build_contacts() {
     contacts_.clear();
-    struct Aabb {
-        u32 index;
-        f32 min_x;
-        f32 max_x;
-        f32 min_y;
-        f32 max_y;
-        f32 min_z;
-        f32 max_z;
-    };
-    std::vector<Aabb> boxes;
-    boxes.reserve(slots_.size());
+    broadphase_boxes_.clear();
+    broadphase_boxes_.reserve(slots_.size());
     for (u32 i = 0; i < slots_.size(); ++i) {
         const auto& slot = slots_[i];
         if (!slot.alive || !slot.body.enabled) continue;
         const auto& body = slot.body;
-        boxes.push_back(Aabb{i, body.position.x - body.radius, body.position.x + body.radius,
-                             body.position.y - body.radius, body.position.y + body.radius,
-                             body.position.z - body.radius, body.position.z + body.radius});
+        broadphase_boxes_.push_back(Aabb{i, body.position.x - body.radius, body.position.x + body.radius,
+                                         body.position.y - body.radius, body.position.y + body.radius,
+                                         body.position.z - body.radius, body.position.z + body.radius});
     }
-    std::sort(boxes.begin(), boxes.end(), [](const Aabb& a, const Aabb& b) {
+    std::sort(broadphase_boxes_.begin(), broadphase_boxes_.end(), [](const Aabb& a, const Aabb& b) {
         return a.min_x < b.min_x;
     });
 
-    for (usize i = 0; i < boxes.size(); ++i) {
-        for (usize j = i + 1; j < boxes.size() && boxes[j].min_x <= boxes[i].max_x; ++j) {
+    for (usize i = 0; i < broadphase_boxes_.size(); ++i) {
+        for (usize j = i + 1; j < broadphase_boxes_.size() && broadphase_boxes_[j].min_x <= broadphase_boxes_[i].max_x; ++j) {
             ++telemetry_.broadphase_tests;
-            const Aabb& a = boxes[i];
-            const Aabb& b = boxes[j];
+            const Aabb& a = broadphase_boxes_[i];
+            const Aabb& b = broadphase_boxes_[j];
             if (a.max_x < b.min_x || a.min_x > b.max_x || a.max_y < b.min_y ||
                 a.min_y > b.max_y || a.max_z < b.min_z || a.min_z > b.max_z)
                 continue;

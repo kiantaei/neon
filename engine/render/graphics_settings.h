@@ -92,6 +92,12 @@ struct GraphicsSettings {
     // unknown input maps to ExtraHigh).
     static GraphicsSettings for_preset(GraphicsQualityPreset p);
 
+    // Recommend a starting preset for detected host hardware (e.g. 8 GB RAM or
+    // integrated GPU systems such as Ryzen 5 7520U + Radeon 610M select Low).
+    static GraphicsQualityPreset recommended_preset_for_hardware(u64 total_ram_bytes,
+                                                                 u32 logical_threads,
+                                                                 bool integrated_gpu = false);
+
     // Apply the still-render budget without changing the scene's camera or lighting.
     void apply_to(RenderSettings& settings) const;
     std::string preset_name() const;
