@@ -181,3 +181,34 @@ TEST_CASE("Localized HUD layout respects wrapping, alignment and pivot", "[ecs][
     REQUIRE(shown_text(text, translations) == "Exit");
     REQUIRE(shown_text(text, {}) == "Fallback");
 }
+
+TEST_CASE("Two-component view visits exact intersection regardless of store sizes", "[ecs]") {
+    struct DenseComp { int v = 0; };
+    struct RareComp { int id = 0; };
+    neon::ecs::World world;
+    int expected_sum = 0;
+    for (int i = 0; i < 100; ++i) {
+        const auto e = world.create_entity();
+        auto& d = world.add_component<DenseComp>(e, {i});
+        REQUIRE(d.v == i);
+        if (i % 10 == 0) {
+            auto& r = world.add_component<RareComp>(e, {i * 2});
+            REQUIRE(r.id == i * 2);
+            expected_sum += i + i * 2;
+        }
+    }
+    int count_ab = 0, sum_ab = 0;
+    world.view<DenseComp, RareComp>([&](neon::ecs::Entity, DenseComp& d, RareComp& r) {
+        ++count_ab;
+        sum_ab += d.v + r.id;
+    });
+    int count_ba = 0, sum_ba = 0;
+    world.view<RareComp, DenseComp>([&](neon::ecs::Entity, RareComp& r, DenseComp& d) {
+        ++count_ba;
+        sum_ba += d.v + r.id;
+    });
+    REQUIRE(count_ab == 10);
+    REQUIRE(count_ba == 10);
+    REQUIRE(sum_ab == expected_sum);
+    REQUIRE(sum_ba == expected_sum);
+}

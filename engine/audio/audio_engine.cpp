@@ -263,17 +263,20 @@ void AudioEngine::apply_reverb(AudioBuffer& buffer) {
     if (!reverb_.enabled) return;
     ensure_reverb_storage();
     if (reverb_left_.empty()) return;
+    const usize delay_size = reverb_left_.size();
+    const f32 wet = reverb_.wet;
+    const f32 feedback = reverb_.feedback;
     for (usize frame = 0; frame < buffer.frames; ++frame) {
         const usize index = frame * 2;
         const f32 dry_left = buffer.samples[index];
         const f32 dry_right = buffer.samples[index + 1];
         const f32 delayed_left = reverb_left_[reverb_index_];
         const f32 delayed_right = reverb_right_[reverb_index_];
-        buffer.samples[index] = dry_left + reverb_.wet * delayed_left;
-        buffer.samples[index + 1] = dry_right + reverb_.wet * delayed_right;
-        reverb_left_[reverb_index_] = dry_left + reverb_.feedback * delayed_left;
-        reverb_right_[reverb_index_] = dry_right + reverb_.feedback * delayed_right;
-        reverb_index_ = (reverb_index_ + 1) % reverb_left_.size();
+        buffer.samples[index] = dry_left + wet * delayed_left;
+        buffer.samples[index + 1] = dry_right + wet * delayed_right;
+        reverb_left_[reverb_index_] = dry_left + feedback * delayed_left;
+        reverb_right_[reverb_index_] = dry_right + feedback * delayed_right;
+        if (++reverb_index_ >= delay_size) reverb_index_ = 0;
     }
 }
 
@@ -305,8 +308,12 @@ AudioBuffer AudioEngine::render(usize frames) {
     buffer.frames = frames;
     buffer.samples.assign(frames * 2, 0.0f);
 
+    require_finite_listener(listener_);
     spatial_scratch_.resize(sources_.size());
-    render_source_scratch_.assign(sources_.size(), 0);
+    active_sources_scratch_.clear();
+    if (active_sources_scratch_.capacity() < alive_sources_) {
+        active_sources_scratch_.reserve(alive_sources_);
+    }
     usize active = 0;
     for (usize i = 0; i < sources_.size(); ++i) {
         auto& slot = sources_[i];
@@ -320,34 +327,112 @@ AudioBuffer AudioEngine::render(usize frames) {
         }
         if (slot.source.age_seconds != static_cast<f32>(slot.elapsed)) slot.elapsed = slot.source.age_seconds;
         spatial_scratch_[i] = compute_spatial(slot.source);
-        render_source_scratch_[i] = 1;
+        active_sources_scratch_.push_back(static_cast<u32>(i));
         ++active;
     }
 
-    for (usize frame = 0; frame < frames; ++frame) {
-        for (usize i = 0; i < sources_.size(); ++i) {
-            if (!render_source_scratch_[i]) continue;
-            auto& slot = sources_[i];
-            if (!slot.alive || !slot.source.enabled) continue;
-            auto& source = slot.source;
-            const AudioBus& bus = buses_[source.bus_index];
-            const f32 bus_gain = bus.muted ? 0.0f : bus.gain;
-            const f32 gain = source.amplitude * spatial_scratch_[i].distance_attenuation *
-                             spatial_scratch_[i].occlusion * bus_gain * master_gain_;
-            const f32 frequency = source.frequency * spatial_scratch_[i].doppler;
-            if (!std::isfinite(gain) || !std::isfinite(frequency))
-                throw std::runtime_error("audio mix produced a non-finite gain or frequency");
-            const f32 sample = sample_waveform(source, frequency);
-            if (!std::isfinite(sample)) throw std::runtime_error("audio mixer produced a non-finite waveform");
-            buffer.samples[frame * 2] += sample * gain * spatial_scratch_[i].left_gain;
-            buffer.samples[frame * 2 + 1] += sample * gain * spatial_scratch_[i].right_gain;
-            slot.elapsed += 1.0 / sample_rate_;
-            source.age_seconds = static_cast<f32>(slot.elapsed);
-            if (!source.loop && source.duration_seconds > 0.0f &&
-                source.age_seconds >= source.duration_seconds) {
-                source.enabled = false;
-                --active;
+    // Source-outer, frame-inner mixing skips dead slots entirely and hoists
+    // bus gain, spatial attenuation, pan, and phase increment out of the sample loop.
+    const f32 inv_sr_f = 1.0f / static_cast<f32>(sample_rate_);
+    const double inv_sr_d = 1.0 / static_cast<double>(sample_rate_);
+    constexpr f32 two_pi = 2.0f * PI;
+    f32* out = buffer.samples.data();
+    for (u32 idx : active_sources_scratch_) {
+        auto& slot = sources_[idx];
+        auto& source = slot.source;
+        const SpatialParameters& sp = spatial_scratch_[idx];
+        const AudioBus& bus = buses_[source.bus_index];
+        const f32 bus_gain = bus.muted ? 0.0f : bus.gain;
+        const f32 gain = source.amplitude * sp.distance_attenuation *
+                         sp.occlusion * bus_gain * master_gain_;
+        const f32 frequency = source.frequency * sp.doppler;
+        if (!std::isfinite(gain) || !std::isfinite(frequency))
+            throw std::runtime_error("audio mix produced a non-finite gain or frequency");
+        const f32 left_g = gain * sp.left_gain;
+        const f32 right_g = gain * sp.right_gain;
+        const f32 phase_inc = frequency * inv_sr_f;
+        if (!std::isfinite(phase_inc))
+            throw std::runtime_error("audio mix produced a non-finite phase increment");
+        const bool wrap_simple = phase_inc >= 0.0f && phase_inc < 1.0f;
+        const bool has_duration = !source.loop && source.duration_seconds > 0.0f;
+        f32 phase = source.phase;
+        u32 noise = source.noise_state ? source.noise_state : 0x9E3779B9u;
+        double elapsed = slot.elapsed;
+        bool expired = false;
+        usize rendered = 0;
+
+        if (source.waveform == Waveform::Noise) {
+            for (usize frame = 0; frame < frames; ++frame) {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                const f32 s = static_cast<f32>(noise) / 2147483647.5f - 1.0f;
+                out[frame * 2] += s * left_g;
+                out[frame * 2 + 1] += s * right_g;
+                phase += phase_inc;
+                if (wrap_simple) { if (phase >= 1.0f) phase -= 1.0f; }
+                else phase -= std::floor(phase);
+                elapsed += inv_sr_d;
+                rendered = frame + 1;
+                if (has_duration && static_cast<f32>(elapsed) >= source.duration_seconds) {
+                    expired = true;
+                    break;
+                }
             }
+        } else if (source.waveform == Waveform::Sine) {
+            for (usize frame = 0; frame < frames; ++frame) {
+                const f32 s = std::sin(two_pi * phase);
+                out[frame * 2] += s * left_g;
+                out[frame * 2 + 1] += s * right_g;
+                phase += phase_inc;
+                if (wrap_simple) { if (phase >= 1.0f) phase -= 1.0f; }
+                else phase -= std::floor(phase);
+                elapsed += inv_sr_d;
+                rendered = frame + 1;
+                if (has_duration && static_cast<f32>(elapsed) >= source.duration_seconds) {
+                    expired = true;
+                    break;
+                }
+            }
+        } else if (source.waveform == Waveform::Square) {
+            for (usize frame = 0; frame < frames; ++frame) {
+                const f32 s = phase < 0.5f ? 1.0f : -1.0f;
+                out[frame * 2] += s * left_g;
+                out[frame * 2 + 1] += s * right_g;
+                phase += phase_inc;
+                if (wrap_simple) { if (phase >= 1.0f) phase -= 1.0f; }
+                else phase -= std::floor(phase);
+                elapsed += inv_sr_d;
+                rendered = frame + 1;
+                if (has_duration && static_cast<f32>(elapsed) >= source.duration_seconds) {
+                    expired = true;
+                    break;
+                }
+            }
+        } else {
+            for (usize frame = 0; frame < frames; ++frame) {
+                const f32 s = 1.0f - 4.0f * std::abs(phase - 0.5f);
+                out[frame * 2] += s * left_g;
+                out[frame * 2 + 1] += s * right_g;
+                phase += phase_inc;
+                if (wrap_simple) { if (phase >= 1.0f) phase -= 1.0f; }
+                else phase -= std::floor(phase);
+                elapsed += inv_sr_d;
+                rendered = frame + 1;
+                if (has_duration && static_cast<f32>(elapsed) >= source.duration_seconds) {
+                    expired = true;
+                    break;
+                }
+            }
+        }
+        (void)rendered;
+        source.phase = phase;
+        source.noise_state = noise;
+        slot.elapsed = elapsed;
+        source.age_seconds = static_cast<f32>(elapsed);
+        if (expired) {
+            source.enabled = false;
+            --active;
         }
     }
 
@@ -379,6 +464,7 @@ void write_wav_pcm16(const std::string& path, const AudioBuffer& buffer) {
     if (byte_rate > std::numeric_limits<u32>::max()) throw std::length_error("WAV byte rate is too large");
 
     binary::ByteWriter writer;
+    writer.reserve(44u + static_cast<usize>(data_size));
     write_tag(writer, "RIFF");
     writer.write_u32(36 + data_size);
     write_tag(writer, "WAVE");

@@ -1,5 +1,6 @@
 #include "serialization/binary.h"
 
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -9,13 +10,25 @@ namespace binary {
 namespace {
 
 void put_le32(std::vector<u8>& bytes, u32 value) {
-    for (int i = 0; i < 4; ++i)
-        bytes.push_back(static_cast<u8>((value >> (8 * i)) & 0xFF));
+    u8 tmp[4];
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(tmp, &value, 4);
+    } else {
+        for (int i = 0; i < 4; ++i)
+            tmp[i] = static_cast<u8>((value >> (8 * i)) & 0xFF);
+    }
+    bytes.insert(bytes.end(), tmp, tmp + 4);
 }
 
 void put_le64(std::vector<u8>& bytes, u64 value) {
-    for (int i = 0; i < 8; ++i)
-        bytes.push_back(static_cast<u8>((value >> (8 * i)) & 0xFF));
+    u8 tmp[8];
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(tmp, &value, 8);
+    } else {
+        for (int i = 0; i < 8; ++i)
+            tmp[i] = static_cast<u8>((value >> (8 * i)) & 0xFF);
+    }
+    bytes.insert(bytes.end(), tmp, tmp + 8);
 }
 
 u32 get_le32(const std::vector<u8>& bytes, usize offset) {

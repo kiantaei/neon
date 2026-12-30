@@ -554,26 +554,32 @@ GlbTexture make_normal_texture(TexStyle style, u32 size, f32 strength, u32 seed)
     for (u32 y = 0; y < size; ++y)
         for (u32 x = 0; x < size; ++x)
             h[y * size + x] = height_at(style, (x + 0.5f) / size, (y + 0.5f) / size, seed);
-    auto sample = [&](i32 x, i32 y) -> f32 {
-        const i32 xs = ((x % static_cast<i32>(size)) + static_cast<i32>(size)) % static_cast<i32>(size);
-        const i32 ys = ((y % static_cast<i32>(size)) + static_cast<i32>(size)) % static_cast<i32>(size);
-        return h[static_cast<usize>(ys) * size + static_cast<usize>(xs)];
-    };
+    const usize stride = static_cast<usize>(size);
     for (u32 y = 0; y < size; ++y) {
+        const usize y_prev = (y == 0 ? stride - 1 : static_cast<usize>(y) - 1) * stride;
+        const usize y_curr = static_cast<usize>(y) * stride;
+        const usize y_next = (y + 1 < size ? static_cast<usize>(y) + 1 : 0) * stride;
+        const f32* rp = h.data() + y_prev;
+        const f32* rc = h.data() + y_curr;
+        const f32* rn = h.data() + y_next;
+        u8* row_out = tex.rgba.data() + y_curr * 4;
         for (u32 x = 0; x < size; ++x) {
-            const f32 tl = sample(static_cast<i32>(x) - 1, static_cast<i32>(y) - 1);
-            const f32 t  = sample(static_cast<i32>(x),     static_cast<i32>(y) - 1);
-            const f32 tr = sample(static_cast<i32>(x) + 1, static_cast<i32>(y) - 1);
-            const f32 l  = sample(static_cast<i32>(x) - 1, static_cast<i32>(y));
-            const f32 r  = sample(static_cast<i32>(x) + 1, static_cast<i32>(y));
-            const f32 bl = sample(static_cast<i32>(x) - 1, static_cast<i32>(y) + 1);
-            const f32 b  = sample(static_cast<i32>(x),     static_cast<i32>(y) + 1);
-            const f32 br = sample(static_cast<i32>(x) + 1, static_cast<i32>(y) + 1);
+            const usize xp = (x == 0) ? (stride - 1) : (static_cast<usize>(x) - 1);
+            const usize xc = static_cast<usize>(x);
+            const usize xn = (x + 1 < size) ? (static_cast<usize>(x) + 1) : 0;
+            const f32 tl = rp[xp];
+            const f32 t  = rp[xc];
+            const f32 tr = rp[xn];
+            const f32 l  = rc[xp];
+            const f32 r  = rc[xn];
+            const f32 bl = rn[xp];
+            const f32 b  = rn[xc];
+            const f32 br = rn[xn];
             const f32 dx = (tr + 2.0f * r + br) - (tl + 2.0f * l + bl);
             const f32 dy = (bl + 2.0f * b + br) - (tl + 2.0f * t + tr);
             // Tangent space with +Y up (OpenGL convention; glTF UV v flipped at sample time).
             math::Vec3 n = math::Vec3(-dx * strength, dy * strength, 1.0f).normalized();
-            u8* p = &tex.rgba[(y * size + x) * 4];
+            u8* p = row_out + xc * 4;
             p[0] = static_cast<u8>((n.x * 0.5f + 0.5f) * 255.0f);
             p[1] = static_cast<u8>((n.y * 0.5f + 0.5f) * 255.0f);
             p[2] = static_cast<u8>((n.z * 0.5f + 0.5f) * 255.0f);

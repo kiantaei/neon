@@ -56,12 +56,26 @@ bool ParticleSystem::emit(std::string_view name, math::Vec3 anchor, math::Vec3 o
     const Burst& burst = found->second;
     const usize count = std::min<usize>(burst.count, capacity_ - particles_.size());
     const usize before = particles_.size();
+    if (particles_.capacity() < before + count) particles_.reserve(before + count);
+    const math::Vec3 spawn_pos = burst.initial.pos + anchor + offset;
+    const f32 clamped_alpha = std::clamp(burst.initial.alpha, 0.0f, 1.0f);
+    const bool base_valid = finite(spawn_pos) && finite(burst.initial.color) &&
+                            std::isfinite(burst.initial.life) && burst.initial.life > 0 &&
+                            std::isfinite(burst.initial.size) && burst.initial.size > 0 &&
+                            std::isfinite(burst.initial.alpha) && std::isfinite(burst.initial.growth) &&
+                            std::isfinite(burst.initial.gravity) && std::isfinite(burst.initial.drag) &&
+                            burst.initial.drag >= 0 && std::isfinite(burst.initial.rot) &&
+                            std::isfinite(burst.initial.rot_vel);
+    if (!base_valid) return false;
     for (usize i = 0; i < count; ++i) {
         Particle p = burst.initial;
-        p.pos += anchor + offset;
+        p.pos = spawn_pos;
         for (int axis = 0; axis < 3; ++axis)
             p.vel[axis] += math::rand_range(seed_, -burst.spread[axis], burst.spread[axis]);
-        spawn(p);
+        if (!finite(p.vel)) continue;
+        p.max_life = p.life;
+        p.alpha = clamped_alpha;
+        particles_.push_back(p);
     }
     return particles_.size() != before;
 }
@@ -84,7 +98,10 @@ void ParticleSystem::update(ecs::World& world, f32 dt) {
 
 void ParticleSystem::advance(f32 dt) {
     if (!std::isfinite(dt) || dt <= 0) return;
-    for (auto& p : particles_) {
+    const usize count = particles_.size();
+    usize write = 0;
+    for (usize read = 0; read < count; ++read) {
+        Particle& p = particles_[read];
         p.life -= dt;
         if (p.life <= 0) continue;
         p.vel *= std::max(0.0f, 1.0f - p.drag * dt);
@@ -92,10 +109,12 @@ void ParticleSystem::advance(f32 dt) {
         p.pos += p.vel * dt;
         p.size = std::max(0.02f, p.size + p.growth * dt);
         p.rot += p.rot_vel * dt;
+        if (!finite(p.pos) || !finite(p.vel) || !std::isfinite(p.size) || !std::isfinite(p.rot))
+            continue;
+        if (write != read) particles_[write] = p;
+        ++write;
     }
-    std::erase_if(particles_, [](const Particle& p) {
-        return p.life <= 0 || !finite(p.pos) || !finite(p.vel) || !std::isfinite(p.size) || !std::isfinite(p.rot);
-    });
+    particles_.resize(write);
 }
 
 } // namespace neon::particles

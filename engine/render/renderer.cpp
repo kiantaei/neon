@@ -584,7 +584,9 @@ struct Renderer::Impl {
             const f32 k = alpha * 0.5f;
             const f32 G = (n_dot_l / (n_dot_l * (1 - k) + k)) * (n_dot_v / (n_dot_v * (1 - k) + k));
             const f32 vh = std::max(math::dot(v, h), 0.0f);
-            const Vec3 F = f0 + (Vec3{1, 1, 1} - f0) * std::pow(1.0f - vh, 5.0f);
+            const f32 om_vh = 1.0f - vh;
+            const f32 om_vh2 = om_vh * om_vh;
+            const Vec3 F = f0 + (Vec3{1, 1, 1} - f0) * (om_vh2 * om_vh2 * om_vh);
             const Vec3 specular = F * (D * G / (4.0f * n_dot_l * n_dot_v + 1e-5f));
             const Vec3 kd = (Vec3{1, 1, 1} - F) * (1.0f - metal);
             color += vmul(kd, albedo) * (1.0f / kPi) * radiance * n_dot_l;
@@ -597,7 +599,9 @@ struct Renderer::Impl {
             ++bounces;
             const Vec3 reflected = trace(p + n * kEps * 4.0f, rd, depth + 1, rng,
                                          bounces, shadow_rays, tests);
-            const Vec3 fresnel = f0 + (Vec3{1, 1, 1} - f0) * std::pow(1.0f - n_dot_v, 5.0f);
+            const f32 om_nv = 1.0f - n_dot_v;
+            const f32 om_nv2 = om_nv * om_nv;
+            const Vec3 fresnel = f0 + (Vec3{1, 1, 1} - f0) * (om_nv2 * om_nv2 * om_nv);
             const f32 gloss = (1.0f - rough) * (1.0f - rough);
             color += vmul(reflected, fresnel) * gloss;
         }

@@ -18,7 +18,7 @@
 
 #include <cstdint>
 #include <memory>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace neon {
@@ -38,16 +38,18 @@ struct IComponentStore {
 template <typename T>
 class ComponentStore : public IComponentStore {
 public:
-    void add(u32 entity_index, const T& value) {
+    T& add(u32 entity_index, const T& value) {
         if (entity_index >= sparse_.size())
             sparse_.resize(static_cast<usize>(entity_index) + 1, INVALID);
         if (sparse_[entity_index] != INVALID) {
-            comps_[sparse_[entity_index]] = value;
-            return;
+            T& slot = comps_[sparse_[entity_index]];
+            slot = value;
+            return slot;
         }
         sparse_[entity_index] = static_cast<u32>(dense_.size());
         dense_.push_back(entity_index);
         comps_.push_back(value);
+        return comps_.back();
     }
 
     bool has(u32 entity_index) const override {
@@ -70,7 +72,7 @@ public:
         const u32 last_index = static_cast<u32>(dense_.size()) - 1;
         if (dense_index != last_index) {
             dense_[dense_index] = dense_[last_index];
-            comps_[dense_index] = comps_[last_index];
+            comps_[dense_index] = std::move(comps_[last_index]);
             sparse_[dense_[dense_index]] = dense_index;
         }
         sparse_[entity_index] = INVALID;
@@ -127,8 +129,7 @@ public:
     T& add_component(Entity e, const T& value = T{}) {
         NEON_ASSERT(is_alive(e), "cannot add a component to a dead entity");
         auto* store = get_store<T>(true);
-        store->add(e.index(), value);
-        return store->get(e.index());
+        return store->add(e.index(), value);
     }
 
     template <typename T>
@@ -185,12 +186,22 @@ public:
         auto* first = get_store<T0>(false);
         auto* second = get_store<T1>(false);
         if (!first || !second) return;
-        const auto& dense = first->dense();
-        auto& first_values = first->values();
-        for (size_t i = 0; i < dense.size(); ++i) {
-            const u32 index = dense[i];
-            if (!second->has(index)) continue;
-            f(Entity{index, generations_[index]}, first_values[i], second->get(index));
+        if (first->count() <= second->count()) {
+            const auto& dense = first->dense();
+            auto& first_values = first->values();
+            for (size_t i = 0; i < dense.size(); ++i) {
+                const u32 index = dense[i];
+                if (!second->has(index)) continue;
+                f(Entity{index, generations_[index]}, first_values[i], second->get(index));
+            }
+        } else {
+            const auto& dense = second->dense();
+            auto& second_values = second->values();
+            for (size_t i = 0; i < dense.size(); ++i) {
+                const u32 index = dense[i];
+                if (!first->has(index)) continue;
+                f(Entity{index, generations_[index]}, first->get(index), second_values[i]);
+            }
         }
     }
 
@@ -204,10 +215,10 @@ private:
     template <typename T>
     ComponentStore<T>* get_store(bool create) {
         const ComponentId id = component_id<T>();
-        auto it = stores_.find(id);
-        if (it != stores_.end())
-            return static_cast<ComponentStore<T>*>(it->second.get());
+        if (id < stores_.size() && stores_[id])
+            return static_cast<ComponentStore<T>*>(stores_[id].get());
         if (!create) return nullptr;
+        if (id >= stores_.size()) stores_.resize(static_cast<usize>(id) + 1);
         auto store = std::make_unique<ComponentStore<T>>();
         ComponentStore<T>* ptr = store.get();
         stores_[id] = std::move(store);
@@ -217,9 +228,8 @@ private:
     template <typename T>
     const ComponentStore<T>* get_store(bool /*create*/) const {
         const ComponentId id = component_id<T>();
-        auto it = stores_.find(id);
-        if (it == stores_.end()) return nullptr;
-        return static_cast<const ComponentStore<T>*>(it->second.get());
+        if (id >= stores_.size() || !stores_[id]) return nullptr;
+        return static_cast<const ComponentStore<T>*>(stores_[id].get());
     }
 
     std::vector<u32> generations_; // entity index -> current generation
@@ -227,7 +237,7 @@ private:
     std::vector<u32> free_indices_;
     u32 alive_count_ = 0;
 
-    std::unordered_map<ComponentId, std::unique_ptr<IComponentStore>> stores_;
+    std::vector<std::unique_ptr<IComponentStore>> stores_;
     std::vector<std::unique_ptr<System>> systems_;
 };
 

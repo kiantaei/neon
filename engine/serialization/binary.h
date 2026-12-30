@@ -15,6 +15,7 @@ namespace binary {
 
 class ByteWriter {
 public:
+    void reserve(usize n) { buf_.reserve(n); }
     void write_u8(u8 v);
     void write_u16(u16 v);
     void write_u32(u32 v);

@@ -7,7 +7,8 @@ namespace neon::ai {
 namespace {
 math::Vec2 plane(math::Vec3 p) { return {p.x, p.z}; }
 math::Vec3 point(math::Vec2 p) { return {p.x, 0, p.y}; }
-f32 length(math::Vec2 p) { return std::hypot(p.x, p.y); }
+f32 length_sq(math::Vec2 p) { return p.x * p.x + p.y * p.y; }
+f32 length(math::Vec2 p) { return std::sqrt(length_sq(p)); }
 }
 
 Navigation2D::Navigation2D(const NavigationGrid& grid, NavigationOptions2D options)
@@ -135,8 +136,11 @@ void Navigation2D::update(ecs::World& world, f32 dt) {
             for (const auto& other : agents) {
                 if (other.entity == item.entity) continue;
                 const auto away = item.position - other.position;
-                const f32 gap = length(away);
                 const f32 range = std::min(a.neighbour_distance, a.radius + other.settings.radius + a.speed * dt);
+                if (range <= 0.0f) continue;
+                const f32 gap_sq = length_sq(away);
+                if (gap_sq >= range * range) continue;
+                const f32 gap = std::sqrt(gap_sq);
                 if (gap >= range) continue;
                 const auto normal = gap > 0 ? away / gap : math::Vec2{item.entity.value < other.entity.value ? -1.f : 1.f, 0};
                 const f32 strength = a.avoidance_weight * (1 - gap / range);

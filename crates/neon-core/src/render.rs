@@ -2042,80 +2042,88 @@ fn render_band_into(
         }
 
         // Pass 2: shade each visible pixel exactly once.
-        for (slot, &id) in visible.iter().enumerate() {
-            if id == NO_TRIANGLE {
-                continue;
+        let sampling = band.sampling;
+        let inv_sampling_sq = 1.0 / (sampling * sampling) as f32;
+        for row in 0..rows {
+            let y = band.row_start + row;
+            let py = y as f32 + 0.5;
+            let ign_y = 0.005_837_15 * y as f32;
+            let y_sub = sampling * (y % sampling);
+            let row_base = row * width;
+            for x in 0..width {
+                let slot = row_base + x;
+                let id = visible[slot];
+                if id == NO_TRIANGLE {
+                    continue;
+                }
+                let triangle = &triangles[id];
+                let sample = [x as f32 + 0.5, py];
+                let [w0, w1, w2] = barycentric(triangle, triangle.inv_area, sample);
+                let z = depth[slot];
+
+                let inv_za = w0 / triangle.va.z;
+                let inv_zb = w1 / triangle.vb.z;
+                let inv_zc = w2 / triangle.vc.z;
+                let x_view = (inv_za * triangle.va.x + inv_zb * triangle.vb.x + inv_zc * triangle.vc.x) * z;
+                let y_view = (inv_za * triangle.va.y + inv_zb * triangle.vb.y + inv_zc * triangle.vc.y) * z;
+                let normal = Vec3::new(
+                    (inv_za * triangle.na.x + inv_zb * triangle.nb.x + inv_zc * triangle.nc.x) * z,
+                    (inv_za * triangle.na.y + inv_zb * triangle.nb.y + inv_zc * triangle.nc.y) * z,
+                    (inv_za * triangle.na.z + inv_zb * triangle.nb.z + inv_zc * triangle.nc.z) * z,
+                )
+                .normalized();
+
+                let world = band
+                    .eye
+                    .add(band.right.scale(x_view))
+                    .add(band.up.scale(y_view))
+                    .add(band.forward.scale(z));
+
+                let ign = (52.982_918 * (0.067_110_56 * x as f32 + ign_y).fract()).fract();
+                let sub = ((x % sampling) + y_sub) as f32 * inv_sampling_sq;
+                let turn = (ign + sub).fract();
+                let visibility = match occluders {
+                    Some(occluders) if band.shadows => {
+                        let rays = band
+                            .light
+                            .shadow_samples
+                            .clamp(1, 8)
+                            .div_ceil(sampling as u32);
+                        shadow_visibility(world, normal, occluders, &band.light, rays, turn)
+                    }
+                    _ => 1.0,
+                };
+                let occlusion = match occluders {
+                    Some(occluders) if band.ambient_occlusion > 0 => {
+                        ambient_visibility(world, normal, occluders, band.ambient_occlusion, turn)
+                    }
+                    _ => 1.0,
+                };
+                let mut material = triangle.material;
+                if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
+                    let uv = [0, 1].map(|k| {
+                        (inv_za * triangle.uv[0][k] + inv_zb * triangle.uv[1][k] + inv_zc * triangle.uv[2][k]) * z
+                    });
+                    let texel = texture.sample(uv, triangle.lod);
+                    for (channel, value) in material.color.iter_mut().zip(texel) {
+                        *channel *= value;
+                    }
+                }
+                let _ = (band.light_dir, band.neg_light_dir);
+                hdr[slot] = shade_full(
+                    world,
+                    normal,
+                    material,
+                    &band.light,
+                    band.eye,
+                    visibility,
+                    occlusion,
+                    occluders,
+                    band.reflections,
+                    band.clouds,
+                    point_lights,
+                );
             }
-            let triangle = &triangles[id];
-            let x = slot % width;
-            let y = band.row_start + slot / width;
-            let sample = [x as f32 + 0.5, y as f32 + 0.5];
-            let [w0, w1, w2] = barycentric(triangle, triangle.inv_area, sample);
-            let z = depth[slot];
-
-            let inv_za = w0 / triangle.va.z;
-            let inv_zb = w1 / triangle.vb.z;
-            let inv_zc = w2 / triangle.vc.z;
-            let x_view = (inv_za * triangle.va.x + inv_zb * triangle.vb.x + inv_zc * triangle.vc.x) * z;
-            let y_view = (inv_za * triangle.va.y + inv_zb * triangle.vb.y + inv_zc * triangle.vc.y) * z;
-            let normal = Vec3::new(
-                (inv_za * triangle.na.x + inv_zb * triangle.nb.x + inv_zc * triangle.nc.x) * z,
-                (inv_za * triangle.na.y + inv_zb * triangle.nb.y + inv_zc * triangle.nc.y) * z,
-                (inv_za * triangle.na.z + inv_zb * triangle.nb.z + inv_zc * triangle.nc.z) * z,
-            )
-            .normalized();
-
-            let world = band
-                .eye
-                .add(band.right.scale(x_view))
-                .add(band.up.scale(y_view))
-                .add(band.forward.scale(z));
-
-            let ign = (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
-            let sub = ((x % band.sampling) + band.sampling * (y % band.sampling)) as f32
-                / (band.sampling * band.sampling) as f32;
-            let turn = (ign + sub).fract();
-            let visibility = match occluders {
-                Some(occluders) if band.shadows => {
-                    let rays = band
-                        .light
-                        .shadow_samples
-                        .clamp(1, 8)
-                        .div_ceil(band.sampling as u32);
-                    shadow_visibility(world, normal, occluders, &band.light, rays, turn)
-                }
-                _ => 1.0,
-            };
-            let occlusion = match occluders {
-                Some(occluders) if band.ambient_occlusion > 0 => {
-                    ambient_visibility(world, normal, occluders, band.ambient_occlusion, turn)
-                }
-                _ => 1.0,
-            };
-            let mut material = triangle.material;
-            if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
-                let uv = [0, 1].map(|k| {
-                    (inv_za * triangle.uv[0][k] + inv_zb * triangle.uv[1][k] + inv_zc * triangle.uv[2][k]) * z
-                });
-                let texel = texture.sample(uv, triangle.lod);
-                for (channel, value) in material.color.iter_mut().zip(texel) {
-                    *channel *= value;
-                }
-            }
-            let _ = (band.light_dir, band.neg_light_dir);
-            hdr[slot] = shade_full(
-                world,
-                normal,
-                material,
-                &band.light,
-                band.eye,
-                visibility,
-                occlusion,
-                occluders,
-                band.reflections,
-                band.clouds,
-                point_lights,
-            );
         }
     });
 }

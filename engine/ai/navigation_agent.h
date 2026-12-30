@@ -3,7 +3,7 @@
 #include "ai/navigation.h"
 #include "ecs/world.h"
 #include "jobs/job_system.h"
-#include <map>
+#include <unordered_map>
 
 namespace neon::ai {
 
@@ -49,7 +49,7 @@ private:
     };
     NavigationGridNavigator navigator_;
     NavigationOptions2D options_;
-    std::map<u64, Entry> entries_;
+    std::unordered_map<u64, Entry> entries_;
     std::vector<NavigationEvent2D> events_;
     u64 sequence_ = 0;
 };

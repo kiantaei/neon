@@ -32,7 +32,9 @@ void World::destroy_entity(Entity e) {
     if (!is_alive(e)) return;
 
     const u32 index = e.index();
-    for (auto& entry : stores_) entry.second->remove(index);
+    for (auto& store : stores_) {
+        if (store) store->remove(index);
+    }
 
     alive_[index] = 0;
     --alive_count_;
