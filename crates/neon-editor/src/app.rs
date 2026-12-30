@@ -5,10 +5,16 @@ use neon_core::{
     mesh::{self, PrimitiveKind},
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
+    tools::{self, HotReloadTracker, TriggerGraph},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::PathBuf,
+    sync::Mutex,
+};
 use tauri::State;
 
 struct Workspace {
@@ -26,6 +32,12 @@ struct Workspace {
     studio_rendering: bool,
     scene_cache: Option<RenderCache>,
     preview_cache: Option<RenderCache>,
+    hot_reload: HotReloadTracker,
+    frame_history: VecDeque<f32>,
+    last_scene_ms: f32,
+    last_scene_tris: usize,
+    last_render_scale: f32,
+    dynamic_res_enabled: bool,
 }
 
 impl Drop for Workspace {
@@ -52,6 +64,15 @@ impl Workspace {
             return Err("File outside project".into());
         }
         Ok(canonical)
+    }
+
+    fn record_frame(&mut self, ms: f32) {
+        if ms.is_finite() && ms >= 0.0 {
+            if self.frame_history.len() >= 60 {
+                self.frame_history.pop_front();
+            }
+            self.frame_history.push_back(ms);
+        }
     }
 
     fn start(&mut self, program: PathBuf, args: &[&str]) -> Result<String, String> {
@@ -895,7 +916,7 @@ async fn viewport_render(
     };
 
     // Release the Workspace mutex before rendering so UI/input IPC stays instant.
-    let (payload, scene_cache) = tauri::async_runtime::spawn_blocking(move || {
+    let (payload, scene_cache, render_ms, tris, render_scale) = tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
         let mut frame = if wireframe {
             render::Frame {
@@ -975,7 +996,7 @@ async fn viewport_render(
 
         let mut payload = frame.pixels;
         payload.extend_from_slice(meta.as_bytes());
-        (payload, scene_cache)
+        (payload, scene_cache, render_ms, frame.triangles, settings.render_scale)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -985,6 +1006,10 @@ async fn viewport_render(
         if ws.scene_cache.is_none() {
             ws.scene_cache = Some(scene_cache);
         }
+        ws.last_scene_ms = render_ms;
+        ws.last_scene_tris = tris;
+        ws.last_render_scale = render_scale;
+        ws.record_frame(render_ms);
     }
 
     Ok(tauri::ipc::Response::new(payload))
@@ -1727,6 +1752,10 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
         ws.preview_cache = returned_cache;
     }
     ws.studio.record_render_stats(ms, tris);
+    if !ws.dynamic_res_enabled {
+        ws.studio.auto_scale = 1.0;
+    }
+    ws.record_frame(ms);
     drop(ws);
 
     let mut pixels = Vec::with_capacity(8 + frame.pixels.len() + footer.len());
@@ -1735,6 +1764,204 @@ async fn studio_frame(state: Editor<'_>) -> Result<tauri::ipc::Response, String>
     pixels.extend_from_slice(&frame.pixels);
     pixels.extend_from_slice(footer.as_bytes());
     Ok(tauri::ipc::Response::new(pixels))
+}
+
+#[tauri::command]
+fn hot_reload_poll(state: Editor) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let events = ws.hot_reload.poll(&root);
+    let arr = events
+        .into_iter()
+        .map(|ev| {
+            Json::obj([
+                ("path", Json::from(ev.path.as_str())),
+                ("kind", Json::from(ev.kind.as_str())),
+            ])
+        })
+        .collect();
+    Ok(Json::obj([("events", Json::Array(arr))]).to_compact_string())
+}
+
+#[tauri::command]
+fn profiler_snapshot(state: Editor) -> String {
+    let ws = state.lock().unwrap();
+    let (rss_bytes, total_bytes) = tools::memory_snapshot();
+    let last_ms = if ws.studio.last_render_ms > 0.0 {
+        ws.studio.last_render_ms
+    } else {
+        ws.last_scene_ms
+    };
+    let tris = if ws.studio.last_triangles > 0 {
+        ws.studio.last_triangles
+    } else {
+        ws.last_scene_tris
+    };
+    let mut sorted: Vec<f32> = ws.frame_history.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p95_ms = if sorted.is_empty() {
+        last_ms
+    } else {
+        sorted[((sorted.len() - 1) as f32 * 0.95).round() as usize]
+    };
+    let avg_ms = if ws.frame_history.is_empty() {
+        last_ms
+    } else {
+        ws.frame_history.iter().sum::<f32>() / ws.frame_history.len() as f32
+    };
+    let fps = if avg_ms > 0.001 { 1000.0 / avg_ms } else { 0.0 };
+
+    let mut entities = 0usize;
+    let mut instanced_entities = 0usize;
+    let mut unique_meshes: HashSet<String> = HashSet::new();
+    if let Some(sc) = ws.scene.as_ref() {
+        entities = sc.entities.len();
+        for ent in &sc.entities {
+            let is_inst = ent
+                .extra
+                .iter()
+                .find(|(k, _)| k == "instanced")
+                .and_then(|(_, v)| v.as_bool())
+                .unwrap_or(false);
+            if is_inst {
+                instanced_entities += 1;
+            }
+            let mesh = ent
+                .extra
+                .iter()
+                .find(|(k, _)| k == "mesh")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("cube");
+            unique_meshes.insert(mesh.to_string());
+        }
+    }
+    let draw_calls = if entities == 0 {
+        ws.studio.model.nodes.len()
+    } else {
+        (entities - instanced_entities) + unique_meshes.len()
+    };
+    let history = ws
+        .frame_history
+        .iter()
+        .map(|&v| Json::number(v as f64))
+        .collect();
+    Json::obj([
+        ("last_ms", Json::number(last_ms as f64)),
+        ("avg_ms", Json::number(avg_ms as f64)),
+        ("ema_ms", Json::number(ws.studio.ema_render_ms as f64)),
+        ("p95_ms", Json::number(p95_ms as f64)),
+        ("fps", Json::number(fps as f64)),
+        ("triangles", Json::number(tris as f64)),
+        ("entities", Json::number(entities as f64)),
+        ("instanced_entities", Json::number(instanced_entities as f64)),
+        ("unique_meshes", Json::number(unique_meshes.len() as f64)),
+        ("draw_calls", Json::number(draw_calls as f64)),
+        ("render_scale", Json::number(ws.last_render_scale as f64)),
+        ("auto_scale", Json::number(ws.studio.auto_scale as f64)),
+        ("dynamic_res", Json::Bool(ws.dynamic_res_enabled)),
+        ("rss_mb", Json::number((rss_bytes as f64) / (1024.0 * 1024.0))),
+        ("total_ram_mb", Json::number((total_bytes as f64) / (1024.0 * 1024.0))),
+        ("quality", Json::from(ws.studio.quality.label())),
+        ("history", Json::Array(history)),
+    ])
+    .to_compact_string()
+}
+
+#[tauri::command]
+fn set_dynamic_res(state: Editor, enabled: bool) -> bool {
+    let mut ws = state.lock().unwrap();
+    ws.dynamic_res_enabled = enabled;
+    if !enabled {
+        ws.studio.auto_scale = 1.0;
+    }
+    enabled
+}
+
+#[tauri::command]
+fn prefabs_list() -> String {
+    let items = tools::default_prefabs()
+        .into_iter()
+        .map(|p| p.to_json())
+        .collect();
+    Json::obj([("prefabs", Json::Array(items))]).to_compact_string()
+}
+
+#[tauri::command]
+fn prefab_spawn(
+    state: Editor,
+    scene_text: String,
+    prefab_name: String,
+    count: usize,
+    radius: f32,
+) -> Result<String, String> {
+    let mut sc = Scene::parse(&scene_text)?;
+    let prefab = tools::default_prefabs()
+        .into_iter()
+        .find(|p| p.name == prefab_name)
+        .ok_or_else(|| format!("Unknown prefab: {prefab_name}"))?;
+    let clamped = count.clamp(1, 256);
+    tools::spawn_prefab_into_scene(&mut sc, &prefab, clamped, radius.clamp(2.0, 200.0));
+    let text = format!("{}\n", sc.to_pretty_string());
+    let mut ws = state.lock().unwrap();
+    ws.scene = Some(sc);
+    ws.scene_cache = None;
+    Ok(text)
+}
+
+#[tauri::command]
+fn trigger_graph_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(TriggerGraph::preset(&name).to_json().to_pretty_string());
+    }
+    let ws = state.lock().unwrap();
+    let rel = path.unwrap_or_else(|| "logic/main.triggers.json".into());
+    if let Ok(file) = ws.path(&rel) {
+        let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let graph = TriggerGraph::from_json(&parsed)?;
+        return Ok(graph.to_json().to_pretty_string());
+    }
+    Ok(TriggerGraph::preset("locked_door").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn trigger_graph_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let graph = TriggerGraph::from_json(&parsed)?;
+    let clean = clean_relative_path(&path)?;
+    let ws = state.lock().unwrap();
+    let dest = ws.project.root().join(&clean);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let canonical_parent = dest
+        .parent()
+        .ok_or("Invalid trigger path")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !canonical_parent.starts_with(ws.project.root()) {
+        return Err("Trigger path escapes project folder".into());
+    }
+    let pretty = format!("{}\n", graph.to_json().to_pretty_string());
+    fs::write(&dest, pretty).map_err(|e| e.to_string())?;
+    Ok(clean.to_string_lossy().replace('\\', "/"))
+}
+
+#[tauri::command]
+fn trigger_graph_test(json_text: String, event_kind: String, target: String, flags_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let graph = TriggerGraph::from_json(&parsed)?;
+    let mut flags: HashMap<String, String> = HashMap::new();
+    if !flags_json.trim().is_empty() {
+        if let Ok(Json::Object(entries)) = Json::parse(&flags_json) {
+            for (k, v) in entries {
+                flags.insert(k, v.to_display_string());
+            }
+        }
+    }
+    let log = graph.simulate(&event_kind, &target, &flags);
+    let arr = log.into_iter().map(Json::from).collect();
+    Ok(Json::obj([("log", Json::Array(arr))]).to_compact_string())
 }
 
 pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
@@ -1754,6 +1981,12 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
         studio_rendering: false,
         scene_cache: None,
         preview_cache: None,
+        hot_reload: HotReloadTracker::new(),
+        frame_history: VecDeque::with_capacity(60),
+        last_scene_ms: 0.0,
+        last_scene_tris: 0,
+        last_render_scale: 1.0,
+        dynamic_res_enabled: true,
     };
     tauri::Builder::default()
         .manage(Mutex::new(ws))
@@ -1798,7 +2031,15 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             create_model,
             import_model,
             game_input,
-            studio_frame
+            studio_frame,
+            hot_reload_poll,
+            profiler_snapshot,
+            set_dynamic_res,
+            prefabs_list,
+            prefab_spawn,
+            trigger_graph_load,
+            trigger_graph_save,
+            trigger_graph_test
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())

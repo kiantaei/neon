@@ -617,29 +617,48 @@ const char* FXAA_FS = R"(
 in vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uInvRes;
+uniform float uSharpness;
+uniform int uDoFxaa;
 out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 void main() {
-    vec3 rgbNW = texture(uTex, vUv + vec2(-1.0, -1.0) * uInvRes).rgb;
-    vec3 rgbNE = texture(uTex, vUv + vec2( 1.0, -1.0) * uInvRes).rgb;
-    vec3 rgbSW = texture(uTex, vUv + vec2(-1.0,  1.0) * uInvRes).rgb;
-    vec3 rgbSE = texture(uTex, vUv + vec2( 1.0,  1.0) * uInvRes).rgb;
     vec3 rgbM  = texture(uTex, vUv).rgb;
-    float lNW = luma(rgbNW), lNE = luma(rgbNE), lSW = luma(rgbSW), lSE = luma(rgbSE), lM = luma(rgbM);
-    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
-    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
-    if (lMax - lMin < max(0.0312, lMax * 0.125)) { fragColor = vec4(rgbM, 1.0); return; }
-    vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), ((lNW + lSW) - (lNE + lSE)));
-    float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
-    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uInvRes;
-    vec3 rgbA = 0.5 * (texture(uTex, vUv + dir * (1.0 / 3.0 - 0.5)).rgb +
-                       texture(uTex, vUv + dir * (2.0 / 3.0 - 0.5)).rgb);
-    vec3 rgbB = rgbA * 0.5 + 0.25 * (texture(uTex, vUv + dir * -0.5).rgb +
-                                     texture(uTex, vUv + dir * 0.5).rgb);
-    float lB = luma(rgbB);
-    fragColor = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);
+    vec3 outCol = rgbM;
+    if (uDoFxaa != 0) {
+        vec3 rgbNW = texture(uTex, vUv + vec2(-1.0, -1.0) * uInvRes).rgb;
+        vec3 rgbNE = texture(uTex, vUv + vec2( 1.0, -1.0) * uInvRes).rgb;
+        vec3 rgbSW = texture(uTex, vUv + vec2(-1.0,  1.0) * uInvRes).rgb;
+        vec3 rgbSE = texture(uTex, vUv + vec2( 1.0,  1.0) * uInvRes).rgb;
+        float lNW = luma(rgbNW), lNE = luma(rgbNE), lSW = luma(rgbSW), lSE = luma(rgbSE), lM = luma(rgbM);
+        float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+        float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+        if (lMax - lMin >= max(0.0312, lMax * 0.125)) {
+            vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), ((lNW + lSW) - (lNE + lSE)));
+            float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+            dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uInvRes;
+            vec3 rgbA = 0.5 * (texture(uTex, vUv + dir * (1.0 / 3.0 - 0.5)).rgb +
+                               texture(uTex, vUv + dir * (2.0 / 3.0 - 0.5)).rgb);
+            vec3 rgbB = rgbA * 0.5 + 0.25 * (texture(uTex, vUv + dir * -0.5).rgb +
+                                             texture(uTex, vUv + dir * 0.5).rgb);
+            float lB = luma(rgbB);
+            outCol = (lB < lMin || lB > lMax) ? rgbA : rgbB;
+        }
+    }
+    if (uSharpness > 0.001) {
+        // Lightweight RCAS-inspired 5-tap contrast-adaptive sharpen for upscaled frames.
+        vec3 n = texture(uTex, vUv + vec2(0.0, -uInvRes.y)).rgb;
+        vec3 s = texture(uTex, vUv + vec2(0.0,  uInvRes.y)).rgb;
+        vec3 w = texture(uTex, vUv + vec2(-uInvRes.x, 0.0)).rgb;
+        vec3 e = texture(uTex, vUv + vec2( uInvRes.x, 0.0)).rgb;
+        vec3 minC = min(outCol, min(min(n, s), min(w, e)));
+        vec3 maxC = max(outCol, max(max(n, s), max(w, e)));
+        vec3 blur = (n + s + w + e) * 0.25;
+        vec3 sharp = outCol + (outCol - blur) * (uSharpness * 1.25);
+        outCol = clamp(sharp, minC, maxC);
+    }
+    fragColor = vec4(outCol, 1.0);
 }
 )";
 
@@ -1353,6 +1372,8 @@ void Renderer::cache_uniform_locations() {
     u_comp_.chroma = g_gl.GetUniformLocation(comp_prog_, "uChroma");
     u_fxaa_.tex = g_gl.GetUniformLocation(fxaa_prog_, "uTex");
     u_fxaa_.inv_res = g_gl.GetUniformLocation(fxaa_prog_, "uInvRes");
+    u_fxaa_.sharpness = g_gl.GetUniformLocation(fxaa_prog_, "uSharpness");
+    u_fxaa_.do_fxaa = g_gl.GetUniformLocation(fxaa_prog_, "uDoFxaa");
     u_part_.view_proj = g_gl.GetUniformLocation(part_prog_, "uViewProj");
     u_part_.cam_right = g_gl.GetUniformLocation(part_prog_, "uCamRight");
     u_part_.cam_up = g_gl.GetUniformLocation(part_prog_, "uCamUp");
@@ -2182,16 +2203,20 @@ void Renderer::render(const CameraView& cam, const Environment& env) {
     ::glBindTexture(GL_TEXTURE_2D, 0);
 
     // ---- Pass 6: FXAA to backbuffer (or direct blit when FXAA disabled) ----
-    if (fxaa_enabled_) {
+    const bool upscaling = (render_w_ != width_ || render_h_ != height_);
+    const f32 active_sharpness = upscaling ? upscale_sharpness_ : 0.0f;
+    if (fxaa_enabled_ || (upscaling && active_sharpness > 0.001f)) {
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
         ::glViewport(0, 0, width_, height_);
         g_gl.UseProgram(fxaa_prog_);
         ::glBindTexture(GL_TEXTURE_2D, ldr_.tex);
         g_gl.Uniform1i(u_fxaa_.tex, 0);
         g_gl.Uniform2f(u_fxaa_.inv_res, 1.0f / static_cast<f32>(render_w_), 1.0f / static_cast<f32>(render_h_));
+        g_gl.Uniform1f(u_fxaa_.sharpness, active_sharpness);
+        g_gl.Uniform1i(u_fxaa_.do_fxaa, fxaa_enabled_ ? 1 : 0);
         draw_fullscreen(fxaa_prog_);
     } else {
-        const GLenum blit_filter = (render_w_ != width_ || render_h_ != height_) ? GL_LINEAR : GL_NEAREST;
+        const GLenum blit_filter = upscaling ? GL_LINEAR : GL_NEAREST;
         g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, ldr_.fbo);
         g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         g_gl.BlitFramebuffer(0, 0, render_w_, render_h_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, blit_filter);
@@ -2370,6 +2395,25 @@ bool Renderer::capture_png(const std::string& path, std::string* error) const {
                     &bottom_up[static_cast<usize>(height_ - 1 - y) * row_bytes], row_bytes);
     }
     return render::write_png_file(path, static_cast<u32>(width_), static_cast<u32>(height_), top_down, error);
+}
+
+void Renderer::draw_profiler_overlay(const std::vector<std::string>& lines,
+                                     f32 x, f32 y, f32 scale) {
+    if (lines.empty()) return;
+    f32 max_w = 0.0f;
+    for (const auto& line : lines) {
+        max_w = std::max(max_w, hud_text_width(scale, line));
+    }
+    const f32 pad = 10.0f;
+    const f32 line_h = 10.0f * scale;
+    const f32 box_w = max_w + pad * 2.0f;
+    const f32 box_h = static_cast<f32>(lines.size()) * line_h + pad * 1.6f;
+    hud_quad(x, y, x + box_w, y + box_h, {0.04f, 0.07f, 0.12f, 0.72f});
+    hud_rect(x, y, x + box_w, y + box_h, {0.32f, 0.72f, 0.98f, 0.48f}, 1.0f);
+    for (usize i = 0; i < lines.size(); ++i) {
+        const Color4 col = (i == 0) ? Color4{0.48f, 0.88f, 1.0f, 1.0f} : Color4{0.88f, 0.93f, 0.99f, 0.96f};
+        hud_text(x + pad, y + pad * 0.8f + static_cast<f32>(i) * line_h, scale, lines[i], col, 0, true);
+    }
 }
 
 } // namespace gpu

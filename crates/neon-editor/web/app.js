@@ -1218,6 +1218,8 @@ function switchPane(id) {
   if (id === 'studio' && !playing) run(() => studio('refresh'))()
   if (id !== 'studio' && playing) run(() => studio('pause'))()
   if (id === 'mcp') renderMcpTools()
+  if (id === 'profiler') run(refreshProfiler)()
+  if (id === 'triggers') run(() => loadTriggers())()
   inspector()
   renderF3()
 }
@@ -1551,7 +1553,7 @@ function inspector() {
   if (!info) return
   if (levelMode) { renderLevelInspector(panel); return }
   const heading = document.createElement('h2')
-  heading.textContent = pane === 'studio' ? 'Studio Details' : pane === 'code' ? 'Project Tools' : pane === 'mcp' ? 'MCP Quick Tips' : 'Outliner & Details'
+  heading.textContent = pane === 'studio' ? 'Studio Details' : pane === 'code' ? 'Project Tools' : pane === 'mcp' ? 'MCP Quick Tips' : pane === 'profiler' ? 'Profiler Tips' : pane === 'triggers' ? 'Trigger Logic' : 'Outliner & Details'
   panel.replaceChildren(heading)
 
   if (pane === 'mcp') {
@@ -1562,6 +1564,29 @@ function inspector() {
     p.textContent = `${info.tools.length} built-in tools ready. Select any tool on the left to inspect its JSON schema, load a template, and invoke it live against this project.`
     s.add(p, button('Run doctor', async () => { selectMcpTool('doctor'); await runMcpTool() }, false, 'ins-chip'),
       button('Run project_info', async () => { selectMcpTool('project_info'); await runMcpTool() }, false, 'ins-chip'))
+    panel.append(s)
+    return
+  }
+
+  if (pane === 'profiler') {
+    const s = insSection('Performance Hints', 'prof-hints')
+    const note = document.createElement('div')
+    note.className = 'empty-note'
+    note.style.padding = '2px 0'
+    note.textContent = 'Target 16.6 ms for 60 FPS. Enable Auto Dynamic Res on Radeon 610M / Intel iGPUs so internal render scale drops smoothly during heavy frames while keeping the HUD crisp.'
+    s.add(note, button('Refresh Metrics', refreshProfiler, false, 'ins-chip'))
+    panel.append(s)
+    return
+  }
+
+  if (pane === 'triggers') {
+    const s = insSection('Quick Presets', 'trig-hints')
+    s.add(
+      button('Locked Door', () => loadTriggers('locked_door'), false, 'ins-chip'),
+      button('Coin Pickup', () => loadTriggers('coin_pickup'), false, 'ins-chip'),
+      button('Quest NPC', () => loadTriggers('quest_npc'), false, 'ins-chip'),
+      button('Save logic/main.triggers.json', saveTriggers, false, 'accent-outline'),
+    )
     panel.append(s)
     return
   }
@@ -1744,6 +1769,28 @@ function inspector() {
     selected = i; inspector(); if (pane === 'scene') draw()
   }, i === selected, 'ins-item')))
   panel.append(out)
+
+  const pf = insSection('Prefabs & Instanced Scatter', 'sc-prefabs')
+  for (const item of prefabCatalog) {
+    const row = document.createElement('div')
+    row.className = 'prefab-row'
+    const label = document.createElement('span')
+    label.className = 'prefab-name'
+    label.title = `${item.name} (${item.mesh}${item.instanced ? ', instanced' : ''})`
+    const sw = document.createElement('i')
+    sw.className = 'prefab-swatch'
+    const [r, g, b] = item.color || [0.5, 0.7, 0.9]
+    sw.style.background = `rgb(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)})`
+    label.append(sw, document.createTextNode(item.name.replace(/_/g, ' ')))
+    row.append(
+      label,
+      button('+1', () => spawnPrefab(item.name, 1, 8), false, 'mini-btn'),
+      button('16×', () => spawnPrefab(item.name, 16, 22), false, 'mini-btn'),
+      button('32×', () => spawnPrefab(item.name, 32, 30), false, 'mini-btn'),
+    )
+    pf.add(row)
+  }
+  panel.append(pf)
 
   if (!entities[selected]) return
   const tf = insSection('Transform — ' + entities[selected].name, 'sc-tf')
@@ -2704,6 +2751,8 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '2') { e.preventDefault(); switchPane('scene') }
   else if (mod && k === '3') { e.preventDefault(); switchPane('studio') }
   else if (mod && k === '4') { e.preventDefault(); switchPane('mcp') }
+  else if (mod && k === '5') { e.preventDefault(); switchPane('profiler') }
+  else if (mod && k === '6') { e.preventDefault(); switchPane('triggers') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }
@@ -2744,11 +2793,13 @@ async function boot() {
   $('engine').classList.toggle('offline', !info.cli)
   files()
   renderMcpTools()
+  await loadPrefabs()
   updateWelcome()
   updateBreadcrumbs()
   inspector()
   showProblems()
   setBottomOpen(false, 'problems')
+  startHotReloadLoop()
 
   const initial = info.files.find(p => p === 'src/game.cpp')
     || info.files.find(p => p.endsWith('.scene.json'))
@@ -2757,5 +2808,233 @@ async function boot() {
   if (initial) await open(initial)
   else status('Ready — ' + info.name)
 }
+
+/* Live Hot-Reload, Profiler, Prefabs & Visual Trigger Graph */
+let hotReloadOn = true
+let hotReloadTimer = 0
+let profilerTimer = 0
+let prefabCatalog = []
+let triggerGraphText = ''
+let triggerLoaded = false
+
+async function loadPrefabs() {
+  try {
+    const res = JSON.parse(await invoke('prefabs_list'))
+    prefabCatalog = Array.isArray(res.prefabs) ? res.prefabs : []
+  } catch {
+    prefabCatalog = []
+  }
+}
+
+async function spawnPrefab(name, count, radius) {
+  if (!scene) return
+  const nextText = await invoke('prefab_spawn', {
+    sceneText: scene.text,
+    prefabName: name,
+    count,
+    radius,
+  })
+  scene.text = nextText
+  if (active === scene) {
+    active.text = nextText
+    editor.value = nextText
+    highlight()
+  }
+  try { selected = JSON.parse(scene.text).entities.length - 1 } catch {}
+  tabBar(); files(); inspector()
+  if (pane === 'scene') draw('frame')
+  toast(`Spawned ${count}× ${name}${count > 1 ? ' (instanced scatter)' : ''}`, 'ok')
+}
+
+function startHotReloadLoop() {
+  if (hotReloadTimer) clearInterval(hotReloadTimer)
+  hotReloadTimer = setInterval(async () => {
+    if (!hotReloadOn || !info) return
+    try {
+      const res = JSON.parse(await invoke('hot_reload_poll'))
+      if (!Array.isArray(res.events) || !res.events.length) return
+      const first = res.events[0]
+      if (first.kind === 'scene' && scene && scene.text === scene.original) {
+        const text = await invoke('reload_scene', { path: scene.path })
+        if (text && text !== scene.text) {
+          scene.original = scene.text = text
+          if (active === scene) { editor.value = text; highlight() }
+          tabBar(); inspector()
+          if (pane === 'scene') draw()
+        }
+      } else if (first.kind === 'shader' || first.kind === 'texture' || first.kind === 'material') {
+        if (pane === 'scene' && scene) draw()
+        if (pane === 'studio') await refreshStudioFrame()
+      }
+      toast(`Hot-reloaded ${res.events.length} ${first.kind}${res.events.length > 1 ? 's' : ''}: ${first.path}`, 'ok')
+      status(`Hot-reloaded ${first.path}`)
+    } catch {}
+  }, 900)
+  if (profilerTimer) clearInterval(profilerTimer)
+  profilerTimer = setInterval(() => {
+    if (pane === 'profiler') refreshProfiler().catch(() => {})
+  }, 850)
+}
+
+$('hotReloadBtn')?.addEventListener('click', () => {
+  hotReloadOn = !hotReloadOn
+  $('hotReloadBtn').classList.toggle('active', hotReloadOn)
+  status(hotReloadOn ? 'Live hot-reload active' : 'Live hot-reload paused')
+})
+
+async function refreshProfiler() {
+  const p = JSON.parse(await invoke('profiler_snapshot'))
+  $('profFps').textContent = p.fps > 0 ? p.fps.toFixed(1) : '--'
+  $('profLastMs').textContent = `${p.last_ms.toFixed(1)} ms`
+  $('profP95Ms').textContent = `${p.p95_ms.toFixed(1)} ms`
+  const scalePct = Math.round((p.auto_scale || p.render_scale || 1) * 100)
+  $('profScale').textContent = `${scalePct}%`
+  $('profDraws').textContent = String(p.draw_calls ?? 0)
+  $('profInstanced').textContent = String(p.instanced_entities ?? 0)
+  $('profTris').textContent = String(p.triangles ?? 0)
+  $('profRam').textContent = p.rss_mb > 0 ? `${p.rss_mb.toFixed(0)} MB` : '-- MB'
+  const totalGb = p.total_ram_mb > 0 ? (p.total_ram_mb / 1024).toFixed(1) + ' GB RAM' : 'N/A'
+  $('profRamTotal').textContent = `${p.quality || 'High'} · ${totalGb}`
+
+  const dynBtn = $('profDynResBtn')
+  if (dynBtn) {
+    dynBtn.classList.toggle('active', !!p.dynamic_res)
+    dynBtn.textContent = `Auto Dynamic Res: ${p.dynamic_res ? 'ON' : 'OFF'}`
+  }
+  const emaPct = Math.min(100, (p.ema_ms / 33.3) * 100)
+  $('profBarEma').style.width = `${emaPct.toFixed(1)}%`
+  $('profBarEmaVal').textContent = `${p.ema_ms.toFixed(1)} ms`
+  $('profBarScale').style.width = `${Math.max(10, Math.min(100, scalePct))}%`
+  $('profBarScaleVal').textContent = `${scalePct}%`
+  const ramPct = p.total_ram_mb > 0 ? Math.min(100, (p.rss_mb / p.total_ram_mb) * 100) : 0
+  $('profBarRam').style.width = `${Math.max(2, ramPct).toFixed(1)}%`
+  $('profBarRamVal').textContent = `${ramPct.toFixed(1)}%`
+
+  drawProfilerChart(Array.isArray(p.history) ? p.history : [])
+}
+
+function drawProfilerChart(samples) {
+  const canvas = $('profChart')
+  if (!canvas) return
+  const c = canvas.getContext('2d')
+  const w = canvas.width, h = canvas.height
+  c.clearRect(0, 0, w, h)
+  const maxMs = Math.max(25, ...samples, 20)
+  // 16.6ms 60 FPS target line
+  const y60 = h - (16.6 / maxMs) * (h - 20) - 8
+  c.strokeStyle = 'rgba(52, 211, 153, 0.55)'
+  c.setLineDash([5, 5])
+  c.beginPath(); c.moveTo(0, y60); c.lineTo(w, y60); c.stroke()
+  c.setLineDash([])
+  c.fillStyle = 'rgba(52, 211, 153, 0.85)'
+  c.font = '11px monospace'
+  c.fillText('16.6 ms (60 FPS)', 8, Math.max(14, y60 - 5))
+
+  if (!samples.length) {
+    c.fillStyle = 'rgba(148, 163, 184, 0.7)'
+    c.font = '12px sans-serif'
+    c.fillText('Render a scene or play in Studio to record frame-time samples.', 16, h / 2)
+    return
+  }
+  c.strokeStyle = '#38bdf8'
+  c.lineWidth = 2
+  c.beginPath()
+  samples.forEach((v, i) => {
+    const x = samples.length === 1 ? w / 2 : (i / (samples.length - 1)) * (w - 16) + 8
+    const y = h - (Math.min(v, maxMs) / maxMs) * (h - 20) - 8
+    if (i === 0) c.moveTo(x, y); else c.lineTo(x, y)
+  })
+  c.stroke()
+}
+
+$('profRefreshBtn')?.addEventListener('click', run(refreshProfiler))
+$('profDynResBtn')?.addEventListener('click', run(async () => {
+  const cur = $('profDynResBtn').classList.contains('active')
+  await invoke('set_dynamic_res', { enabled: !cur })
+  await refreshProfiler()
+  toast(`Auto dynamic resolution ${!cur ? 'enabled' : 'disabled'}`, 'ok')
+}))
+
+async function loadTriggers(preset = '') {
+  if (!preset && triggerLoaded) return
+  triggerGraphText = await invoke('trigger_graph_load', {
+    path: 'logic/main.triggers.json',
+    preset: preset || null,
+  })
+  triggerLoaded = true
+  if ($('trigJson')) $('trigJson').value = triggerGraphText
+  if (preset && $('trigPreset')) $('trigPreset').value = preset
+  if (preset === 'coin_pickup') {
+    $('trigEvent').value = 'on_pickup'; $('trigTarget').value = 'coin'
+  } else if (preset === 'quest_npc') {
+    $('trigEvent').value = 'on_interact'; $('trigTarget').value = 'npc_guide'
+  } else if (preset === 'locked_door') {
+    $('trigEvent').value = 'on_interact'; $('trigTarget').value = 'door_01'
+  }
+  renderTriggerGraph(triggerGraphText)
+}
+
+function renderTriggerGraph(text) {
+  const board = $('trigBoard')
+  if (!board) return
+  let doc
+  try { doc = JSON.parse(text) } catch { return }
+  const nodes = Array.isArray(doc.nodes) ? doc.nodes : []
+  const edges = Array.isArray(doc.edges) ? doc.edges : []
+  if ($('trigCount')) $('trigCount').textContent = `${nodes.length} nodes · ${edges.length} edges`
+  board.replaceChildren(...nodes.map(n => {
+    const card = document.createElement('div')
+    const kindCls = n.kind?.startsWith('on_') ? 'event' : n.kind === 'condition' ? 'condition' : 'action'
+    card.className = 'trig-node ' + kindCls
+    const head = document.createElement('div'); head.className = 'trig-node-head'
+    const k = document.createElement('span'); k.className = 'trig-node-kind'; k.textContent = n.kind
+    const id = document.createElement('span'); id.className = 'trig-node-id'; id.textContent = n.id
+    head.append(k, id)
+    const meta = document.createElement('div'); meta.className = 'trig-node-meta'
+    meta.textContent = n.kind === 'condition'
+      ? `${n.target} ${n.op || '=='} ${n.value}`
+      : [n.target, n.value].filter(Boolean).join(' · ') || '—'
+    card.append(head, meta)
+    const out = edges.filter(e => e.from === n.id)
+    if (out.length) {
+      const wrap = document.createElement('div'); wrap.className = 'trig-edges'
+      for (const e of out) {
+        const pill = document.createElement('span')
+        pill.className = 'trig-edge-pill' + (e.branch ? ' ' + e.branch : '')
+        pill.textContent = `${e.branch ? e.branch + ' ' : ''}→ ${e.to}`
+        wrap.append(pill)
+      }
+      card.append(wrap)
+    }
+    return card
+  }))
+}
+
+async function saveTriggers() {
+  const raw = $('trigJson').value
+  const saved = await invoke('trigger_graph_save', { path: 'logic/main.triggers.json', jsonText: raw })
+  triggerGraphText = raw
+  renderTriggerGraph(raw)
+  await refreshProject()
+  toast(`Saved ${saved}`, 'ok')
+}
+
+async function testFireTriggers() {
+  const raw = $('trigJson').value
+  renderTriggerGraph(raw)
+  const flags = { has_key: $('trigFlagKey').checked ? 'true' : 'false' }
+  const res = JSON.parse(await invoke('trigger_graph_test', {
+    jsonText: raw,
+    eventKind: $('trigEvent').value.trim(),
+    target: $('trigTarget').value.trim(),
+    flagsJson: JSON.stringify(flags),
+  }))
+  $('trigLog').textContent = (res.log || []).join('\n')
+}
+
+$('trigLoadBtn')?.addEventListener('click', run(() => loadTriggers($('trigPreset').value)))
+$('trigSaveBtn')?.addEventListener('click', run(saveTriggers))
+$('trigTestBtn')?.addEventListener('click', run(testFireTriggers))
+$('trigJson')?.addEventListener('input', () => renderTriggerGraph($('trigJson').value))
 
 run(boot)()

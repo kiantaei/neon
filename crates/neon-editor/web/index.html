@@ -77,6 +77,10 @@
     </div>
 
     <div class="toolbar-end">
+      <button class="pill hot-reload-pill active" id="hotReloadBtn" title="Toggle live hot-reload polling (shaders, textures, materials, scenes, scripts)">
+        <span class="hr-dot" aria-hidden="true"></span>
+        <span>Live</span>
+      </button>
       <button class="icon-btn" id="toggleSidebar" data-action="toggleSidebar" title="Toggle Content Browser (Ctrl+Shift+E)" aria-label="Toggle sidebar">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
       </button>
@@ -121,6 +125,14 @@
       <button data-pane="mcp" title="MCP AI Tools (Ctrl+4)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a4 4 0 014 4v2h1a3 3 0 013 3v3a3 3 0 01-3 3h-1v2a3 3 0 01-3 3h-2a3 3 0 01-3-3v-2H7a3 3 0 01-3-3v-3a3 3 0 013-3h1V6a4 4 0 014-4z"/><circle cx="9.5" cy="12.5" r="1"/><circle cx="14.5" cy="12.5" r="1"/></svg>
         <span>MCP</span>
+      </button>
+      <button data-pane="profiler" title="Frame-Time &amp; Memory Profiler (Ctrl+5)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 16l4-6 4 4 5-8 5 6"/><path d="M3 20h18"/></svg>
+        <span>Profiler</span>
+      </button>
+      <button data-pane="triggers" title="Visual Trigger Graph &amp; Scripting (Ctrl+6)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="6" height="5" rx="1.2"/><rect x="15" y="4" width="6" height="5" rx="1.2"/><rect x="9" y="15" width="6" height="5" rx="1.2"/><path d="M9 6.5h6M12 9v6"/></svg>
+        <span>Triggers</span>
       </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
@@ -191,6 +203,8 @@
           <button data-pane="scene">Viewport</button>
           <button data-pane="studio">Studio</button>
           <button data-pane="mcp">MCP</button>
+          <button data-pane="profiler">Profiler</button>
+          <button data-pane="triggers">Triggers</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -359,6 +373,88 @@
                 <pre id="output"></pre>
               </div>
               <div id="mcpHistory" class="mcp-history" hidden></div>
+            </div>
+          </div>
+        </article>
+
+        <article id="profiler" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Frame-Time &amp; Memory Profiler</h3>
+                <p>Live viewport timing, instancing savings, dynamic resolution, and RAM usage.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <button id="profDynResBtn" class="ins-chip active" title="Automatically adjust internal resolution to hold smooth FPS">Auto Dynamic Res: ON</button>
+                <button id="profRefreshBtn" class="mini-btn">Refresh</button>
+              </div>
+            </div>
+            <div class="prof-kpi-grid">
+              <div class="glass-card prof-kpi"><span>FPS (avg)</span><strong id="profFps">--</strong></div>
+              <div class="glass-card prof-kpi"><span>Last Frame</span><strong id="profLastMs">-- ms</strong></div>
+              <div class="glass-card prof-kpi"><span>P95 Frame</span><strong id="profP95Ms">-- ms</strong></div>
+              <div class="glass-card prof-kpi"><span>Render Scale</span><strong id="profScale">100%</strong></div>
+              <div class="glass-card prof-kpi"><span>Draw Calls</span><strong id="profDraws">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Instanced</span><strong id="profInstanced">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Triangles</span><strong id="profTris">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Process RAM</span><strong id="profRam">-- MB</strong></div>
+            </div>
+            <div class="glass-card prof-chart-card">
+              <div class="prof-chart-head">
+                <span>Frame Time History (last 60 frames · 16.6 ms = 60 FPS budget)</span>
+                <span id="profRamTotal" class="count-badge">--</span>
+              </div>
+              <canvas id="profChart" width="760" height="170"></canvas>
+            </div>
+            <div class="glass-card prof-detail-card">
+              <div class="prof-bar-row"><span>Frame EMA</span><div class="prof-bar"><i id="profBarEma"></i></div><em id="profBarEmaVal">-- ms</em></div>
+              <div class="prof-bar-row"><span>Auto Scale</span><div class="prof-bar accent"><i id="profBarScale"></i></div><em id="profBarScaleVal">100%</em></div>
+              <div class="prof-bar-row"><span>RAM Share</span><div class="prof-bar warn"><i id="profBarRam"></i></div><em id="profBarRamVal">--%</em></div>
+            </div>
+          </div>
+        </article>
+
+        <article id="triggers" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Visual Trigger Graph &amp; Rules</h3>
+                <p>Author doors, pickups, quests, and NPC logic as <code>neon.triggers.v1</code> JSON without recompiling C++.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <select id="trigPreset" aria-label="Trigger graph preset">
+                  <option value="locked_door">Preset: Locked Door</option>
+                  <option value="coin_pickup">Preset: Coin Pickup</option>
+                  <option value="quest_npc">Preset: Quest NPC</option>
+                </select>
+                <button id="trigLoadBtn" class="mini-btn">Load Preset</button>
+                <button id="trigSaveBtn" class="primary">Save .triggers.json</button>
+              </div>
+            </div>
+            <div class="trig-grid">
+              <div class="glass-card trig-board-wrap">
+                <div class="prof-chart-head">
+                  <span>Trigger Flow</span>
+                  <span id="trigCount" class="count-badge">0 nodes</span>
+                </div>
+                <div id="trigBoard" class="trig-board"></div>
+              </div>
+              <div class="trig-side">
+                <div class="glass-card">
+                  <div class="prof-chart-head"><span>Test Fire Simulator</span></div>
+                  <div class="trig-form">
+                    <label><span>Event</span><input id="trigEvent" value="on_interact"></label>
+                    <label><span>Target</span><input id="trigTarget" value="door_01"></label>
+                    <label class="trig-check"><input type="checkbox" id="trigFlagKey"><span>Flag: has_key = true</span></label>
+                    <button id="trigTestBtn" class="ins-chip active">▶ Test Fire</button>
+                  </div>
+                  <pre id="trigLog" class="trig-log">Click Test Fire to trace matching nodes and branches.</pre>
+                </div>
+                <div class="glass-card">
+                  <div class="prof-chart-head"><span>Graph JSON (<code>logic/main.triggers.json</code>)</span></div>
+                  <textarea id="trigJson" spellcheck="false" class="trig-json"></textarea>
+                </div>
+              </div>
             </div>
           </div>
         </article>

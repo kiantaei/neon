@@ -26,6 +26,7 @@ pub mod render;
 pub mod scene;
 pub mod theme;
 pub mod texture;
+pub mod tools;
 pub mod viewport;
 pub mod zip;
 

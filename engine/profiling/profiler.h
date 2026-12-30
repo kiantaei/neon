@@ -82,5 +82,60 @@ private:
 
 ProcessSnapshot capture_process_snapshot();
 
+// Compact per-frame telemetry for the in-game overlay and IDE profiler panel.
+struct FrameSample {
+    f32 total_ms = 0.0f;
+    f32 physics_ms = 0.0f;
+    f32 ai_ms = 0.0f;
+    f32 audio_ms = 0.0f;
+    f32 render_ms = 0.0f;
+    f32 script_ms = 0.0f;
+    u32 draw_calls = 0;
+    u32 instanced_draws = 0;
+    u32 triangles = 0;
+    f32 render_scale = 1.0f;
+    u64 process_memory_bytes = 0;
+    u64 total_memory_bytes = 0;
+};
+
+struct FrameBudgetSummary {
+    usize sample_count = 0;
+    f32 fps = 0.0f;
+    f32 avg_total_ms = 0.0f;
+    f32 p95_total_ms = 0.0f;
+    f32 p99_total_ms = 0.0f;
+    f32 avg_physics_ms = 0.0f;
+    f32 avg_ai_ms = 0.0f;
+    f32 avg_audio_ms = 0.0f;
+    f32 avg_render_ms = 0.0f;
+    f32 avg_script_ms = 0.0f;
+    u32 last_draw_calls = 0;
+    u32 last_instanced_draws = 0;
+    u32 last_triangles = 0;
+    f32 last_render_scale = 1.0f;
+    u64 process_memory_bytes = 0;
+    u64 total_memory_bytes = 0;
+    bool over_60fps_budget = false;
+};
+
+class FrameProfiler {
+public:
+    static constexpr usize kCapacity = 120;
+
+    void push(const FrameSample& sample);
+    void clear();
+    usize size() const { return count_; }
+    const FrameSample& latest() const { return last_; }
+    FrameBudgetSummary summarize() const;
+    std::vector<std::string> format_overlay_lines() const;
+    std::string to_json() const;
+
+private:
+    FrameSample ring_[kCapacity]{};
+    usize write_ = 0;
+    usize count_ = 0;
+    FrameSample last_{};
+};
+
 } // namespace profiling
 } // namespace neon

@@ -157,5 +157,110 @@ ProcessSnapshot capture_process_snapshot() {
     return result;
 }
 
+void FrameProfiler::push(const FrameSample& sample) {
+    ring_[write_] = sample;
+    last_ = sample;
+    write_ = (write_ + 1) % kCapacity;
+    if (count_ < kCapacity) ++count_;
+}
+
+void FrameProfiler::clear() {
+    write_ = 0;
+    count_ = 0;
+    last_ = {};
+}
+
+FrameBudgetSummary FrameProfiler::summarize() const {
+    FrameBudgetSummary s;
+    s.sample_count = count_;
+    if (count_ == 0) return s;
+
+    std::vector<f32> totals;
+    totals.reserve(count_);
+    double sum_tot = 0, sum_phy = 0, sum_ai = 0, sum_aud = 0, sum_ren = 0, sum_scr = 0;
+    for (usize i = 0; i < count_; ++i) {
+        const FrameSample& f = ring_[i];
+        totals.push_back(f.total_ms);
+        sum_tot += f.total_ms;
+        sum_phy += f.physics_ms;
+        sum_ai += f.ai_ms;
+        sum_aud += f.audio_ms;
+        sum_ren += f.render_ms;
+        sum_scr += f.script_ms;
+    }
+    std::sort(totals.begin(), totals.end());
+    const double inv = 1.0 / static_cast<double>(count_);
+    s.avg_total_ms = static_cast<f32>(sum_tot * inv);
+    s.avg_physics_ms = static_cast<f32>(sum_phy * inv);
+    s.avg_ai_ms = static_cast<f32>(sum_ai * inv);
+    s.avg_audio_ms = static_cast<f32>(sum_aud * inv);
+    s.avg_render_ms = static_cast<f32>(sum_ren * inv);
+    s.avg_script_ms = static_cast<f32>(sum_scr * inv);
+    const usize p95_idx = std::min(count_ - 1, static_cast<usize>((count_ * 95) / 100));
+    const usize p99_idx = std::min(count_ - 1, static_cast<usize>((count_ * 99) / 100));
+    s.p95_total_ms = totals[p95_idx];
+    s.p99_total_ms = totals[p99_idx];
+    s.fps = s.avg_total_ms > 1e-4f ? (1000.0f / s.avg_total_ms) : 0.0f;
+    s.last_draw_calls = last_.draw_calls;
+    s.last_instanced_draws = last_.instanced_draws;
+    s.last_triangles = last_.triangles;
+    s.last_render_scale = last_.render_scale;
+    s.process_memory_bytes = last_.process_memory_bytes;
+    s.total_memory_bytes = last_.total_memory_bytes;
+    s.over_60fps_budget = s.p95_total_ms > 16.67f;
+    return s;
+}
+
+std::vector<std::string> FrameProfiler::format_overlay_lines() const {
+    const FrameBudgetSummary s = summarize();
+    std::vector<std::string> lines;
+    if (s.sample_count == 0) {
+        lines.push_back("PROFILER: NO SAMPLES");
+        return lines;
+    }
+    std::ostringstream l0, l1, l2, l3;
+    l0 << std::fixed << std::setprecision(1)
+       << "FPS " << s.fps << "  AVG " << s.avg_total_ms << "MS  P95 " << s.p95_total_ms << "MS";
+    l1 << std::fixed << std::setprecision(2)
+       << "PHY " << s.avg_physics_ms << "  AI " << s.avg_ai_ms
+       << "  AUD " << s.avg_audio_ms << "  REN " << s.avg_render_ms
+       << "  SCR " << s.avg_script_ms;
+    l2 << "DRAWS " << s.last_draw_calls << "  INST " << s.last_instanced_draws
+       << "  TRIS " << s.last_triangles
+       << "  SCALE " << static_cast<int>(s.last_render_scale * 100.0f + 0.5f) << "%";
+    const double proc_mb = static_cast<double>(s.process_memory_bytes) / (1024.0 * 1024.0);
+    const double tot_gb = static_cast<double>(s.total_memory_bytes) / (1024.0 * 1024.0 * 1024.0);
+    l3 << std::fixed << std::setprecision(1) << "RAM " << proc_mb << " MB";
+    if (tot_gb > 0.01) l3 << " / " << tot_gb << " GB";
+    lines.push_back(l0.str());
+    lines.push_back(l1.str());
+    lines.push_back(l2.str());
+    lines.push_back(l3.str());
+    return lines;
+}
+
+std::string FrameProfiler::to_json() const {
+    const FrameBudgetSummary s = summarize();
+    json::Value root(json::Type::Object);
+    root["sample_count"] = unsigned_number(s.sample_count);
+    root["fps"] = json::Value(static_cast<double>(s.fps));
+    root["avg_total_ms"] = json::Value(static_cast<double>(s.avg_total_ms));
+    root["p95_total_ms"] = json::Value(static_cast<double>(s.p95_total_ms));
+    root["p99_total_ms"] = json::Value(static_cast<double>(s.p99_total_ms));
+    root["physics_ms"] = json::Value(static_cast<double>(s.avg_physics_ms));
+    root["ai_ms"] = json::Value(static_cast<double>(s.avg_ai_ms));
+    root["audio_ms"] = json::Value(static_cast<double>(s.avg_audio_ms));
+    root["render_ms"] = json::Value(static_cast<double>(s.avg_render_ms));
+    root["script_ms"] = json::Value(static_cast<double>(s.avg_script_ms));
+    root["draw_calls"] = unsigned_number(s.last_draw_calls);
+    root["instanced_draws"] = unsigned_number(s.last_instanced_draws);
+    root["triangles"] = unsigned_number(s.last_triangles);
+    root["render_scale"] = json::Value(static_cast<double>(s.last_render_scale));
+    root["process_memory_bytes"] = unsigned_number(s.process_memory_bytes);
+    root["total_memory_bytes"] = unsigned_number(s.total_memory_bytes);
+    root["over_60fps_budget"] = json::Value(s.over_60fps_budget);
+    return json::stringify(root, 2);
+}
+
 } // namespace profiling
 } // namespace neon

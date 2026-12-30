@@ -10,6 +10,7 @@
 // =============================================================================
 #pragma once
 
+#include "ecs/skeletal_animation.h"
 #include "render/render_types.h"
 
 #include <string>
@@ -40,6 +41,8 @@ struct GlbMesh {
 
 struct GlbDocument {
     std::vector<GlbMesh> meshes;
+    std::vector<ecs::Skeleton> skeletons;
+    std::vector<ecs::AnimationClip> animations;
     u32 vertex_count = 0;
     u32 triangle_count = 0;
     u32 mesh_count = 0;

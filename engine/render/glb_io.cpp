@@ -259,6 +259,7 @@ public:
 
         parse_materials();
         load_material_textures();
+        parse_skins_and_animations();
         std::vector<int> roots = scene_roots();
         for (int n : roots) visit_node(n, math::Mat4::identity(), 0, std::unordered_set<int>{});
         out_.mesh_count = static_cast<u32>(out_.meshes.size());
@@ -436,6 +437,138 @@ private:
             }
         }
         return roots;
+    }
+
+    void parse_skins_and_animations() {
+        const auto& nodes = root_["nodes"];
+        const auto& skins = root_["skins"];
+        std::unordered_map<int, int> node_to_joint;
+        if (skins.is_array() && nodes.is_array()) {
+            for (usize si = 0; si < skins.size(); ++si) {
+                const auto& skin = skins[si];
+                if (!skin.is_object()) continue;
+                const auto& joints_arr = skin["joints"];
+                if (!joints_arr.is_array() || joints_arr.empty()) continue;
+
+                ecs::Skeleton skel;
+                skel.name = skin["name"].as_string("skin_" + std::to_string(si));
+                const usize jc = joints_arr.size();
+                skel.joints.resize(jc);
+                std::unordered_map<int, int> local_map;
+                for (usize j = 0; j < jc; ++j) {
+                    const int ni = joints_arr[j].as_int(-1);
+                    if (ni < 0 || static_cast<usize>(ni) >= nodes.size()) continue;
+                    local_map[ni] = static_cast<int>(j);
+                    node_to_joint[ni] = static_cast<int>(j);
+                    const auto& node = nodes[static_cast<usize>(ni)];
+                    ecs::Joint& out_j = skel.joints[j];
+                    out_j.name = node["name"].as_string("joint_" + std::to_string(j));
+                    const auto t = vec_from_json(node["translation"], {0, 0, 0});
+                    const auto r = vec_from_json(node["rotation"], {0, 0, 0, 1});
+                    const auto s = vec_from_json(node["scale"], {1, 1, 1});
+                    out_j.bind_local.translation = {t[0], t[1], t[2]};
+                    out_j.bind_local.rotation = math::Quat(r[0], r[1], r[2], r[3]);
+                    out_j.bind_local.scale = {s[0], s[1], s[2]};
+                }
+                for (const auto& kv : local_map) {
+                    const auto& node = nodes[static_cast<usize>(kv.first)];
+                    const auto& ch = node["children"];
+                    if (!ch.is_array()) continue;
+                    for (usize ci = 0; ci < ch.size(); ++ci) {
+                        const auto it = local_map.find(ch[ci].as_int(-1));
+                        if (it != local_map.end()) {
+                            skel.joints[static_cast<usize>(it->second)].parent_index = kv.second;
+                        }
+                    }
+                }
+                const int ibm_acc = skin["inverseBindMatrices"].as_int(-1);
+                if (ibm_acc >= 0) {
+                    const auto& accessors = root_["accessors"];
+                    if (accessors.is_array() && static_cast<usize>(ibm_acc) < accessors.size()) {
+                        const auto& acc = accessors[static_cast<usize>(ibm_acc)];
+                        const int bv_idx = acc["bufferView"].as_int(-1);
+                        const u64 acc_off = static_cast<u64>(acc["byteOffset"].as_number(0));
+                        const u32 count = static_cast<u32>(acc["count"].as_number(0));
+                        if (bv_idx >= 0 && static_cast<usize>(bv_idx) < buffer_views_.size() &&
+                            acc["type"].as_string() == "MAT4" && acc["componentType"].as_int(0) == 5126) {
+                            const BufferView& bv = buffer_views_[static_cast<usize>(bv_idx)];
+                            const auto& buf = buffers_[bv.buffer];
+                            const usize lim = std::min<usize>(jc, count);
+                            for (usize j = 0; j < lim; ++j) {
+                                const u64 off = bv.offset + acc_off + j * 64ULL;
+                                if (off + 64ULL <= buf.size()) {
+                                    std::memcpy(skel.joints[j].inverse_bind.m, buf.data() + off, 64);
+                                }
+                            }
+                        }
+                    }
+                }
+                out_.skeletons.push_back(std::move(skel));
+            }
+        }
+
+        const auto& anims = root_["animations"];
+        if (!anims.is_array()) return;
+        for (usize ai = 0; ai < anims.size(); ++ai) {
+            const auto& anim = anims[ai];
+            if (!anim.is_object()) continue;
+            const auto& samplers = anim["samplers"];
+            const auto& channels = anim["channels"];
+            if (!samplers.is_array() || !channels.is_array()) continue;
+
+            ecs::AnimationClip clip;
+            clip.name = anim["name"].as_string("clip_" + std::to_string(ai));
+            clip.looping = true;
+            std::unordered_map<int, usize> ch_index_by_joint;
+
+            for (usize ci = 0; ci < channels.size(); ++ci) {
+                const auto& ch = channels[ci];
+                const int si = ch["sampler"].as_int(-1);
+                const auto& target = ch["target"];
+                if (si < 0 || static_cast<usize>(si) >= samplers.size() || !target.is_object()) continue;
+                const int node_idx = target["node"].as_int(-1);
+                const std::string path = target["path"].as_string();
+                const auto jit = node_to_joint.find(node_idx);
+                if (jit == node_to_joint.end()) continue;
+                const int joint_idx = jit->second;
+
+                const auto& samp = samplers[static_cast<usize>(si)];
+                std::vector<std::array<f32, 4>> times, vals;
+                u32 tc = 0, vc = 0;
+                read_accessor(samp["input"].as_int(-1), 1, times, tc);
+                const u32 comps = (path == "rotation") ? 4u : 3u;
+                if (path != "translation" && path != "rotation" && path != "scale") continue;
+                read_accessor(samp["output"].as_int(-1), comps, vals, vc);
+                const u32 n = std::min(tc, vc);
+                if (n == 0) continue;
+
+                usize idx = 0;
+                auto it = ch_index_by_joint.find(joint_idx);
+                if (it == ch_index_by_joint.end()) {
+                    idx = clip.channels.size();
+                    ch_index_by_joint[joint_idx] = idx;
+                    ecs::AnimationChannel ac;
+                    ac.joint_index = joint_idx;
+                    clip.channels.push_back(std::move(ac));
+                } else {
+                    idx = it->second;
+                }
+
+                ecs::AnimationChannel& dst = clip.channels[idx];
+                for (u32 k = 0; k < n; ++k) {
+                    const f32 t = times[k][0];
+                    clip.duration = std::max(clip.duration, t);
+                    if (path == "translation") {
+                        dst.translations.push_back({t, {vals[k][0], vals[k][1], vals[k][2]}});
+                    } else if (path == "rotation") {
+                        dst.rotations.push_back({t, math::Quat(vals[k][0], vals[k][1], vals[k][2], vals[k][3])});
+                    } else {
+                        dst.scales.push_back({t, {vals[k][0], vals[k][1], vals[k][2]}});
+                    }
+                }
+            }
+            if (!clip.channels.empty()) out_.animations.push_back(std::move(clip));
+        }
     }
 
     math::Mat4 node_transform(const json::Value& node) const {

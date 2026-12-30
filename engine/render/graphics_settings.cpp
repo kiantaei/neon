@@ -133,6 +133,10 @@ GraphicsSettings GraphicsSettings::for_preset(GraphicsQualityPreset p) {
             s.resolution_x = 1280;
             s.resolution_y = 720;
             s.render_scale = 0.75f;
+            s.dynamic_resolution = true;
+            s.min_render_scale = 0.55f;
+            s.target_fps = 60.0f;
+            s.upscale_sharpness = 0.40f;
             s.vsync = false;
             s.fullscreen = false;
 
@@ -398,6 +402,10 @@ std::string GraphicsSettings::to_json(bool pretty) const {
     field("resolution_x", std::to_string(resolution_x));
     field("resolution_y", std::to_string(resolution_y));
     field("render_scale", num(render_scale));
+    field("dynamic_resolution", dynamic_resolution ? "true" : "false");
+    field("min_render_scale", num(min_render_scale));
+    field("target_fps", num(target_fps));
+    field("upscale_sharpness", num(upscale_sharpness));
     field("vsync", vsync ? "true" : "false");
     field("fullscreen", fullscreen ? "true" : "false");
     field("visual_effects", q(visual_effects));
@@ -457,6 +465,10 @@ std::vector<std::string> compare_graphics_settings(const GraphicsSettings& a, co
     check_int("resolution_x", a.resolution_x, b.resolution_x);
     check_int("resolution_y", a.resolution_y, b.resolution_y);
     check_f32("render_scale", a.render_scale, b.render_scale);
+    check_bool("dynamic_resolution", a.dynamic_resolution, b.dynamic_resolution);
+    check_f32("min_render_scale", a.min_render_scale, b.min_render_scale);
+    check_f32("target_fps", a.target_fps, b.target_fps);
+    check_f32("upscale_sharpness", a.upscale_sharpness, b.upscale_sharpness);
     check_bool("vsync", a.vsync, b.vsync);
     check_bool("fullscreen", a.fullscreen, b.fullscreen);
     check_str("visual_effects", a.visual_effects, b.visual_effects);

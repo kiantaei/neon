@@ -75,6 +75,10 @@ struct GraphicsSettings {
     int resolution_x = 1920;
     int resolution_y = 1080;
     f32 render_scale = 1.0f;    // internal render target scale relative to client resolution
+    bool dynamic_resolution = false;
+    f32 min_render_scale = 0.55f;
+    f32 target_fps = 60.0f;
+    f32 upscale_sharpness = 0.35f;
     bool vsync = true;
     bool fullscreen = false;
 

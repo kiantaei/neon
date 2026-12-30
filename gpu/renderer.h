@@ -164,6 +164,20 @@ public:
     // Frame queue.
     void begin_frame() { items_.clear(); particles_.clear(); lights_.clear(); }
     void draw(const DrawItem& item) { if (item.mesh && item.mesh->vao) items_.push_back(item); }
+    void submit_instances(const GpuMesh* mesh, const math::Mat4* transforms, usize count,
+                          const math::Vec3& tint = {1.0f, 1.0f, 1.0f}, f32 alpha = 1.0f, u32 flags = 0) {
+        if (!mesh || !mesh->vao || !transforms || count == 0) return;
+        items_.reserve(items_.size() + count);
+        for (usize i = 0; i < count; ++i) {
+            DrawItem item;
+            item.mesh = mesh;
+            item.matrix = transforms[i];
+            item.tint = tint;
+            item.alpha = alpha;
+            item.flags = flags;
+            items_.push_back(item);
+        }
+    }
     void add_particle(const ParticleDraw& p) { particles_.push_back(p); }
     void add_particles(const particles::ParticleSystem& system) {
         if (!particles_enabled_) return;
@@ -192,6 +206,9 @@ public:
                   int align = 0, bool outline = true, f32 outline_width = 0);
     void hud_text(const ecs::TextRenderer& text, const ecs::Localization& translations);
     f32 hud_text_width(f32 scale, const std::string& text) const { return text.size() * 6.0f * scale; }
+    // Crisp native-resolution profiler overlay box (call after render(), before hud_flush()).
+    void draw_profiler_overlay(const std::vector<std::string>& lines,
+                               f32 x = 14.0f, f32 y = 14.0f, f32 scale = 1.6f);
     void hud_flush();
 
     bool capture_png(const std::string& path, std::string* error) const;
@@ -252,6 +269,8 @@ public:
     bool sky_clouds_enabled() const { return sky_clouds_; }
     void set_render_scale(f32 scale);
     f32 render_scale() const { return render_scale_; }
+    void set_upscale_sharpness(f32 s) { upscale_sharpness_ = std::max(0.0f, std::min(1.0f, s)); }
+    f32 upscale_sharpness() const { return upscale_sharpness_; }
     int render_width() const { return render_w_; }
     int render_height() const { return render_h_; }
 
@@ -272,6 +291,7 @@ private:
     bool normal_maps_enabled_ = true;
     bool emissive_maps_enabled_ = true;
     bool fxaa_enabled_ = true;
+    f32 upscale_sharpness_ = 0.35f;
     bool bloom_enabled_ = true;
     f32 bloom_threshold_ = 1.05f;
     int bloom_mips_ = 3;
@@ -317,7 +337,7 @@ private:
         int hdr = -1, bloom0 = -1, bloom1 = -1, bloom2 = -1;
         int exposure = -1, bloom_strength = -1, bloom_mips = -1, vignette = -1, chroma = -1;
     } u_comp_{};
-    struct { int tex = -1, inv_res = -1; } u_fxaa_{};
+    struct { int tex = -1, inv_res = -1, sharpness = -1, do_fxaa = -1; } u_fxaa_{};
     struct { int view_proj = -1, cam_right = -1, cam_up = -1; } u_part_{};
     struct { int view_proj = -1, cam_pos = -1, time = -1; } u_cone_{};
     struct { int screen_size = -1; } u_hud_{};
