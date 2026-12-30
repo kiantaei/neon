@@ -23,7 +23,7 @@ use std::time::Instant;
 use neon_core::game::{self, Block, BlockKind, GameConfig, Pickup, Runtime};
 use neon_core::mesh;
 use neon_core::model::ModelDocument;
-use neon_core::render::{self, AtmospherePreset, Frame, Instance, Light, Material, QualityPreset, Scene, Settings};
+use neon_core::render::{self, AtmospherePreset, Frame, Instance, Light, Material, PointLight, QualityPreset, Scene, Settings, SurfacePattern};
 use neon_core::viewport::{Camera, Vec3};
 
 /// The scene the showcase image is made of.
@@ -56,29 +56,48 @@ pub fn showcase_scene() -> Scene {
     let cylinder = scene.add_mesh(mesh::cylinder(0.42, 1.6, 32));
     let plinth = scene.add_mesh(mesh::box_mesh());
 
-    // Floor: dark, faintly glossy, so the spheres sit in a pool of light.
+    // Floor: wet architectural showroom grid tiles catching colored neon reflections.
     scene.add_instance(
         Instance::new(floor, Vec3::new(0.0, 0.0, 0.0))
-            .with_material(Material::new([0.075, 0.085, 0.105]).with_roughness(0.28)),
+            .with_material(
+                Material::new([0.075, 0.085, 0.105])
+                    .with_roughness(0.24)
+                    .with_clearcoat(0.65)
+                    .with_pattern(SurfacePattern::GridTile),
+            ),
     );
 
-    // Back wall: a dark canvas for the neon backdrop.
+    // Back wall: dark brushed architectural metal backdrop.
     scene.add_instance(
         Instance::new(plinth, Vec3::new(0.0, 6.0, -9.0))
             .with_scale(Vec3::new(64.0, 26.0, 0.4))
-            .with_material(Material::new([0.035, 0.040, 0.055]).with_roughness(0.8)),
+            .with_material(
+                Material::new([0.035, 0.040, 0.055])
+                    .with_roughness(0.72)
+                    .with_pattern(SurfacePattern::BrushedMetal),
+            ),
     );
 
-    // Stepped stage: a wide lower slab and a narrower upper one.
+    // Stepped stage: Carrara marble lower slab and carbon-weave upper deck.
     scene.add_instance(
         Instance::new(plinth, Vec3::new(0.0, 0.14, -0.4))
             .with_scale(Vec3::new(9.4, 0.28, 5.6))
-            .with_material(Material::new([0.17, 0.18, 0.21]).with_roughness(0.42)),
+            .with_material(
+                Material::new([0.19, 0.20, 0.23])
+                    .with_roughness(0.32)
+                    .with_clearcoat(0.45)
+                    .with_pattern(SurfacePattern::Marble),
+            ),
     );
     scene.add_instance(
         Instance::new(plinth, Vec3::new(0.0, 0.42, -2.8))
             .with_scale(Vec3::new(7.6, 0.28, 2.6))
-            .with_material(Material::new([0.13, 0.14, 0.17]).with_roughness(0.38)),
+            .with_material(
+                Material::new([0.13, 0.14, 0.17])
+                    .with_roughness(0.34)
+                    .with_clearcoat(0.55)
+                    .with_pattern(SurfacePattern::BrushedMetal),
+            ),
     );
 
     // Two vertical neon tubes on the wall, and a thin strip along the stage edge.
@@ -88,6 +107,7 @@ pub fn showcase_scene() -> Scene {
                 .with_scale(Vec3::new(0.12, 4.2, 0.12))
                 .with_material(Material::new(color).with_roughness(0.25).with_emissive(16.0)),
         );
+        scene.add_point_light(PointLight::new(Vec3::new(x, 2.4, -7.2), color, 11.0, 16.0));
     }
     scene.add_instance(
         Instance::new(cube, Vec3::new(0.0, 0.28, 2.34))
@@ -98,8 +118,9 @@ pub fn showcase_scene() -> Scene {
                     .with_emissive(6.5),
             ),
     );
+    scene.add_point_light(PointLight::new(Vec3::new(0.0, 0.55, 2.9), [0.25, 0.86, 1.0], 4.8, 10.5));
 
-    // A roughness ladder of painted spheres: the highlight narrows to a point.
+    // A roughness ladder of clearcoated automotive-paint spheres.
     let palette = [
         [0.86, 0.16, 0.14],
         [0.94, 0.42, 0.12],
@@ -111,7 +132,11 @@ pub fn showcase_scene() -> Scene {
         let roughness = 0.08 + index as f32 * 0.16;
         scene.add_instance(
             Instance::new(sphere, Vec3::new(-3.4 + index as f32 * 1.45, 0.88, 0.7))
-                .with_material(Material::new(*color).with_roughness(roughness)),
+                .with_material(
+                    Material::new(*color)
+                        .with_roughness(roughness)
+                        .with_clearcoat(if index < 3 { 0.85 } else { 0.25 }),
+                ),
         );
     }
 
@@ -148,7 +173,7 @@ pub fn showcase_scene() -> Scene {
             ),
     );
 
-    // Floating glow orbs: emissive HDR, so they bloom into the haze.
+    // Floating glow orbs: emissive HDR + real point lights casting pools on stage.
     for (index, (x, y, z)) in [
         (-2.4, 2.5, -0.6),
         (0.6, 2.9, -1.4),
@@ -162,6 +187,7 @@ pub fn showcase_scene() -> Scene {
             Instance::new(small_sphere, Vec3::new(*x, *y, *z))
                 .with_material(Material::new(color).with_roughness(0.2).with_emissive(12.0)),
         );
+        scene.add_point_light(PointLight::new(Vec3::new(*x, *y, *z), color, 5.5, 11.5));
     }
 
     scene

@@ -7,9 +7,13 @@ This guide describes how to build, preview, debug, and export a complete playabl
 Both the **Scene Viewport** and the **Studio Modeler / Play Viewport** render frames directly through `neon-core::render` on the Rust side and blit the resulting RGBA8 framebuffer into the IDE canvas:
 
 - **BVH-accelerated ray-traced soft shadows and glossy reflections** (`neon-core::raytrace`)
-- **Metallic/roughness PBR shading** (GGX distribution, Smith-Schlick geometry, Schlick Fresnel)
-- **Procedural atmospheric sky** with Mie sun corona, sun disk, and layered fBM clouds (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
-- **Linear HDR bloom**, **ACES filmic tonemapping**, contrast/saturation grading, vignette, and **FXAA**
+- **Real-time colored local point lights** (inverse-square smooth falloff with GGX specular highlights from orbs, neon bars, portals, pads, and spark bursts)
+- **Metallic/roughness PBR shading** (GGX distribution, Smith-Schlick geometry, Schlick Fresnel) plus **dielectric clearcoat** lacquer
+- **Procedural world-space surface patterns** (`Solid`, `Sci-Fi Grid`, `Brushed Metal`, `Wet Asphalt` with rain puddles, `Carbon Fiber`, `Carrara Marble`) with analytic micro-normal detail and zero texture memory cost
+- **One-click Studio Material Preset Library** (*Wet Asphalt*, *Obsidian Glass*, *Brushed Ti*, *24K Gold*, *Carbon Fiber*, *Marble*, *Sci-Fi Grid*, *Ruby Coat*)
+- **Persistent work-stealing thread pool + cached object-space BVHs + adaptive resolution scaling** for smooth, stable frame pacing even on integrated laptops
+- **Procedural atmospheric sky** with Mie sun corona, volumetric sun-shaft fog glow, sun disk, and layered fBM clouds (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
+- **Linear HDR bloom**, **ACES filmic tonemapping**, anti-banding IGN film dither, contrast/saturation grading, vignette, and **FXAA**
 - **Interleaved Gradient Noise** rotation for smooth soft shadow penumbrae
 - **Scalable quality presets** (`Low`, `Medium`, `High`, `Very High`, `Extra High`) with internal `render_scale` so previewing works smoothly on any GPU or CPU-only machine
 - **Real ray-AABB entity selection** (`viewport_pick`), software world grid with X (red) and Z (blue) axes, optional wireframe overlay, and RGB XYZ gizmo arrows drawn directly into the engine framebuffer
@@ -120,6 +124,8 @@ Click **Export** in the IDE top toolbar (or inside **Game & Level Builder** / **
 - `1`–`5`: live graphics quality switch (`Low`, `Medium`, `High`, `Very High`, `Extra High`)
 - `T`: cycle time-of-day atmosphere (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
 - `F3`: **FPS counter only** (`FPS: <N>`)
+- `F11`: toggle borderless fullscreen (also supported inside the IDE)
+- `M`: mute / unmute procedural audio
 - `R`: restart level
 - `Esc`: quit
 

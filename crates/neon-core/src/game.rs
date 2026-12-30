@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::json::Json;
 use crate::mesh;
 use crate::model::ModelDocument;
-use crate::render::{self, Frame, Instance, Material, Settings};
+use crate::render::{self, Frame, Instance, Material, PointLight, Settings, SurfacePattern};
 use crate::scene::{Scene, Transform};
 use crate::viewport::{Camera, Vec3};
 
@@ -874,31 +874,39 @@ impl Runtime {
 
         scene.add_instance(
             Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
-                Material::new([0.08, 0.095, 0.13])
-                    .with_roughness(0.36)
-                    .with_metallic(0.26),
+                Material::new([0.085, 0.10, 0.14])
+                    .with_roughness(0.32)
+                    .with_metallic(0.28)
+                    .with_clearcoat(0.35)
+                    .with_pattern(SurfacePattern::GridTile),
             ),
         );
         for block in &self.blocks {
             let material = match block.kind {
-                BlockKind::Solid => Material::new([0.14, 0.17, 0.24])
-                    .with_roughness(0.42)
-                    .with_metallic(0.48),
-                BlockKind::Moving => Material::new([0.18, 0.42, 0.72])
-                    .with_roughness(0.26)
-                    .with_metallic(0.68),
-                BlockKind::Bounce => Material::new([0.12, 0.92, 0.48])
-                    .with_roughness(0.20)
-                    .with_metallic(0.35)
-                    .with_emissive(0.75),
-                BlockKind::Hazard => Material::new([0.96, 0.16, 0.22])
+                BlockKind::Solid => Material::new([0.16, 0.19, 0.27])
+                    .with_roughness(0.36)
+                    .with_metallic(0.55)
+                    .with_pattern(SurfacePattern::BrushedMetal),
+                BlockKind::Moving => Material::new([0.16, 0.44, 0.78])
                     .with_roughness(0.24)
-                    .with_metallic(0.20)
-                    .with_emissive(0.95),
-                BlockKind::Checkpoint => Material::new([0.98, 0.74, 0.16])
+                    .with_metallic(0.68)
+                    .with_clearcoat(0.65)
+                    .with_pattern(SurfacePattern::CarbonWeave),
+                BlockKind::Bounce => Material::new([0.12, 0.94, 0.50])
                     .with_roughness(0.18)
-                    .with_metallic(0.72)
-                    .with_emissive(0.55),
+                    .with_metallic(0.35)
+                    .with_clearcoat(0.75)
+                    .with_emissive(0.85),
+                BlockKind::Hazard => Material::new([0.98, 0.16, 0.24])
+                    .with_roughness(0.22)
+                    .with_metallic(0.20)
+                    .with_clearcoat(0.55)
+                    .with_emissive(1.05),
+                BlockKind::Checkpoint => Material::new([0.98, 0.74, 0.16])
+                    .with_roughness(0.16)
+                    .with_metallic(0.75)
+                    .with_clearcoat(0.65)
+                    .with_emissive(0.65),
             };
             scene.add_instance(
                 Instance::new(cube, block.center)
@@ -909,13 +917,35 @@ impl Runtime {
                     ))
                     .with_material(material),
             );
+            match block.kind {
+                BlockKind::Bounce => scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.5, 0.0)),
+                    [0.14, 0.98, 0.56],
+                    5.5,
+                    9.0,
+                )),
+                BlockKind::Hazard => scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.6, 0.0)),
+                    [1.0, 0.16, 0.24],
+                    6.0,
+                    9.5,
+                )),
+                BlockKind::Checkpoint => scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.9, 0.0)),
+                    [1.0, 0.76, 0.20],
+                    5.5,
+                    10.0,
+                )),
+                _ => {}
+            }
         }
         for (pos, size, beacon) in seed_props(self.world_seed, 14) {
             scene.add_instance(
                 Instance::new(cube, pos).with_scale(size).with_material(
                     Material::new(if beacon { [0.16, 0.24, 0.34] } else { [0.10, 0.12, 0.16] })
-                        .with_roughness(if beacon { 0.30 } else { 0.72 })
-                        .with_metallic(if beacon { 0.65 } else { 0.15 }),
+                        .with_roughness(if beacon { 0.28 } else { 0.66 })
+                        .with_metallic(if beacon { 0.65 } else { 0.18 })
+                        .with_pattern(if beacon { SurfacePattern::BrushedMetal } else { SurfacePattern::Asphalt }),
                 ),
             );
             if beacon {
@@ -923,7 +953,7 @@ impl Runtime {
                     Instance::new(ball, Vec3::new(pos.x, pos.y * 2.0 + 0.35, pos.z)).with_material(
                         Material::new([0.22, 0.86, 1.0])
                             .with_roughness(0.12)
-                            .with_emissive(1.1),
+                            .with_emissive(1.25),
                     ),
                 );
             }
@@ -934,11 +964,18 @@ impl Runtime {
                     .with_scale(Vec3::new(2.2, 3.0, 0.35))
                     .with_material(
                         Material::new([0.14, 0.96, 0.78])
-                            .with_roughness(0.12)
+                            .with_roughness(0.10)
                             .with_metallic(0.8)
-                            .with_emissive(1.05),
+                            .with_clearcoat(0.9)
+                            .with_emissive(1.25),
                     ),
             );
+            scene.add_point_light(PointLight::new(
+                Vec3::new(goal.x, goal.y + 1.2, goal.z + 0.6),
+                [0.14, 0.96, 0.82],
+                12.0,
+                16.0,
+            ));
         }
         for pickup in &self.pickups {
             if pickup.taken && !include_collected {
@@ -1110,22 +1147,73 @@ impl ModelViewport {
         for instance in &mut self.scene.instances[self.player_start..] {
             instance.position = game.position;
         }
+        self.scene.point_lights.clear();
+        let pulse = 0.88 + 0.14 * (game.elapsed * 3.8).sin();
+        if let Some(goal) = game.goal {
+            self.scene.add_point_light(PointLight::new(
+                Vec3::new(goal.x, goal.y + 1.2, goal.z + 0.6),
+                [0.14, 0.96, 0.82],
+                12.0 * pulse,
+                16.0,
+            ));
+        }
+        for block in &game.blocks {
+            match block.kind {
+                BlockKind::Bounce => self.scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.5, 0.0)),
+                    [0.14, 0.98, 0.56],
+                    5.2,
+                    8.5,
+                )),
+                BlockKind::Hazard => self.scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.6, 0.0)),
+                    [1.0, 0.16, 0.24],
+                    6.0 * pulse,
+                    9.5,
+                )),
+                BlockKind::Checkpoint => self.scene.add_point_light(PointLight::new(
+                    block.center.add(Vec3::new(0.0, block.half.y + 0.9, 0.0)),
+                    [1.0, 0.76, 0.20],
+                    5.2,
+                    9.5,
+                )),
+                _ => {}
+            }
+        }
         for (i, (pickup, instance)) in game.pickups.iter().zip(&self.pickups).enumerate() {
             if !pickup.taken {
                 let mut animated = *instance;
                 animated.position.y += (game.elapsed * 3.0 + i as f32 * 0.9).sin() * 0.14;
                 self.scene.instances.push(animated);
+                if self.scene.point_lights.len() < 11 {
+                    self.scene.add_point_light(PointLight::new(
+                        animated.position,
+                        [0.18, 0.95, 0.92],
+                        3.6,
+                        6.8,
+                    ));
+                }
             }
+        }
+        if let Some(spark) = game.particles.last() {
+            let fade = (spark.life / spark.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.scene.add_point_light(PointLight::new(spark.position, spark.color, 9.0 * fade, 9.0));
         }
         for spark in &game.particles {
             let fade = (spark.life / spark.max_life.max(0.01)).clamp(0.0, 1.0);
             self.scene.instances.push(
                 Instance::new(self.spark_mesh, spark.position)
                     .with_scale(Vec3::new(spark.size * fade, spark.size * fade, spark.size * fade))
-                    .with_material(Material::new(spark.color).with_emissive(1.8 * fade)),
+                    .with_material(Material::new(spark.color).with_emissive(1.95 * fade)),
             );
         }
-        render::render_cached(&self.scene, camera, settings, &mut self.cache)
+        // Subtle dynamic sprint FOV punch for AAA game feel.
+        let mut dyn_cam = *camera;
+        let horiz_speed = (game.velocity.x * game.velocity.x + game.velocity.z * game.velocity.z).sqrt();
+        if horiz_speed > 7.5 {
+            dyn_cam.fov_y = (dyn_cam.fov_y + ((horiz_speed - 7.5) * 0.012).min(0.14)).min(1.22);
+        }
+        render::render_cached(&self.scene, &dyn_cam, settings, &mut self.cache)
     }
 }
 

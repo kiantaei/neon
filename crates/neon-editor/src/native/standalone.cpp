@@ -719,7 +719,9 @@ struct GpuPresenter {
         GetClientRect(hwnd, &rc);
         UINT32 cw = std::max<UINT32>(1, UINT32(rc.right - rc.left));
         UINT32 ch = std::max<UINT32>(1, UINT32(rc.bottom - rc.top));
-        target->Resize(D2D1::SizeU(cw, ch));
+        if (target->Resize(D2D1::SizeU(cw, ch)) == D2DERR_RECREATE_TARGET) {
+            discard_target();
+        }
     }
 
     bool present(HWND hwnd, const uint32_t* bgra, int w, int h) {
@@ -748,6 +750,32 @@ bool g_show_fps = false;
 bool g_jump_queued = false;
 bool g_restart_queued = false;
 bool g_quit = false;
+bool g_fullscreen = false;
+WINDOWPLACEMENT g_prev_wp{sizeof(WINDOWPLACEMENT)};
+
+void toggle_fullscreen(HWND hwnd) {
+    DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (!g_fullscreen) {
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        if (GetWindowPlacement(hwnd, &g_prev_wp) &&
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                         mi.rcMonitor.right - mi.rcMonitor.left,
+                         mi.rcMonitor.bottom - mi.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            g_fullscreen = true;
+        }
+    } else {
+        SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(hwnd, &g_prev_wp);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_fullscreen = false;
+    }
+}
+
+bool g_mute_toggle = false;
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DESTROY || msg == WM_CLOSE) { g_quit = true; PostQuitMessage(0); return 0; }
@@ -755,6 +783,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_SIZE) { g_gpu.resize(hwnd); return 0; }
     if (msg == WM_KEYDOWN) {
         if (wp == VK_F3 && !(lp & (1 << 30))) g_show_fps = !g_show_fps;
+        if (wp == VK_F11 && !(lp & (1 << 30))) toggle_fullscreen(hwnd);
+        if (wp == 'M' && !(lp & (1 << 30))) g_mute_toggle = true;
         if (wp == VK_SPACE && !(lp & (1 << 30))) g_jump_queued = true;
         if (wp == 'R' && !(lp & (1 << 30))) g_restart_queued = true;
         if (wp == 'T' && !(lp & (1 << 30)) && g_host) g_host->atmosphere = (g_host->atmosphere + 1) % 4;
@@ -863,13 +893,21 @@ int main(int argc, char** argv) {
             fps_accum = 0.0f; fps_frames = 0;
         }
         if (g_restart_queued) { game.restart(); accum = 0.0f; g_restart_queued = false; }
-        float fwd = ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000) ? 1.0f : 0.0f) -
-                    ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ? 1.0f : 0.0f);
-        float str = ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000) ? 1.0f : 0.0f) -
-                    ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000) ? 1.0f : 0.0f);
-        if (GetAsyncKeyState('Q') & 0x8000) host.cam_yaw += 1.6f * dt;
-        if (GetAsyncKeyState('E') & 0x8000) host.cam_yaw -= 1.6f * dt;
-        bool sprint = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (g_mute_toggle) { game.sound_enabled = !game.sound_enabled; g_mute_toggle = false; }
+        const bool focused = (GetForegroundWindow() == hwnd);
+        float fwd = 0.0f, str = 0.0f;
+        bool sprint = false;
+        if (focused) {
+            fwd = ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000) ? 1.0f : 0.0f) -
+                  ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ? 1.0f : 0.0f);
+            str = ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000) ? 1.0f : 0.0f) -
+                  ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000) ? 1.0f : 0.0f);
+            if (GetAsyncKeyState('Q') & 0x8000) host.cam_yaw += 1.6f * dt;
+            if (GetAsyncKeyState('E') & 0x8000) host.cam_yaw -= 1.6f * dt;
+            sprint = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        } else {
+            g_jump_queued = false;
+        }
         bool j = g_jump_queued; g_jump_queued = false;
 
         // Fixed-timestep physics accumulator keeps motion stable across varying frame times.

@@ -4,7 +4,7 @@ use neon_core::{
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
     process::Job,
-    render::{self, AtmospherePreset, Instance, Material, QualityPreset},
+    render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, SurfacePattern},
     viewport::{self, Camera, Vec3},
     Json, McpServer, Project, Scene, Theme, Transform,
 };
@@ -392,9 +392,11 @@ async fn viewport_render(
         let ground = rscene.add_mesh(mesh::plane(140.0));
         rscene.add_instance(
             Instance::new(ground, Vec3::new(0.0, 0.0, 0.0)).with_material(
-                Material::new([0.075, 0.088, 0.12])
-                    .with_roughness(0.32)
-                    .with_metallic(0.34),
+                Material::new([0.08, 0.095, 0.13])
+                    .with_roughness(0.30)
+                    .with_metallic(0.30)
+                    .with_clearcoat(0.42)
+                    .with_pattern(SurfacePattern::GridTile),
             ),
         );
         let cube = rscene.add_mesh(mesh::box_mesh());
@@ -415,19 +417,22 @@ async fn viewport_render(
             entity_boxes.push((pos, scale));
             let lower = entity.name.to_ascii_lowercase();
             let (mesh_id, mut mat) = if lower.contains("spawn") || lower.contains("player") {
-                (cube, Material::new([0.96, 0.56, 0.16]).with_roughness(0.26).with_emissive(0.55))
+                rscene.add_point_light(PointLight::new(pos.add(Vec3::new(0.0, 0.8, 0.0)), [1.0, 0.60, 0.18], 7.0, 11.0));
+                (cube, Material::new([0.96, 0.56, 0.16]).with_roughness(0.24).with_clearcoat(0.75).with_emissive(0.65))
             } else if lower.contains("goal") || lower.contains("summit") {
-                (cube, Material::new([0.14, 0.96, 0.78]).with_roughness(0.18).with_metallic(0.75).with_emissive(0.95))
+                rscene.add_point_light(PointLight::new(pos.add(Vec3::new(0.0, 1.0, 0.0)), [0.14, 0.96, 0.82], 10.0, 14.0));
+                (cube, Material::new([0.14, 0.96, 0.78]).with_roughness(0.16).with_metallic(0.78).with_clearcoat(0.85).with_emissive(1.05))
             } else if lower.contains("orb") || lower.contains("sphere") || lower.contains("light") {
-                (sphere, Material::new([0.24, 0.86, 1.0]).with_roughness(0.16).with_metallic(0.7).with_emissive(0.65))
+                rscene.add_point_light(PointLight::new(pos, [0.24, 0.86, 1.0], 8.0, 12.0));
+                (sphere, Material::new([0.24, 0.86, 1.0]).with_roughness(0.14).with_metallic(0.7).with_emissive(0.85))
             } else {
                 let hue = ((i as f32 * 0.17) + 0.56) % 1.0;
                 let tint = [
-                    0.16 + 0.28 * (hue * 6.28).cos().abs(),
-                    0.20 + 0.28 * (hue * 6.28 + 2.1).cos().abs(),
-                    0.28 + 0.32 * (hue * 6.28 + 4.2).cos().abs(),
+                    0.18 + 0.28 * (hue * 6.28).cos().abs(),
+                    0.22 + 0.28 * (hue * 6.28 + 2.1).cos().abs(),
+                    0.30 + 0.32 * (hue * 6.28 + 4.2).cos().abs(),
                 ];
-                (cube, Material::new(tint).with_roughness(0.36).with_metallic(0.42))
+                (cube, Material::new(tint).with_roughness(0.32).with_metallic(0.48).with_pattern(SurfacePattern::BrushedMetal))
             };
             if i == selected {
                 mat.emissive = mat.emissive.max(0.18);
@@ -960,6 +965,16 @@ fn edit_node(
 }
 
 #[tauri::command]
+fn apply_material_preset(state: Editor, preset: String) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    if ws.studio.game.is_some() {
+        return Err("Stop playback to edit the model".into());
+    }
+    ws.studio.apply_material_preset(&preset);
+    Ok(studio_state(&ws.studio))
+}
+
+#[tauri::command]
 async fn build_game(state: Editor<'_>, play: bool) -> Result<String, String> {
     let project = {
         let mut ws = state.lock().unwrap();
@@ -1049,6 +1064,8 @@ fn studio_state(studio: &Studio) -> String {
             ("color", Json::Array(n.color.iter().map(|v| (*v).into()).collect())),
             ("roughness", Json::number(n.roughness as f64)),
             ("metallic", Json::number(n.metallic as f64)),
+            ("clearcoat", Json::number(n.clearcoat as f64)),
+            ("pattern", Json::from(n.pattern.as_str())),
             ("detail", Json::number(n.detail as f64)),
             ("visible", Json::Bool(n.visible)),
         ])
@@ -1267,6 +1284,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             create_game_setup,
             set_graphics,
             edit_node,
+            apply_material_preset,
             build_game,
             select_model,
             create_model,

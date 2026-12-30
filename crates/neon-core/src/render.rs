@@ -245,6 +245,94 @@ pub const NEAR_PLANE: f32 = 0.05;
 /// Highest supersampling factor the renderer resolves (`2` = 4 samples/pixel).
 pub const MAX_SAMPLING: u32 = 3;
 
+/// Procedural world-space PBR surface pattern with micro-roughness and normal
+/// detail — zero texture memory required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SurfacePattern {
+    #[default]
+    Solid,
+    /// Architectural panelled floor with subtle groove bevels and glossy tiles.
+    GridTile,
+    /// Fine directional brushed streaks for titanium, steel, and aluminum decks.
+    BrushedMetal,
+    /// Wet asphalt tarmac with gritty aggregate and glossy rain puddles.
+    Asphalt,
+    /// Diagonal 2x2 twill carbon-fiber weave for vehicles and sci-fi armor.
+    CarbonWeave,
+    /// Organic veined marble using multi-octave noise.
+    Marble,
+}
+
+impl SurfacePattern {
+    pub const ALL: [Self; 6] = [
+        Self::Solid,
+        Self::GridTile,
+        Self::BrushedMetal,
+        Self::Asphalt,
+        Self::CarbonWeave,
+        Self::Marble,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let key: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "solid" | "none" => Some(Self::Solid),
+            "gridtile" | "grid" | "tile" | "tiles" => Some(Self::GridTile),
+            "brushedmetal" | "brushed" | "metal" => Some(Self::BrushedMetal),
+            "asphalt" | "wet" | "road" | "tarmac" => Some(Self::Asphalt),
+            "carbonweave" | "carbon" | "weave" => Some(Self::CarbonWeave),
+            "marble" | "stone" => Some(Self::Marble),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::GridTile => "grid_tile",
+            Self::BrushedMetal => "brushed_metal",
+            Self::Asphalt => "asphalt",
+            Self::CarbonWeave => "carbon_weave",
+            Self::Marble => "marble",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::GridTile => "Sci-Fi Grid",
+            Self::BrushedMetal => "Brushed Metal",
+            Self::Asphalt => "Wet Asphalt",
+            Self::CarbonWeave => "Carbon Fiber",
+            Self::Marble => "Carrara Marble",
+        }
+    }
+}
+
+/// A real-time colored local light source with smooth inverse-square falloff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLight {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+impl PointLight {
+    pub fn new(position: Vec3, color: [f32; 3], intensity: f32, radius: f32) -> Self {
+        Self {
+            position,
+            color,
+            intensity: intensity.max(0.0),
+            radius: radius.max(0.5),
+        }
+    }
+}
+
 /// An opaque surface description.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
@@ -256,6 +344,10 @@ pub struct Material {
     pub metallic: f32,
     /// Self illumination in HDR linear units (may exceed 1.0 to drive bloom).
     pub emissive: f32,
+    /// Clearcoat dielectric lacquer layer in `0..=1` (sharp wet/car-paint sheen).
+    pub clearcoat: f32,
+    /// Procedural world-space micro-surface detail and normal perturbation.
+    pub pattern: SurfacePattern,
     /// Optional index into [`Scene::textures`] multiplying `color`.
     pub texture: Option<u32>,
 }
@@ -267,6 +359,8 @@ impl Default for Material {
             roughness: 0.42,
             metallic: 0.0,
             emissive: 0.0,
+            clearcoat: 0.0,
+            pattern: SurfacePattern::Solid,
             texture: None,
         }
     }
@@ -296,6 +390,18 @@ impl Material {
     /// Builder: sets the emissive strength (HDR values > 1.0 trigger bloom).
     pub fn with_emissive(mut self, emissive: f32) -> Self {
         self.emissive = emissive.clamp(0.0, 64.0);
+        self
+    }
+
+    /// Builder: sets the glossy dielectric clearcoat strength (`0..=1`).
+    pub fn with_clearcoat(mut self, clearcoat: f32) -> Self {
+        self.clearcoat = clearcoat.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Builder: sets the procedural world-space surface pattern.
+    pub fn with_pattern(mut self, pattern: SurfacePattern) -> Self {
+        self.pattern = pattern;
         self
     }
 }
@@ -557,17 +663,18 @@ impl Default for Light {
     }
 }
 
-/// A renderable scene: a mesh pool, the instances placed in it and one light.
+/// A renderable scene: meshes, instances, textures, local point lights, and sky light.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     /// Mesh pool.
     pub meshes: Vec<Mesh>,
     /// Placed instances.
     pub instances: Vec<Instance>,
-    /// The scene light.
     /// Shared mipmapped colour textures referenced by [`Material::texture`].
     pub textures: Vec<Arc<Texture>>,
-    /// The scene light.
+    /// Real-time colored local point lights (orbs, portals, sparks, street lamps).
+    pub point_lights: Vec<PointLight>,
+    /// The scene directional light & sky dome.
     pub light: Light,
 }
 
@@ -587,7 +694,15 @@ impl Scene {
             meshes: Vec::new(),
             instances: Vec::new(),
             textures: Vec::new(),
+            point_lights: Vec::new(),
             light: Light::default(),
+        }
+    }
+
+    /// Adds a colored local point light.
+    pub fn add_point_light(&mut self, light: PointLight) {
+        if self.point_lights.len() < 16 {
+            self.point_lights.push(light);
         }
     }
 
@@ -967,6 +1082,7 @@ pub fn render_cached(
     let hdr_base = cache.hdr_full.as_mut_ptr() as usize;
     let prepared = &cache.prepared;
     let textures = &scene.textures;
+    let point_lights = &scene.point_lights;
     let occluders_ref = occluders.as_ref();
     global_pool().dispatch(threads, total_chunks, &|chunk_idx: usize| {
         let row_start = chunk_idx * CHUNK_ROWS;
@@ -984,7 +1100,7 @@ pub fn render_cached(
         let mut band = base_band;
         band.row_start = row_start;
         band.row_end = row_end;
-        render_band_into(band, prepared, textures, occluders_ref, out_slice);
+        render_band_into(band, prepared, textures, point_lights, occluders_ref, out_slice);
     });
 
     let active_hdr: &mut Vec<[f32; 3]> = if sampling == 1 {
@@ -1054,7 +1170,7 @@ pub fn shade(
     eye: Vec3,
     visibility: f32,
 ) -> [f32; 3] {
-    shade_full(point, normal, material, light, eye, visibility, 1.0, None, false, true)
+    shade_full(point, normal, material, light, eye, visibility, 1.0, None, false, true, &[])
 }
 
 /// Deterministic 2D hash for procedural clouds and subtle micro-detail.
@@ -1190,15 +1306,108 @@ fn shade_secondary(hit_point: Vec3, hit_normal: Vec3, mat: Material, light: &Lig
     out
 }
 
+/// Evaluates procedural world-space surface patterns (albedo, roughness, clearcoat,
+/// and analytic micro-normal bump perturbation) with zero texture memory cost.
+fn apply_surface_pattern(point: Vec3, normal: Vec3, material: &mut Material) -> Vec3 {
+    match material.pattern {
+        SurfacePattern::Solid => normal,
+        SurfacePattern::GridTile => {
+            let (u, v) = if normal.y.abs() > 0.7 {
+                (point.x * 0.5, point.z * 0.5)
+            } else if normal.x.abs() > 0.7 {
+                (point.z * 0.5, point.y * 0.5)
+            } else {
+                (point.x * 0.5, point.y * 0.5)
+            };
+            let fu = u - u.floor();
+            let fv = v - v.floor();
+            let edge_u = fu.min(1.0 - fu);
+            let edge_v = fv.min(1.0 - fv);
+            let seam = (edge_u.min(edge_v) / 0.032).clamp(0.0, 1.0);
+            let tile_id = hash2(u.floor() as i32, v.floor() as i32);
+            let wet = value_noise(point.x * 0.42 + 4.1, point.z * 0.42 - 2.3);
+            let shade = 0.80 + 0.14 * tile_id;
+            for c in 0..3 {
+                material.color[c] *= shade * (0.48 + 0.52 * seam);
+            }
+            if wet > 0.60 && normal.y > 0.7 {
+                let puddle = ((wet - 0.60) / 0.25).clamp(0.0, 1.0);
+                material.roughness = material.roughness * (1.0 - puddle) + 0.08 * puddle;
+                material.clearcoat = material.clearcoat.max(0.75 * puddle);
+            } else {
+                material.roughness = (material.roughness + (1.0 - seam) * 0.35 + (tile_id - 0.5) * 0.12).clamp(0.06, 1.0);
+            }
+            if seam < 0.99 && normal.y.abs() > 0.7 {
+                let bx = if edge_u < 0.032 { if fu < 0.5 { 0.35 } else { -0.35 } } else { 0.0 };
+                let bz = if edge_v < 0.032 { if fv < 0.5 { 0.35 } else { -0.35 } } else { 0.0 };
+                Vec3::new(normal.x + bx, normal.y, normal.z + bz).normalized()
+            } else {
+                normal
+            }
+        }
+        SurfacePattern::BrushedMetal => {
+            let coord = if normal.y.abs() > 0.7 { point.x } else { point.x + point.z };
+            let streak = value_noise(coord * 2.4, point.y * 18.0 + point.z * 18.0);
+            let fine = value_noise(coord * 5.2 + 9.0, point.z * 28.0 + point.y * 28.0);
+            let grain = 0.86 + 0.22 * (streak * 0.65 + fine * 0.35);
+            for c in 0..3 {
+                material.color[c] *= grain;
+            }
+            material.roughness = (material.roughness + (streak - 0.5) * 0.18).clamp(0.05, 1.0);
+            normal
+        }
+        SurfacePattern::Asphalt => {
+            let grit = value_noise(point.x * 11.5, point.z * 11.5);
+            let coarse = value_noise(point.x * 3.1 + 7.4, point.z * 3.1 - 5.2);
+            let puddle = ((value_noise(point.x * 0.45 - 2.0, point.z * 0.45 + 3.0) - 0.56) / 0.24).clamp(0.0, 1.0);
+            let mul = (0.76 + 0.24 * coarse + 0.12 * grit) * (1.0 - 0.28 * puddle);
+            for c in 0..3 {
+                material.color[c] *= mul;
+            }
+            material.roughness = (0.76 + 0.16 * grit) * (1.0 - puddle) + 0.06 * puddle;
+            material.clearcoat = material.clearcoat.max(0.85 * puddle);
+            let nx = (grit - 0.5) * 0.14 * (1.0 - puddle);
+            let nz = (coarse - 0.5) * 0.14 * (1.0 - puddle);
+            Vec3::new(normal.x + nx, normal.y, normal.z + nz).normalized()
+        }
+        SurfacePattern::CarbonWeave => {
+            let u = (point.x + point.z * 0.35) * 10.0;
+            let v = (point.y + point.z * 0.95) * 10.0;
+            let cell_u = u - u.floor();
+            let cell_v = v - v.floor();
+            let parity = ((u.floor() as i32 + v.floor() as i32) & 1) == 0;
+            let wave = if parity { (cell_u * std::f32::consts::TAU).sin() } else { (cell_v * std::f32::consts::TAU).sin() };
+            let shade = 0.72 + 0.34 * (0.5 + 0.5 * wave);
+            for c in 0..3 {
+                material.color[c] *= shade;
+            }
+            material.roughness = (0.28 + 0.22 * (0.5 - 0.5 * wave)).clamp(0.08, 0.8);
+            material.clearcoat = material.clearcoat.max(0.70);
+            Vec3::new(normal.x + wave * 0.08, normal.y, normal.z - wave * 0.08).normalized()
+        }
+        SurfacePattern::Marble => {
+            let swirl = fbm_oct(point.x * 0.9 + 2.0, point.z * 0.9 + point.y * 0.7, 3);
+            let vein = ((point.x * 1.4 + point.z * 1.1 + swirl * 4.5).sin() * 0.5 + 0.5).powi(5);
+            let factor = 1.0 - vein * 0.42;
+            for c in 0..3 {
+                material.color[c] *= factor;
+            }
+            material.roughness = (material.roughness * 0.65 + vein * 0.14).clamp(0.05, 0.65);
+            material.clearcoat = material.clearcoat.max(0.60);
+            normal
+        }
+    }
+}
+
 /// Cook-Torrance PBR shading — GGX distribution, Smith-Schlick geometry,
-/// Schlick Fresnel, multi-scattering metallic energy compensation, atmospheric
-/// sky IBL, subtle grazing rim sheen, height-aware aerial fog, and optional
-/// ray-traced glossy reflections through the scene BVH.
+/// Schlick Fresnel, dielectric clearcoat lobe, procedural micro-surface
+/// patterns, real-time colored local point lights, sky IBL, aerial fog with
+/// volumetric Mie sun-shaft glow, and optional ray-traced glossy reflections.
 #[allow(clippy::too_many_arguments)]
 fn shade_full(
     point: Vec3,
     normal: Vec3,
-    material: Material,
+    mut material: Material,
     light: &Light,
     eye: Vec3,
     visibility: f32,
@@ -1206,8 +1415,10 @@ fn shade_full(
     occluders: Option<&Occluders>,
     reflections: bool,
     clouds: bool,
+    point_lights: &[PointLight],
 ) -> [f32; 3] {
-    let n = normal.normalized();
+    let base_n = normal.normalized();
+    let n = apply_surface_pattern(point, base_n, &mut material);
     let l = light.direction.normalized();
     let to_eye = eye.sub(point);
     let v = to_eye.normalized();
@@ -1220,25 +1431,32 @@ fn shade_full(
 
     let roughness = material.roughness.clamp(0.05, 1.0);
     let metallic = material.metallic.clamp(0.0, 1.0);
-    // GGX/Trowbridge-Reitz; alpha is roughness squared, so alpha^2 is r^4.
+    let clearcoat = material.clearcoat.clamp(0.0, 1.0);
     let alpha2 = roughness.powi(4);
     let d = n_h * n_h * (alpha2 - 1.0) + 1.0;
     let distribution = alpha2 / (std::f32::consts::PI * d * d).max(1e-7);
-    // Smith-Schlick visibility, already divided by 4 n.l n.v.
     let k = (roughness + 1.0).powi(2) / 8.0;
     let geometry = (n_v / (n_v * (1.0 - k) + k)) * (n_l / (n_l * (1.0 - k) + k));
     let lobe = std::f32::consts::PI * distribution * geometry / (4.0 * n_v * n_l + 1e-4);
-    // Subtle multi-scattering energy boost so rough metals stay rich.
     let energy_comp = 1.0 + roughness * roughness * 0.25 * metallic;
+
+    let coat_spec = if clearcoat > 0.01 {
+        let ca2 = 0.0022;
+        let cd = n_h * n_h * (ca2 - 1.0) + 1.0;
+        let cdist = ca2 / (std::f32::consts::PI * cd * cd).max(1e-7);
+        let cfres = 0.04 + 0.96 * (1.0 - v_h).powi(5);
+        (cdist * cfres * clearcoat * 0.35).min(6.0)
+    } else {
+        0.0
+    };
 
     let reflected = n.scale(2.0 * n.dot(v)).sub(v).normalized();
     let sky_env = sample_sky(reflected, light, clouds);
-    let sharp = 1.0 - roughness;
+    let sharp = (1.0 - roughness).max(clearcoat * 0.78);
     let hemisphere = 0.5 * n.y + 0.5;
     let distance = to_eye.length();
 
-    // Ray-traced glossy reflection bounce on smooth or metallic surfaces.
-    let rt_refl = if reflections && (metallic > 0.14 || roughness < 0.44) {
+    let rt_refl = if reflections && (metallic > 0.14 || roughness < 0.44 || clearcoat > 0.35) {
         occluders.and_then(|occ| {
             occ.closest_hit(point.add(n.scale(0.025)), reflected, 60.0)
                 .map(|hit| shade_secondary(hit.point, hit.normal, hit.material, light, occ, reflected.scale(-1.0), clouds))
@@ -1247,28 +1465,17 @@ fn shade_full(
         None
     };
 
-    // Subtle procedural asphalt/stone breakup on very matte large ground-like surfaces
-    // keeps flat floors from reading like flat plastic without changing bright materials.
-    let micro = if metallic < 0.05 && roughness > 0.78 && n.y.abs() > 0.9 {
-        let n1 = value_noise(point.x * 1.9, point.z * 1.9);
-        0.92 + 0.16 * n1
-    } else {
-        1.0
-    };
-
     let mut color = [0.0f32; 3];
     for channel in 0..3 {
-        let albedo = material.color[channel] * micro;
+        let albedo = material.color[channel];
         let f0 = 0.04 + (albedo - 0.04) * metallic;
         let fresnel = f0 + (1.0 - f0) * (1.0 - v_h).powi(5);
         let diffuse_weight = (1.0 - fresnel) * (1.0 - metallic);
         let radiance = light.color[channel] * light.intensity * n_l * visibility.clamp(0.0, 1.0);
-        let direct = (diffuse_weight * albedo + fresnel * lobe * energy_comp) * radiance;
+        let direct = (diffuse_weight * albedo + fresnel * lobe * energy_comp + coat_spec) * radiance;
 
         let ambient = light.ambient[channel];
         let ground_bounce = light.color[channel] * light.intensity * 0.09 * (1.0 - hemisphere);
-        // Cool skylight fill opposite the sun keeps shadow/backlit faces rich
-        // and readable like Unreal Lumen instead of crushing to pure black.
         let fill_dot = (n.dot(l.scale(-1.0)) * 0.5 + 0.5).max(0.0);
         let sky_hemi = ambient * (1.65 + 1.45 * hemisphere + 0.35 * fill_dot) + ground_bounce;
         let indirect_diffuse = albedo * sky_hemi * (1.0 - 0.65 * metallic);
@@ -1280,20 +1487,58 @@ fn shade_full(
         let environment = mirror * sharp + sky_hemi * (1.0 - sharp);
         let grazing = f0.max(sharp);
         let env_fresnel = f0 + (grazing - f0) * (1.0 - n_v).powi(5);
-        let indirect_specular = environment * env_fresnel * (1.0 - 0.30 * roughness);
-
-        // Subtle emissive HDR kick so neon accents trigger filmic bloom.
-        let emissive_hdr = material.color[channel] * material.emissive * 2.15;
+        let indirect_specular = environment * (env_fresnel + clearcoat * 0.14 * (1.0 - n_v).powi(3)) * (1.0 - 0.25 * roughness);
+        let emissive_hdr = albedo * material.emissive * 2.15;
 
         color[channel] = direct + (indirect_diffuse + indirect_specular) * (0.45 + 0.55 * occlusion) + emissive_hdr;
     }
 
+    for pl in point_lights {
+        let to_l = pl.position.sub(point);
+        let dist2 = to_l.dot(to_l);
+        let r2 = pl.radius * pl.radius;
+        if dist2 >= r2 {
+            continue;
+        }
+        let dist = dist2.sqrt().max(1e-4);
+        let pl_dir = to_l.scale(1.0 / dist);
+        let pn_l = n.dot(pl_dir).max(0.0);
+        if pn_l <= 0.0 {
+            continue;
+        }
+        let ratio = dist2 / r2;
+        let window = (1.0 - ratio * ratio).max(0.0);
+        let atten = pl.intensity * (window * window) / (dist2 + 0.32);
+        let ph = pl_dir.add(v).normalized();
+        let pn_h = n.dot(ph).max(0.0);
+        let pd = pn_h * pn_h * (alpha2 - 1.0) + 1.0;
+        let pl_spec = (alpha2 / (std::f32::consts::PI * pd * pd).max(1e-7)) * (0.28 + 0.72 * metallic);
+        let spec_clamped = pl_spec.min(14.0);
+        let coat_pl = if clearcoat > 0.01 {
+            let ca2 = 0.004;
+            let cd = pn_h * pn_h * (ca2 - 1.0) + 1.0;
+            ((ca2 / (std::f32::consts::PI * cd * cd).max(1e-7)) * 0.12 * clearcoat).min(8.0)
+        } else {
+            0.0
+        };
+        for c in 0..3 {
+            let albedo = material.color[c];
+            let diff = albedo * (1.0 - metallic * 0.82) * pn_l;
+            let tint = 0.04 + (albedo - 0.04) * metallic;
+            color[c] += pl.color[c] * atten * (diff + (tint * spec_clamped + coat_pl) * pn_l);
+        }
+    }
+
     if light.fog_density > 0.0 {
+        let view_dir = v.scale(-1.0);
+        let sun_scatter = view_dir.dot(l).max(0.0);
+        let sd2 = sun_scatter * sun_scatter;
+        let god_ray = sd2 * sd2 * sd2 * 0.42;
         let height_factor = (-point.y.max(0.0) * 0.06).exp();
-        let fog = 1.0 - (-light.fog_density * distance * distance * (0.65 + 0.55 * height_factor)).exp();
-        let fog = fog.clamp(0.0, 1.0);
+        let fog = (1.0 - (-light.fog_density * distance * distance * (0.65 + 0.55 * height_factor)).exp()).clamp(0.0, 1.0);
         for channel in 0..3 {
-            color[channel] = color[channel] * (1.0 - fog) + light.fog[channel] * fog;
+            let fog_col = light.fog[channel] + light.color[channel] * god_ray;
+            color[channel] = color[channel] * (1.0 - fog) + fog_col * fog;
         }
     }
     color
@@ -1586,6 +1831,7 @@ fn render_band_into(
     band: Band,
     triangles: &[Triangle],
     textures: &[Arc<Texture>],
+    point_lights: &[PointLight],
     occluders: Option<&Occluders>,
     hdr: &mut [[f32; 3]],
 ) {
@@ -1746,6 +1992,7 @@ fn render_band_into(
                 occluders,
                 band.reflections,
                 band.clouds,
+                point_lights,
             );
         }
     });
@@ -2032,9 +2279,11 @@ fn postprocess_tonemap_into(hdr: &[[f32; 3]], width: usize, height: usize, s: &S
                 };
             }
             let luma = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
+            // Subtle IGN film dither eliminates 8-bit banding in dark sky gradients.
+            let dither = ((52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract() - 0.5) * (0.85 / 255.0);
             let offset = (y * width + x) * 4;
             for c in 0..3 {
-                let graded = luma + (mapped[c] - luma) * saturation;
+                let graded = luma + (mapped[c] - luma) * saturation + dither;
                 out[offset + c] = encode_srgb_fast(graded, lut_srgb);
             }
             out[offset + 3] = 255;
@@ -2477,5 +2726,41 @@ mod tests {
         assert_eq!(low.pixels.len(), 128 * 72 * 4);
         assert_eq!(high.pixels.len(), 128 * 72 * 4);
         assert_ne!(low.pixels, high.pixels);
+    }
+
+    #[test]
+    fn point_lights_clearcoat_and_patterns_shade_cleanly() {
+        let mut scene = Scene::new();
+        let plane = scene.add_mesh(mesh::plane(12.0));
+        scene.add_instance(
+            Instance::new(plane, Vec3::new(0.0, 0.0, 0.0))
+                .with_material(
+                    Material::new([0.16, 0.18, 0.22])
+                        .with_roughness(0.35)
+                        .with_clearcoat(0.85)
+                        .with_pattern(SurfacePattern::GridTile),
+                ),
+        );
+        let cam = camera();
+        let settings = Settings::realtime(96, 54);
+        let dark = render(&scene, &cam, settings);
+
+        scene.add_point_light(PointLight::new(Vec3::new(0.0, 1.4, 0.0), [0.1, 0.9, 1.0], 14.0, 12.0));
+        let lit = render(&scene, &cam, settings);
+        assert_ne!(dark.pixels, lit.pixels, "point light must brighten nearby floor");
+
+        for pattern in SurfacePattern::ALL {
+            assert_eq!(SurfacePattern::parse(pattern.as_str()), Some(pattern));
+            let mut mat = Material::new([0.4, 0.4, 0.45]).with_pattern(pattern);
+            let n = apply_surface_pattern(Vec3::new(1.3, 0.2, -0.7), Vec3::new(0.0, 1.0, 0.0), &mut mat);
+            assert!(n.length() > 0.9 && n.length() < 1.1);
+        }
+
+        // Regression: negative coordinates must wrap with true Euclidean fraction (no mirroring at 0).
+        let mut neg_m = Material::new([0.4, 0.4, 0.45]).with_pattern(SurfacePattern::GridTile);
+        let neg_n = apply_surface_pattern(Vec3::new(-0.02, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0), &mut neg_m);
+        let mut pos_m = Material::new([0.4, 0.4, 0.45]).with_pattern(SurfacePattern::GridTile);
+        let pos_n = apply_surface_pattern(Vec3::new(1.98, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0), &mut pos_m);
+        assert!(neg_n.x < 0.0 && pos_n.x < 0.0, "negative seam normal must match wrapped positive edge: {neg_n:?} vs {pos_n:?}");
     }
 }

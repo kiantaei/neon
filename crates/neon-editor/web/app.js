@@ -667,15 +667,40 @@ function inspector() {
         const picker = document.createElement('input'); picker.type = 'color'; picker.value = rgbToHex(n.color)
         picker.onchange = run(async () => {
           const rgb = hexToRgb(picker.value)
-          await updateNode('color', 0, rgb[0])
-          await updateNode('color', 1, rgb[1])
-          await updateNode('color', 2, rgb[2])
+          await updateNode('color', 0, rgb[0], true)
+          await updateNode('color', 1, rgb[1], true)
+          await updateNode('color', 2, rgb[2], false)
         })
         colRow.append(colLbl, picker)
         mat.append(colRow)
         mat.append(sliderField('Roughness', 0.05, 1.0, 0.02, n.roughness, v => updateNode('roughness', 0, v)))
         mat.append(sliderField('Metallic', 0.0, 1.0, 0.02, n.metallic, v => updateNode('metallic', 0, v)))
+        mat.append(sliderField('Clearcoat', 0.0, 1.0, 0.02, n.clearcoat ?? 0, v => updateNode('clearcoat', 0, v)))
+        const patRow = document.createElement('div')
+        patRow.className = 'ins-field'
+        const patLbl = document.createElement('span'); patLbl.textContent = 'Pattern'
+        const patSel = document.createElement('select')
+        const patterns = [
+          ['solid', 'Solid'], ['grid_tile', 'Sci-Fi Grid'], ['brushed_metal', 'Brushed Metal'],
+          ['asphalt', 'Wet Asphalt'], ['carbon_weave', 'Carbon Fiber'], ['marble', 'Carrara Marble'],
+        ]
+        patterns.forEach(([id, lbl]) => patSel.add(new Option(lbl, id)))
+        patSel.value = n.pattern || 'solid'
+        patSel.onchange = run(() => updateNode('pattern', 0, patterns.findIndex(p => p[0] === patSel.value)))
+        patRow.append(patLbl, patSel)
+        mat.append(patRow)
         mat.append(sliderField('Detail', 4, 48, 2, n.detail, v => updateNode('detail', 0, v)))
+        const lib = document.createElement('div')
+        lib.className = 'ins-grid-2'
+        for (const [id, lbl] of [
+          ['wet_asphalt', 'Wet Asphalt'], ['obsidian', 'Obsidian Glass'],
+          ['titanium', 'Brushed Ti'], ['gold_24k', '24K Gold'],
+          ['carbon', 'Carbon Fiber'], ['marble', 'Marble'],
+          ['scifi_grid', 'Sci-Fi Grid'], ['ruby_coat', 'Ruby Coat'],
+        ]) {
+          lib.append(button(lbl, () => applyMatPreset(id), false, 'ins-chip'))
+        }
+        mat.append(lib)
         panel.append(mat)
       }
     }
@@ -743,8 +768,21 @@ async function setGraphics(kind, name, value = 0) {
   if (pane === 'scene') draw()
 }
 
-async function updateNode(field, axis, value) {
+async function updateNode(field, axis, value, skipRender = false) {
   model = JSON.parse(await invoke('edit_node', { field, axis, value }))
+  if (modelTab) {
+    modelTab.text = model.text + '\n'
+    if (active === modelTab) editor.value = modelTab.text
+    tabBar()
+  }
+  if (!skipRender) {
+    inspector()
+    await refreshStudioFrame()
+  }
+}
+
+async function applyMatPreset(preset) {
+  model = JSON.parse(await invoke('apply_material_preset', { preset }))
   if (modelTab) {
     modelTab.text = model.text + '\n'
     if (active === modelTab) editor.value = modelTab.text
@@ -775,17 +813,24 @@ async function edit(action, axis = 0, value = 0) {
 }
 
 // Pure NEON Engine Scene Viewport (no WebGL2 / WebGL1 — renders directly via neon-core::render).
-let pending, drawing = false, lastText
+let pending, drawing = false, lastText, needsSettle = false
 function draw(motion = '', x = 0, y = 0, interactive = false) {
   if (pane !== 'scene' || !scene) return
   const isMoving = interactive || motion === 'orbit' || motion === 'pan' || motion === 'zoom' || motion === 'fly'
   if (pending?.motion === motion) { x += pending.x; y += pending.y }
   pending = { motion, x, y, interactive: isMoving }
+  if (isMoving) needsSettle = true
+  else needsSettle = false
   if (!drawing) requestAnimationFrame(paint)
   drawing = true
   if (isMoving) {
     clearTimeout(settleTimer)
-    settleTimer = setTimeout(() => { if (!drawing) draw('', 0, 0, false) }, 140)
+    settleTimer = setTimeout(() => {
+      if (needsSettle && !drawing) {
+        needsSettle = false
+        draw('', 0, 0, false)
+      }
+    }, 140)
   }
 }
 
@@ -834,7 +879,18 @@ async function paint() {
     ctx.clearRect(0, 0, view.width, view.height)
   } finally {
     if (pending) requestAnimationFrame(paint)
-    else drawing = false
+    else {
+      drawing = false
+      if (needsSettle) {
+        clearTimeout(settleTimer)
+        settleTimer = setTimeout(() => {
+          if (needsSettle && !drawing) {
+            needsSettle = false
+            draw('', 0, 0, false)
+          }
+        }, 80)
+      }
+    }
   }
 }
 
@@ -1242,6 +1298,12 @@ for (const b of document.querySelectorAll('[data-action],[data-pane]')) b.onclic
 
 document.onkeydown = event => {
   const key = event.key.toLowerCase()
+  if (key === 'f11') {
+    event.preventDefault()
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {})
+    else document.exitFullscreen?.().catch(() => {})
+    return
+  }
   if (key === 'f3') {
     event.preventDefault()
     if (!event.repeat) toggleF3()

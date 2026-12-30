@@ -18,7 +18,7 @@ use neon_core::debug::{self, DebugLog, Level, Stream};
 use neon_core::game::{self, Input, ModelViewport, Runtime, Status};
 use neon_core::mesh::PrimitiveKind;
 use neon_core::model::ModelDocument;
-use neon_core::render::{AtmospherePreset, Light, QualityPreset, Settings};
+use neon_core::render::{AtmospherePreset, Light, QualityPreset, Settings, SurfacePattern};
 use neon_core::viewport::{Camera, Vec3};
 use neon_core::Project;
 
@@ -398,10 +398,59 @@ impl Studio {
             "color" if axis < 3 => node.color[axis] = value.clamp(0.0, 1.0),
             "roughness" => node.roughness = value.clamp(0.02, 1.0),
             "metallic" => node.metallic = value.clamp(0.0, 1.0),
+            "clearcoat" => node.clearcoat = value.clamp(0.0, 1.0),
+            "pattern" => {
+                let idx = (value.round() as usize).min(SurfacePattern::ALL.len() - 1);
+                node.pattern = SurfacePattern::ALL[idx];
+            }
             "visible" => node.visible = value > 0.5,
             "detail" => node.detail = (value.round() as i32).clamp(3, 64) as u32,
             _ => return,
         }
+        self.refresh_status();
+    }
+
+    /// Applies a curated AAA PBR material preset to the selected node.
+    pub fn apply_material_preset(&mut self, preset: &str) {
+        let Some(node) = self.model.node_mut(self.selected) else {
+            return;
+        };
+        match preset {
+            "wet_asphalt" => {
+                node.color = [0.10, 0.11, 0.13]; node.roughness = 0.72; node.metallic = 0.05;
+                node.clearcoat = 0.75; node.pattern = SurfacePattern::Asphalt;
+            }
+            "obsidian" => {
+                node.color = [0.05, 0.06, 0.09]; node.roughness = 0.10; node.metallic = 0.25;
+                node.clearcoat = 1.0; node.pattern = SurfacePattern::Solid;
+            }
+            "titanium" => {
+                node.color = [0.68, 0.72, 0.78]; node.roughness = 0.26; node.metallic = 0.96;
+                node.clearcoat = 0.15; node.pattern = SurfacePattern::BrushedMetal;
+            }
+            "gold_24k" => {
+                node.color = [1.0, 0.76, 0.28]; node.roughness = 0.16; node.metallic = 1.0;
+                node.clearcoat = 0.20; node.pattern = SurfacePattern::BrushedMetal;
+            }
+            "carbon" => {
+                node.color = [0.12, 0.13, 0.16]; node.roughness = 0.30; node.metallic = 0.35;
+                node.clearcoat = 0.90; node.pattern = SurfacePattern::CarbonWeave;
+            }
+            "marble" => {
+                node.color = [0.84, 0.85, 0.88]; node.roughness = 0.18; node.metallic = 0.0;
+                node.clearcoat = 0.75; node.pattern = SurfacePattern::Marble;
+            }
+            "scifi_grid" => {
+                node.color = [0.14, 0.18, 0.26]; node.roughness = 0.28; node.metallic = 0.50;
+                node.clearcoat = 0.55; node.pattern = SurfacePattern::GridTile;
+            }
+            "ruby_coat" => {
+                node.color = [0.82, 0.08, 0.14]; node.roughness = 0.18; node.metallic = 0.45;
+                node.clearcoat = 1.0; node.pattern = SurfacePattern::Solid;
+            }
+            _ => return,
+        }
+        self.note(Stream::Ide, format!("material: applied {preset}"));
         self.refresh_status();
     }
 

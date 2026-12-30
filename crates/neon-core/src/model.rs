@@ -13,7 +13,7 @@ use crate::glb;
 use crate::texture::Texture;
 use crate::json::Json;
 use crate::mesh::{primitive, Mesh, PrimitiveKind};
-use crate::render::{self, Instance, Material, Scene};
+use crate::render::{self, Instance, Material, Scene, SurfacePattern};
 use crate::viewport::Vec3;
 
 /// Size, in world units, that an imported model is fitted to.
@@ -47,6 +47,10 @@ pub struct Node {
     pub roughness: f32,
     /// Metallic hint `0..=1`.
     pub metallic: f32,
+    /// Glossy clearcoat lacquer layer `0..=1`.
+    pub clearcoat: f32,
+    /// Procedural world-space surface pattern.
+    pub pattern: SurfacePattern,
     /// Subdivision level for the generated mesh.
     pub detail: u32,
     /// Whether the node takes part in the render and the export.
@@ -68,6 +72,8 @@ impl Node {
             color: [0.72, 0.76, 0.82],
             roughness: 0.45,
             metallic: 0.0,
+            clearcoat: 0.0,
+            pattern: SurfacePattern::Solid,
             detail: 16,
             visible: true,
             import: None,
@@ -148,6 +154,8 @@ impl Node {
         Material::new(self.color)
             .with_roughness(self.roughness)
             .with_metallic(self.metallic)
+            .with_clearcoat(self.clearcoat)
+            .with_pattern(self.pattern)
     }
 
     /// Serialises the node.
@@ -165,6 +173,8 @@ impl Node {
             ("color", numbers(&self.color)),
             ("roughness", Json::number(self.roughness as f64)),
             ("metallic", Json::number(self.metallic as f64)),
+            ("clearcoat", Json::number(self.clearcoat as f64)),
+            ("pattern", Json::from(self.pattern.as_str())),
             ("detail", Json::number(self.detail as f64)),
             ("visible", Json::Bool(self.visible)),
         ])
@@ -207,6 +217,12 @@ impl Node {
         }
         if let Some(metallic) = value.get("metallic").and_then(Json::as_f32) {
             node.metallic = metallic.clamp(0.0, 1.0);
+        }
+        if let Some(clearcoat) = value.get("clearcoat").and_then(Json::as_f32) {
+            node.clearcoat = clearcoat.clamp(0.0, 1.0);
+        }
+        if let Some(pattern) = value.get("pattern").and_then(Json::as_str).and_then(SurfacePattern::parse) {
+            node.pattern = pattern;
         }
         if let Some(detail) = value.get("detail").and_then(Json::as_usize) {
             node.detail = detail.clamp(3, 64) as u32;

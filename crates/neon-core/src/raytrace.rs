@@ -365,6 +365,7 @@ pub struct MeshCache {
 
 impl MeshCache {
     /// Creates an empty cache.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self { trees: Vec::new(), sigs: Vec::new() }
     }
@@ -400,6 +401,7 @@ pub(crate) struct Occluders {
 }
 
 impl Occluders {
+    #[cfg(test)]
     pub(crate) fn new(instances: &[Instance], meshes: &[Mesh]) -> Self {
         let mut cache = MeshCache::new();
         Self::new_cached(instances, meshes, &mut cache)
