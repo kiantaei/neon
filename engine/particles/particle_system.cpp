@@ -31,6 +31,8 @@ void ParticleSystem::set_capacity(usize capacity) {
     capacity_ = capacity;
     if (particles_.size() > capacity)
         particles_.erase(particles_.begin(), particles_.end() - capacity);
+    if (particles_.capacity() > 64 && capacity * 2 < particles_.capacity())
+        particles_.shrink_to_fit();
 }
 
 bool ParticleSystem::define(std::string name, const Burst& burst) {

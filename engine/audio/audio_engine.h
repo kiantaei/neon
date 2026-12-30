@@ -161,6 +161,8 @@ private:
     std::vector<f32> reverb_left_;
     std::vector<f32> reverb_right_;
     usize reverb_index_ = 0;
+    std::vector<SpatialParameters> spatial_scratch_;
+    std::vector<u8> render_source_scratch_;
     mutable AudioTelemetry telemetry_;
 };
 

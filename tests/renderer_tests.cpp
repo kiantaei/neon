@@ -1,9 +1,13 @@
 #include "catch_amalgamated.hpp"
+#include <cstring>
 #include "render/renderer.h"
+#include "render/png_writer.h"
+#include "render/primitives.h"
 #include "render/visibility.h"
 #include "render/daylight.h"
 #include "render/graphics_settings.h"
 #include "core/seed_rng.h"
+#include "third_party/stb/stb_image.h"
 
 using namespace neon;
 
@@ -151,4 +155,71 @@ TEST_CASE("Daylight silver-lining clouds remain finite and brighten sunward", "[
     REQUIRE(std::isfinite(sample.y));
     REQUIRE(std::isfinite(sample.z));
     REQUIRE(sample.x > 0.0f);
+}
+
+TEST_CASE("Banded GI filter matches across worker counts and tracks luminance without lum buffer", "[render]") {
+    render::RenderSettings settings;
+    settings.width = 40;
+    settings.height = 140; // spans multiple 64-row filter bands
+    settings.samples_per_pixel = 2;
+    settings.indirect_diffuse = true;
+    settings.max_bounces = 1;
+    settings.worker_threads = 1;
+
+    render::RenderScene scene;
+    scene.settings = settings;
+    scene.meshes.push_back(render::create_box({2.0f, 2.0f, 2.0f}));
+    render::Material mat;
+    mat.albedo = {0.75f, 0.45f, 0.3f};
+    mat.roughness = 0.7f;
+    scene.materials.push_back(mat);
+    render::Light sun;
+    sun.type = render::LightType::Directional;
+    sun.direction = math::Vec3{-0.4f, -0.8f, -0.5f}.normalized();
+    sun.intensity = 2.2f;
+    scene.lights.push_back(sun);
+    scene.camera.position = {0.0f, 1.5f, 5.0f};
+    scene.camera.target = {0.0f, 0.0f, 0.0f};
+
+    render::Renderer single;
+    const auto one = single.render(scene);
+    const auto t1 = single.telemetry();
+
+    scene.settings.worker_threads = 4;
+    render::Renderer multi;
+    const auto four = multi.render(scene);
+    const auto t4 = multi.telemetry();
+
+    REQUIRE(one.pixels == four.pixels);
+    REQUIRE(t1.min_luminance <= t1.average_luminance);
+    REQUIRE(t1.average_luminance <= t1.max_luminance);
+    REQUIRE(t1.max_luminance > 0.0f);
+    REQUIRE(t1.average_luminance == Catch::Approx(t4.average_luminance).margin(1e-5f));
+}
+
+TEST_CASE("Streaming PNG encoder round-trips multi-block images", "[render]") {
+    constexpr u32 width = 200;
+    constexpr u32 height = 100; // 80,100 raw bytes => spans multiple 65,535-byte deflate blocks
+    std::vector<u8> rgba(static_cast<usize>(width) * height * 4);
+    for (u32 y = 0; y < height; ++y) {
+        for (u32 x = 0; x < width; ++x) {
+            const usize i = (static_cast<usize>(y) * width + x) * 4;
+            rgba[i + 0] = static_cast<u8>((x * 7 + y * 3) & 255);
+            rgba[i + 1] = static_cast<u8>((y * 11) & 255);
+            rgba[i + 2] = static_cast<u8>((x * 5 ^ y * 13) & 255);
+            rgba[i + 3] = 255;
+        }
+    }
+    std::string error;
+    const auto encoded = render::encode_png(width, height, rgba, &error);
+    REQUIRE(error.empty());
+    REQUIRE(!encoded.empty());
+
+    int dw = 0, dh = 0, comp = 0;
+    stbi_uc* decoded = stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &dw, &dh, &comp, 4);
+    REQUIRE(decoded != nullptr);
+    REQUIRE(dw == static_cast<int>(width));
+    REQUIRE(dh == static_cast<int>(height));
+    REQUIRE(std::memcmp(decoded, rgba.data(), rgba.size()) == 0);
+    stbi_image_free(decoded);
 }

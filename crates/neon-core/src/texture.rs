@@ -138,6 +138,74 @@ fn check_size(width: usize, height: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn target_size(mut width: usize, mut height: usize) -> (usize, usize) {
+    while width.max(height) > MAX_SIDE {
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    (width, height)
+}
+
+struct Downsampler {
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    accum: Vec<[u32; 4]>,
+}
+
+impl Downsampler {
+    fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Self {
+        Self {
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            accum: vec![[0; 4]; dst_w * dst_h],
+        }
+    }
+
+    fn push_row(&mut self, y: usize, row: &[u8], step: usize) {
+        let dy = ((y * self.dst_h) / self.src_h).min(self.dst_h - 1);
+        let out_row = dy * self.dst_w;
+        for x in 0..self.src_w {
+            let dx = ((x * self.dst_w) / self.src_w).min(self.dst_w - 1);
+            let p = &row[x * step..(x + 1) * step];
+            let slot = &mut self.accum[out_row + dx];
+            if step < 3 {
+                let v = u32::from(p[0]);
+                slot[0] += v;
+                slot[1] += v;
+                slot[2] += v;
+            } else {
+                slot[0] += u32::from(p[0]);
+                slot[1] += u32::from(p[1]);
+                slot[2] += u32::from(p[2]);
+            }
+            slot[3] += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<[u8; 3]> {
+        self.accum
+            .into_iter()
+            .map(|s| {
+                if s[3] == 0 {
+                    [0; 3]
+                } else {
+                    let n = s[3];
+                    let half = n / 2;
+                    [
+                        ((s[0] + half) / n) as u8,
+                        ((s[1] + half) / n) as u8,
+                        ((s[2] + half) / n) as u8,
+                    ]
+                }
+            })
+            .collect()
+    }
+}
+
 fn decode_png(bytes: &[u8]) -> Result<Texture, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -147,6 +215,46 @@ fn decode_png(bytes: &[u8]) -> Result<Texture, String> {
         reader.info().height as usize,
     );
     check_size(width, height)?;
+    let (dst_w, dst_h) = target_size(width, height);
+    let color_type = reader.output_color_type().0;
+    let step = match color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err("indexed PNG was not expanded".into()),
+    };
+    if !reader.info().interlaced {
+        if (dst_w, dst_h) == (width, height) {
+            let mut pixels = Vec::with_capacity(width * height);
+            while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
+                for p in row.data().chunks_exact(step) {
+                    pixels.push(if step < 3 {
+                        [p[0]; 3]
+                    } else {
+                        [p[0], p[1], p[2]]
+                    });
+                }
+            }
+            if pixels.len() != width * height {
+                return Err("PNG ended before all rows were decoded".into());
+            }
+            return Texture::new(width, height, pixels);
+        }
+        let mut downsampler = Downsampler::new(width, height, dst_w, dst_h);
+        let mut y = 0usize;
+        while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
+            if y >= height {
+                break;
+            }
+            downsampler.push_row(y, row.data(), step);
+            y += 1;
+        }
+        if y != height {
+            return Err("PNG ended before all rows were decoded".into());
+        }
+        return Texture::new(dst_w, dst_h, downsampler.finish());
+    }
     let mut data = vec![0; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
     let step = match frame.color_type {
@@ -156,6 +264,16 @@ fn decode_png(bytes: &[u8]) -> Result<Texture, String> {
         png::ColorType::Rgba => 4,
         png::ColorType::Indexed => return Err("indexed PNG was not expanded".into()),
     };
+    if (dst_w, dst_h) != (width, height) {
+        let mut downsampler = Downsampler::new(width, height, dst_w, dst_h);
+        let stride = width * step;
+        for y in 0..height {
+            let start = y * stride;
+            downsampler.push_row(y, &data[start..start + stride], step);
+        }
+        drop(data);
+        return Texture::new(dst_w, dst_h, downsampler.finish());
+    }
     let pixels = data[..frame.buffer_size()]
         .chunks_exact(step)
         .map(|p| {
@@ -178,6 +296,17 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Texture, String> {
     let (width, height) = (width as usize, height as usize);
     check_size(width, height)?;
     let data = decoder.decode().map_err(|e| format!("{e:?}"))?;
+    let (dst_w, dst_h) = target_size(width, height);
+    if (dst_w, dst_h) != (width, height) {
+        let mut downsampler = Downsampler::new(width, height, dst_w, dst_h);
+        let stride = width * 3;
+        for y in 0..height {
+            let start = y * stride;
+            downsampler.push_row(y, &data[start..start + stride], 3);
+        }
+        drop(data);
+        return Texture::new(dst_w, dst_h, downsampler.finish());
+    }
     let pixels = data.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
     Texture::new(width, height, pixels)
 }
@@ -215,5 +344,37 @@ mod tests {
         assert!(Texture::decode(b"not an image").is_err());
         assert!(Texture::decode(&bytes[..20]).is_err());
         assert!(Texture::new(3, 3, vec![[0; 3]]).is_err());
+    }
+
+    #[test]
+    fn streams_oversized_and_indexed_pngs() {
+        // Oversized width (2048x2) must stream directly down to MAX_SIDE (1024x1).
+        let mut big = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut big, 2048, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![180u8; 2048 * 2 * 3]).unwrap();
+        }
+        let tex = Texture::decode(&big).unwrap();
+        assert_eq!(tex.size(), (1024, 1));
+        let s = tex.sample([0.5, 0.5], 0.0);
+        assert!(s[0] > 0.4 && s[0] < 0.5 && s[1] > 0.4 && s[1] < 0.5);
+
+        // Indexed PNG must expand using output_color_type(), not header Indexed.
+        let mut indexed = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut indexed, 2, 1);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0, 1]).unwrap();
+        }
+        let itex = Texture::decode(&indexed).unwrap();
+        assert_eq!(itex.size(), (2, 1));
+        assert_eq!(itex.sample([0.25, 0.5], 0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(itex.sample([0.75, 0.5], 0.0), [0.0, 1.0, 0.0]);
     }
 }

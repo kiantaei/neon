@@ -21,17 +21,51 @@
 #include "render/primitives.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace neon {
 namespace render {
 namespace {
+
+template<typename T>
+void shrink_bounded(std::vector<T>& vec, usize keep_min) {
+    const usize max_keep = std::max(vec.size() * 3, keep_min);
+    if (vec.capacity() > max_keep) vec.shrink_to_fit();
+}
+
+f32 srgb_to_linear_u8(u8 byte) {
+    static const std::array<f32, 256> lut = [] {
+        std::array<f32, 256> table{};
+        for (usize i = 0; i < 256; ++i) {
+            const f32 c = static_cast<f32>(i) / 255.0f;
+            table[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return table;
+    }();
+    return lut[byte];
+}
+
+u8 linear_to_srgb_u8(f32 value) {
+    static const std::array<u8, 4097> lut = [] {
+        std::array<u8, 4097> table{};
+        for (usize i = 0; i <= 4096; ++i) {
+            const f32 x = static_cast<f32>(i) / 4096.0f;
+            table[i] = static_cast<u8>(std::lround(std::pow(x, 1.0f / 2.2f) * 255.0f));
+        }
+        return table;
+    }();
+    if (!(value > 0.0f)) return 0;
+    if (value >= 1.0f) return 255;
+    return lut[static_cast<usize>(value * 4096.0f + 0.5f)];
+}
 
 using math::Vec3;
 
@@ -127,8 +161,8 @@ Vec3 sample_map(const GlbTexture& map, math::Vec2 uv, bool srgb) {
         const usize offset = (static_cast<usize>(row) * map.width + col) * 4;
         Vec3 value;
         for (int i = 0; i < 3; ++i) {
-            const f32 c = map.rgba[offset + i] / 255.0f;
-            value[i] = !srgb ? c : (c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f));
+            const u8 byte = map.rgba[offset + i];
+            value[i] = srgb ? srgb_to_linear_u8(byte) : (byte / 255.0f);
         }
         return value;
     };
@@ -502,7 +536,7 @@ struct Renderer::Impl {
         const f32 alpha = rough * rough;
 
         Vec3 color = diffuse ? Vec3{} : mat.emission;
-        if (mat.emission_map) color = vmul(color, sample_map(*mat.emission_map, uv, true));
+        if (!diffuse && mat.emission_map) color = vmul(color, sample_map(*mat.emission_map, uv, true));
 
         // Direct emission is sampled separately from the diffuse bounce.
         if (!diffuse && !emitters.empty() && metal < 1.0f)
@@ -607,10 +641,15 @@ void Renderer::prepare(const RenderScene& scene) {
     im.settings = scene.settings;
     im.daylight.prepare(im.settings, im.lights);
     im.mesh_count = scene.meshes.size();
+    usize total_tris = 0;
+    for (const Mesh& mesh : scene.meshes) total_tris += mesh.indices.size() / 3;
+    im.tris.reserve(total_tris);
+    std::vector<Vec3> wp, wn;
     for (usize m = 0; m < scene.meshes.size(); ++m) {
         const Mesh& mesh = scene.meshes[m];
         const math::Mat4 normal_matrix = mesh.transform.inverted().transposed();
-        std::vector<Vec3> wp(mesh.vertices.size()), wn(mesh.vertices.size());
+        wp.resize(mesh.vertices.size());
+        wn.resize(mesh.vertices.size());
         for (usize i = 0; i < mesh.vertices.size(); ++i) {
             wp[i] = mesh.transform.transform_point(mesh.vertices[i].position);
             const math::Vec4 nv = normal_matrix * math::Vec4{mesh.vertices[i].normal.x, mesh.vertices[i].normal.y,
@@ -635,6 +674,10 @@ void Renderer::prepare(const RenderScene& scene) {
     }
     im.build_emitters();
     im.build_bvh();
+    shrink_bounded(im.tris, 4096);
+    shrink_bounded(im.order, 4096);
+    shrink_bounded(im.nodes, 2048);
+    shrink_bounded(im.emitters, 1024);
     telemetry_.meshes = im.mesh_count;
     telemetry_.triangles = im.tris.size();
     telemetry_.lights = im.lights.size();
@@ -663,13 +706,17 @@ Framebuffer Renderer::render_vulkan(const RenderScene& scene) {
         append(node.hi, std::bit_cast<float>(node.count));
     }
     // Store each embedded image once, followed by its packed RGBA8 pixels.
+    std::unordered_map<const GlbTexture*, u32> packed_textures;
     const auto pack_texture = [&](const auto& map) -> u32 {
         if (!map || !map->valid()) return 0;
+        if (const auto found = packed_textures.find(map.get()); found != packed_textures.end())
+            return found->second;
         const auto offset = static_cast<u32>(data.size());
         data.emplace_back(static_cast<float>(map->width), static_cast<float>(map->height), 0.f, 0.f);
         const usize first = data.size();
         data.resize(first + (map->rgba.size() + 15) / 16);
         std::memcpy(data.data() + first, map->rgba.data(), map->rgba.size());
+        packed_textures.emplace(map.get(), offset);
         return offset;
     };
     struct TextureOffsets { u32 base, normal, emission; };
@@ -740,7 +787,8 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     Framebuffer fb;
     fb.width = std::max<u32>(1, s.width);
     fb.height = std::max<u32>(1, s.height);
-    fb.pixels.assign(static_cast<usize>(fb.width) * fb.height * 4, 255);
+    const usize pixel_count = static_cast<usize>(fb.width) * fb.height;
+    fb.pixels.resize(pixel_count * 4);
 
     im.counters.primary = 0;
     im.counters.shadow = 0;
@@ -754,101 +802,169 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     const f32 aspect = static_cast<f32>(fb.width) / static_cast<f32>(fb.height);
     const u32 spp = std::max<u32>(1, s.samples_per_pixel);
 
-    std::vector<f32> lum(static_cast<usize>(fb.width) * fb.height, 0.0f);
     const bool filter = s.indirect_diffuse && spp > 1;
-    std::vector<Impl::Lighting> layers(filter ? lum.size() : 0);
-    std::vector<Vec3> direct(filter ? lum.size() : 0);
-    std::atomic<u32> next_row{0};
     unsigned hw = std::thread::hardware_concurrency();
     u32 workers = s.worker_threads > 0 ? s.worker_threads : std::max(1u, hw);
     workers = std::min<u32>(workers, fb.height);
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto write_pixel = [&](usize idx, Vec3 c) {
-        const Vec3 mapped = im.tonemap(c);
-        auto to8 = [](f32 value) {
-            const f32 srgb = std::pow(clamp01(value), 1.0f / 2.2f);
-            return static_cast<u8>(std::lround(srgb * 255.0f));
-        };
-        fb.pixels[idx * 4 + 0] = to8(mapped.x);
-        fb.pixels[idx * 4 + 1] = to8(mapped.y);
-        fb.pixels[idx * 4 + 2] = to8(mapped.z);
-        fb.pixels[idx * 4 + 3] = 255;
-        lum[idx] = 0.2126f * mapped.x + 0.7152f * mapped.y + 0.0722f * mapped.z;
-    };
-    auto worker = [&]() {
-        usize primary = 0, shadows = 0, bounces = 0, tests = 0;
-        for (;;) {
-            const u32 y = next_row.fetch_add(1, std::memory_order_relaxed);
-            if (y >= fb.height) break;
-            for (u32 x = 0; x < fb.width; ++x) {
-                Rng rng(y * fb.width + x + 1);
-                Vec3 accum{0, 0, 0};
-                const usize idx = static_cast<usize>(y) * fb.width + x;
-                for (u32 sIdx = 0; sIdx < spp; ++sIdx) {
-                    const f32 jx = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
-                    const f32 jy = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
-                    const f32 px = (static_cast<f32>(x) + 0.5f + jx) / static_cast<f32>(fb.width);
-                    const f32 py = (static_cast<f32>(y) + 0.5f + jy) / static_cast<f32>(fb.height);
-                    const f32 u = (2.0f * px - 1.0f) * aspect * tan_half;
-                    const f32 v = (1.0f - 2.0f * py) * tan_half;
-                    const Vec3 offset = right * u + up * v;
-                    const Vec3 dir = ortho ? forward : (forward + offset).normalized();
-                    const f32 cosine = std::max(0.001f, math::dot(dir, forward));
-                    const Vec3 origin = im.camera.position + (ortho ? offset : Vec3{}) +
-                                        dir * (im.camera.near_clip / cosine);
-                    const f32 limit = (im.camera.far_clip - im.camera.near_clip) / cosine;
-                    ++primary;
-                    accum += im.trace(origin, dir, 0, rng, bounces, shadows, tests, false,
-                                      filter ? &layers[idx] : nullptr, limit);
-                }
-                Vec3 c = accum * (1.0f / static_cast<f32>(spp));
-                if (filter) {
-                    direct[idx] = c;
-                    layers[idx].indirect *= 1.0f / static_cast<f32>(spp);
-                    continue;
-                }
-                write_pixel(idx, c);
+    struct LumStats {
+        bool any = false;
+        f32 min_v = kInf;
+        f32 max_v = -kInf;
+        double sum = 0.0;
+        void add(f32 v) {
+            if (!any) {
+                any = true;
+                min_v = max_v = v;
+            } else {
+                min_v = std::min(min_v, v);
+                max_v = std::max(max_v, v);
+            }
+            sum += v;
+        }
+        void merge(const LumStats& other) {
+            if (!other.any) return;
+            if (!any) {
+                *this = other;
+            } else {
+                min_v = std::min(min_v, other.min_v);
+                max_v = std::max(max_v, other.max_v);
+                sum += other.sum;
             }
         }
-        im.counters.primary += primary;
-        im.counters.shadow += shadows;
-        im.counters.bounce += bounces;
-        im.counters.tri_tests += tests;
     };
 
-    std::vector<std::thread> pool;
-    for (u32 i = 1; i < workers; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& t : pool) t.join();
-    // Filter only bounced light. Reject neighbours across silhouettes and material edges.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto write_pixel = [&](usize idx, Vec3 c, LumStats& stats) {
+        const Vec3 mapped = im.tonemap(c);
+        fb.pixels[idx * 4 + 0] = linear_to_srgb_u8(mapped.x);
+        fb.pixels[idx * 4 + 1] = linear_to_srgb_u8(mapped.y);
+        fb.pixels[idx * 4 + 2] = linear_to_srgb_u8(mapped.z);
+        fb.pixels[idx * 4 + 3] = 255;
+        stats.add(0.2126f * mapped.x + 0.7152f * mapped.y + 0.0722f * mapped.z);
+    };
+
+    LumStats total_lum;
+    auto trace_row_range = [&](u32 row_begin, u32 row_end, u32 halo_start,
+                               std::vector<Impl::Lighting>& layers, std::vector<Vec3>& direct) {
+        if (row_begin >= row_end) return;
+        std::atomic<u32> next_row{row_begin};
+        const u32 band_workers = std::min<u32>(workers, row_end - row_begin);
+        std::vector<LumStats> worker_lum(band_workers);
+        auto worker = [&](u32 wid) {
+            usize primary = 0, shadows = 0, bounces = 0, tests = 0;
+            LumStats local_lum;
+            for (;;) {
+                const u32 y = next_row.fetch_add(1, std::memory_order_relaxed);
+                if (y >= row_end) break;
+                const usize local_row = static_cast<usize>(y - halo_start) * fb.width;
+                for (u32 x = 0; x < fb.width; ++x) {
+                    Rng rng(y * fb.width + x + 1);
+                    Vec3 accum{0, 0, 0};
+                    const usize local_idx = local_row + x;
+                    if (filter) layers[local_idx] = Impl::Lighting{};
+                    for (u32 sIdx = 0; sIdx < spp; ++sIdx) {
+                        const f32 jx = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
+                        const f32 jy = (rng.uniform() - 0.5f) * (spp > 1 ? 1.0f : 0.0f);
+                        const f32 px = (static_cast<f32>(x) + 0.5f + jx) / static_cast<f32>(fb.width);
+                        const f32 py = (static_cast<f32>(y) + 0.5f + jy) / static_cast<f32>(fb.height);
+                        const f32 u = (2.0f * px - 1.0f) * aspect * tan_half;
+                        const f32 v = (1.0f - 2.0f * py) * tan_half;
+                        const Vec3 offset = right * u + up * v;
+                        const Vec3 dir = ortho ? forward : (forward + offset).normalized();
+                        const f32 cosine = std::max(0.001f, math::dot(dir, forward));
+                        const Vec3 origin = im.camera.position + (ortho ? offset : Vec3{}) +
+                                            dir * (im.camera.near_clip / cosine);
+                        const f32 limit = (im.camera.far_clip - im.camera.near_clip) / cosine;
+                        ++primary;
+                        accum += im.trace(origin, dir, 0, rng, bounces, shadows, tests, false,
+                                          filter ? &layers[local_idx] : nullptr, limit);
+                    }
+                    Vec3 c = accum * (1.0f / static_cast<f32>(spp));
+                    if (filter) {
+                        direct[local_idx] = c;
+                        layers[local_idx].indirect *= 1.0f / static_cast<f32>(spp);
+                        continue;
+                    }
+                    write_pixel(static_cast<usize>(y) * fb.width + x, c, local_lum);
+                }
+            }
+            worker_lum[wid] = local_lum;
+            im.counters.primary += primary;
+            im.counters.shadow += shadows;
+            im.counters.bounce += bounces;
+            im.counters.tri_tests += tests;
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve(band_workers > 1 ? band_workers - 1 : 0);
+        for (u32 i = 1; i < band_workers; ++i) pool.emplace_back(worker, i);
+        worker(0);
+        for (auto& t : pool) t.join();
+        if (!filter) {
+            for (const auto& st : worker_lum) total_lum.merge(st);
+        }
+    };
+
     if (filter) {
-        for (u32 y = 0; y < fb.height; ++y) {
-            for (u32 x = 0; x < fb.width; ++x) {
-                const usize idx = static_cast<usize>(y) * fb.width + x;
-                const auto& center = layers[idx];
-                Vec3 sum = center.indirect;
-                f32 weight = 1.0f;
-                if (center.depth > 0) {
-                    for (int dy = -2; dy <= 2; ++dy) {
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            if (!dx && !dy) continue;
-                            const u32 row = y + dy, col = x + dx;
-                            if (row >= fb.height || col >= fb.width) continue;
-                            const auto& other = layers[static_cast<usize>(row) * fb.width + col];
-                            if (std::fabs(other.depth - center.depth) > center.depth * 0.025f ||
-                                math::dot(other.normal, center.normal) < 0.94f ||
-                                (other.albedo - center.albedo).length() > 0.12f) continue;
-                            const f32 factor = 1.0f / (1.0f + dx * dx + dy * dy);
-                            sum += other.indirect * factor;
-                            weight += factor;
+        // Process the bilateral GI filter in 64-row bands (+2 halo rows top/bottom)
+        // so 4K renders use ~14 MB instead of >400 MB for full-frame GI buffers.
+        constexpr u32 kFilterBand = 64;
+        const u32 buf_rows = std::min<u32>(fb.height, kFilterBand + 4);
+        std::vector<Impl::Lighting> layers(static_cast<usize>(buf_rows) * fb.width);
+        std::vector<Vec3> direct(static_cast<usize>(buf_rows) * fb.width);
+        u32 prev_halo_start = 0;
+        u32 prev_halo_end = 0;
+        for (u32 band_start = 0; band_start < fb.height; band_start += kFilterBand) {
+            const u32 band_end = std::min<u32>(fb.height, band_start + kFilterBand);
+            const u32 halo_start = band_start >= 2 ? band_start - 2 : 0;
+            const u32 halo_end = std::min<u32>(fb.height, band_end + 2);
+            if (band_start > 0 && prev_halo_end > halo_start) {
+                const u32 keep_rows = prev_halo_end - halo_start;
+                const usize src_off = static_cast<usize>(halo_start - prev_halo_start) * fb.width;
+                const usize count = static_cast<usize>(keep_rows) * fb.width;
+                std::copy_n(layers.data() + src_off, count, layers.data());
+                std::copy_n(direct.data() + src_off, count, direct.data());
+            }
+            const u32 trace_start = std::max(halo_start, prev_halo_end);
+            trace_row_range(trace_start, halo_end, halo_start, layers, direct);
+            // Filter only bounced light. Reject neighbours across silhouettes and material edges.
+            for (u32 y = band_start; y < band_end; ++y) {
+                const usize local_row = static_cast<usize>(y - halo_start) * fb.width;
+                for (u32 x = 0; x < fb.width; ++x) {
+                    const usize local_idx = local_row + x;
+                    const auto& center = layers[local_idx];
+                    Vec3 sum = center.indirect;
+                    f32 weight = 1.0f;
+                    if (center.depth > 0) {
+                        for (int dy = -2; dy <= 2; ++dy) {
+                            for (int dx = -2; dx <= 2; ++dx) {
+                                if (!dx && !dy) continue;
+                                const i64 row = static_cast<i64>(y) + dy;
+                                const i64 col = static_cast<i64>(x) + dx;
+                                if (row < 0 || row >= static_cast<i64>(fb.height) ||
+                                    col < 0 || col >= static_cast<i64>(fb.width)) continue;
+                                const auto& other = layers[static_cast<usize>(static_cast<u32>(row) - halo_start) * fb.width + static_cast<u32>(col)];
+                                if (std::fabs(other.depth - center.depth) > center.depth * 0.025f ||
+                                    math::dot(other.normal, center.normal) < 0.94f ||
+                                    (other.albedo - center.albedo).length() > 0.12f) continue;
+                                const f32 factor = 1.0f / (1.0f + dx * dx + dy * dy);
+                                sum += other.indirect * factor;
+                                weight += factor;
+                            }
                         }
                     }
+                    const f32 fog = std::exp(-s.fog_density * center.depth);
+                    write_pixel(static_cast<usize>(y) * fb.width + x, direct[local_idx] + sum * (fog / weight), total_lum);
                 }
-                const f32 fog = std::exp(-s.fog_density * center.depth);
-                write_pixel(idx, direct[idx] + sum * (fog / weight));
             }
+            prev_halo_start = halo_start;
+            prev_halo_end = halo_end;
         }
+    } else {
+        std::vector<Impl::Lighting> no_layers;
+        std::vector<Vec3> no_direct;
+        trace_row_range(0, fb.height, 0, no_layers, no_direct);
     }
     const auto t1 = std::chrono::steady_clock::now();
 
@@ -861,12 +977,10 @@ Framebuffer Renderer::render(const RenderScene& scene) {
     telemetry_.worker_threads = workers;
     telemetry_.gpu_devices_detected = detect_gpu_devices();
     telemetry_.gpu_backend_status = "not configured: CPU ray tracing used";
-    if (!lum.empty()) {
-        telemetry_.min_luminance = *std::min_element(lum.begin(), lum.end());
-        telemetry_.max_luminance = *std::max_element(lum.begin(), lum.end());
-        double sum = 0.0;
-        for (f32 value : lum) sum += value;
-        telemetry_.average_luminance = static_cast<f32>(sum / static_cast<double>(lum.size()));
+    if (total_lum.any) {
+        telemetry_.min_luminance = total_lum.min_v;
+        telemetry_.max_luminance = total_lum.max_v;
+        telemetry_.average_luminance = static_cast<f32>(total_lum.sum / static_cast<double>(pixel_count));
     }
     return fb;
 }

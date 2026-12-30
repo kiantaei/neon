@@ -372,8 +372,8 @@ impl MeshCache {
 
     /// Clears cached trees (call if meshes are replaced in place).
     pub fn clear(&mut self) {
-        self.trees.clear();
-        self.sigs.clear();
+        self.trees = Vec::new();
+        self.sigs = Vec::new();
     }
 
     fn sync(&mut self, meshes: &[Mesh]) {

@@ -301,13 +301,13 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
             const math::Mat4 extra_transform = transform_from_json(entry["transform"]);
             for (auto& item : doc.meshes) {
                 Mesh sub;
-                sub.vertices = item.mesh.vertices;
-                sub.indices = item.mesh.indices;
+                sub.vertices = std::move(item.mesh.vertices);
+                sub.indices = std::move(item.mesh.indices);
                 sub.transform = extra_transform * item.mesh.transform;
                 sub.double_sided = item.mesh.double_sided ||
                                    (entry["double_sided"].is_bool() && entry["double_sided"].as_bool());
                 Material mat = entry.contains("material")
-                    ? material_from_json(entry["material"]) : item.material;
+                    ? material_from_json(entry["material"]) : std::move(item.material);
                 if (!entry.contains("material")) {
                     if (item.base_color_texture.valid())
                         mat.base_map = std::make_shared<GlbTexture>(std::move(item.base_color_texture));
@@ -317,7 +317,7 @@ bool load_render_scene(const json::Value& root, RenderScene& scene, std::string*
                         mat.emission_map = std::make_shared<GlbTexture>(std::move(item.emissive_texture));
                 }
                 scene.meshes.push_back(std::move(sub));
-                scene.materials.push_back(mat);
+                scene.materials.push_back(std::move(mat));
             }
             continue;
         } else {

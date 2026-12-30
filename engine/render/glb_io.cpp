@@ -216,7 +216,9 @@ public:
             if (uri.empty()) {
                 if (i != 0 || !have_bin) throw GlbError("glTF buffer has no URI and no BIN chunk");
                 if (byte_length > bin_chunk.size()) throw GlbError("BIN chunk smaller than buffer.byteLength");
-                buffers_[i].assign(bin_chunk.begin(), bin_chunk.begin() + static_cast<usize>(byte_length));
+                buffers_[i] = std::move(bin_chunk);
+                buffers_[i].resize(static_cast<usize>(byte_length));
+                have_bin = false;
             } else if (uri.rfind("data:", 0) == 0) {
                 if (!decode_base64(uri, buffers_[i])) throw GlbError("invalid base64 buffer data URI");
                 if (buffers_[i].size() < byte_length) throw GlbError("data URI smaller than buffer.byteLength");

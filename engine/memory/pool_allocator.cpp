@@ -54,10 +54,10 @@ void* PoolAllocator::allocate(usize size, usize align) {
     if (!free_list_) return nullptr;
 
     void* block = free_list_;
-    free_list_ = *reinterpret_cast<void**>(block);
     const usize offset = static_cast<u8*>(block) - buffer_;
     const usize index = offset / block_size_;
     if (index >= allocated_.size() || allocated_[index] != 0) return nullptr;
+    free_list_ = *reinterpret_cast<void**>(block);
     allocated_[index] = 1;
     ++used_blocks_;
     std::memset(block, 0, block_size_);

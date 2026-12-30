@@ -1013,14 +1013,17 @@ impl Frame {
 
     /// Encodes the frame as an in-memory PNG.
     pub fn to_png(&self) -> io::Result<Vec<u8>> {
-        let mut raw = Vec::with_capacity(self.height * (self.width * 4 + 1));
-        for y in 0..self.height {
-            raw.push(0); // filter: none
-            let row = y * self.width * 4;
-            raw.extend_from_slice(&self.pixels[row..row + self.width * 4]);
-        }
+        let stride = self.width * 4;
+        let row_raw_len = stride + 1;
+        let raw_len = self.height * row_raw_len;
+        let block_count = if raw_len == 0 {
+            1
+        } else {
+            raw_len.div_ceil(65_535)
+        };
+        let idat_len = 2 + raw_len + block_count * 5 + 4;
 
-        let mut png = Vec::new();
+        let mut png = Vec::with_capacity(8 + (12 + 13) + (12 + idat_len) + 12);
         png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
         let mut header = Vec::with_capacity(13);
@@ -1029,21 +1032,69 @@ impl Frame {
         header.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, no interlace
         push_chunk(&mut png, b"IHDR", &header);
 
-        let mut zlib = Vec::with_capacity(raw.len() + 16);
-        zlib.extend_from_slice(&[0x78, 0x01]);
-        for (index, block) in raw.chunks(65_535).enumerate() {
-            let last = index == raw.len().div_ceil(65_535).saturating_sub(1);
-            zlib.push(if last { 1 } else { 0 });
-            let length = block.len() as u16;
-            zlib.extend_from_slice(&length.to_le_bytes());
-            zlib.extend_from_slice(&(!length).to_le_bytes());
-            zlib.extend_from_slice(block);
+        // Stream IDAT (zlib header + stored deflate blocks + Adler32) directly
+        // into `png` so encoding keeps peak memory near 1x the image size.
+        png.extend_from_slice(&(idat_len as u32).to_be_bytes());
+        let idat_tag = b"IDAT";
+        png.extend_from_slice(idat_tag);
+        let mut idat_crc = crc32_update(0xffff_ffff, idat_tag);
+
+        let zlib_header = [0x78u8, 0x01];
+        png.extend_from_slice(&zlib_header);
+        idat_crc = crc32_update(idat_crc, &zlib_header);
+
+        let (mut adler_a, mut adler_b) = (1u32, 0u32);
+        if raw_len == 0 {
+            let empty_block = [1u8, 0, 0, 0xff, 0xff];
+            png.extend_from_slice(&empty_block);
+            idat_crc = crc32_update(idat_crc, &empty_block);
+        } else {
+            let mut cursor = 0usize;
+            while cursor < raw_len {
+                let block_len = (raw_len - cursor).min(65_535);
+                let last = cursor + block_len >= raw_len;
+                let len_u16 = block_len as u16;
+                let nlen_u16 = !len_u16;
+                let block_hdr = [
+                    if last { 1 } else { 0 },
+                    len_u16 as u8,
+                    (len_u16 >> 8) as u8,
+                    nlen_u16 as u8,
+                    (nlen_u16 >> 8) as u8,
+                ];
+                png.extend_from_slice(&block_hdr);
+                idat_crc = crc32_update(idat_crc, &block_hdr);
+
+                let mut remaining = block_len;
+                let mut pos = cursor;
+                while remaining > 0 {
+                    let row = pos / row_raw_len;
+                    let col = pos % row_raw_len;
+                    if col == 0 {
+                        let filter = [0u8];
+                        png.push(0);
+                        idat_crc = crc32_update(idat_crc, &filter);
+                        adler32_update(&mut adler_a, &mut adler_b, &filter);
+                        pos += 1;
+                        remaining -= 1;
+                    } else {
+                        let take = remaining.min(row_raw_len - col);
+                        let start = row * stride + (col - 1);
+                        let slice = &self.pixels[start..start + take];
+                        png.extend_from_slice(slice);
+                        idat_crc = crc32_update(idat_crc, slice);
+                        adler32_update(&mut adler_a, &mut adler_b, slice);
+                        pos += take;
+                        remaining -= take;
+                    }
+                }
+                cursor += block_len;
+            }
         }
-        if raw.is_empty() {
-            zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-        }
-        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-        push_chunk(&mut png, b"IDAT", &zlib);
+        let adler_bytes = ((adler_b << 16) | adler_a).to_be_bytes();
+        png.extend_from_slice(&adler_bytes);
+        idat_crc = crc32_update(idat_crc, &adler_bytes);
+        png.extend_from_slice(&(!idat_crc).to_be_bytes());
         push_chunk(&mut png, b"IEND", &[]);
         Ok(png)
     }
@@ -1077,6 +1128,10 @@ pub fn render_cached(
     let focal = (camera.fov_y * 0.5).tan();
     prepare_triangles_into(scene, camera, render_width, render_height, &mut cache.prepared);
     let tri_count = cache.prepared.len();
+    let max_prepared = tri_count.saturating_mul(3).max(4096);
+    if cache.prepared.capacity() > max_prepared {
+        cache.prepared.shrink_to(tri_count.max(1024));
+    }
 
     let threads = resolve_threads(settings.threads, render_height);
     let light = scene.light;
@@ -1136,6 +1191,7 @@ pub fn render_cached(
     });
 
     let active_hdr: &mut Vec<[f32; 3]> = if sampling == 1 {
+        cache.hdr_down = Vec::new();
         &mut cache.hdr_full
     } else {
         downsample_hdr_into(
@@ -1161,6 +1217,7 @@ pub fn render_cached(
         );
         &mut cache.hdr_scaled
     } else {
+        cache.hdr_scaled = Vec::new();
         active_hdr
     };
 
@@ -1175,6 +1232,9 @@ pub fn render_cached(
             &mut cache.bloom_bright,
             &mut cache.bloom_temp,
         );
+    } else {
+        cache.bloom_bright = Vec::new();
+        cache.bloom_temp = Vec::new();
     }
 
     postprocess_tonemap_into(final_hdr, out_width, out_height, &settings, &mut cache.pixels);
@@ -2177,7 +2237,7 @@ fn resample_bilinear_hdr_into(
     dh: usize,
     out: &mut Vec<[f32; 3]>,
 ) {
-    out.resize(dw * dh, [0.0; 3]);
+    resize_bounded(out, dw * dh, [0.0; 3]);
     let sx_scale = sw as f32 / dw as f32;
     let sy_scale = sh as f32 / dh as f32;
     for y in 0..dh {
@@ -2438,30 +2498,46 @@ fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let start = png.len();
     png.extend_from_slice(kind);
     png.extend_from_slice(data);
-    let crc = crc32(&png[start..]);
+    let crc = !crc32_update(0xffff_ffff, &png[start..]);
     png.extend_from_slice(&crc.to_be_bytes());
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for n in 0..256u32 {
+            let mut c = n;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            table[n as usize] = c;
         }
-    }
-    !crc
+        table
+    })
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for byte in data {
-        a = (a + *byte as u32) % 65_521;
-        b = (b + a) % 65_521;
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    let table = crc32_table();
+    for &byte in data {
+        crc = table[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
-    (b << 16) | a
+    crc
+}
+
+fn adler32_update(a: &mut u32, b: &mut u32, data: &[u8]) {
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            *a += byte as u32;
+            *b += *a;
+        }
+        *a %= 65_521;
+        *b %= 65_521;
+    }
 }
 
 #[cfg(test)]
@@ -2890,6 +2966,21 @@ mod tests {
             "oversized hdr_full buffer stayed pinned at {}",
             cache.hdr_full.capacity()
         );
+        assert_eq!(cache.hdr_down.capacity(), 0);
+        assert!(
+            cache.hdr_scaled.capacity() <= 65_536,
+            "oversized hdr_scaled buffer stayed pinned at {}",
+            cache.hdr_scaled.capacity()
+        );
+        assert_eq!(cache.bloom_bright.capacity(), 0);
+        assert_eq!(cache.bloom_temp.capacity(), 0);
+        assert_eq!(cache.fxaa_dst.capacity(), 0);
+
+        // Native-scale pass with bloom/SSAA/FXAA off frees hdr_scaled as well.
+        let mut native = small;
+        native.render_scale = 1.0;
+        let _ = render_cached(&scene, &cam, native, &mut cache);
+        assert_eq!(cache.hdr_scaled.capacity(), 0);
 
         // Clearing releases everything back to zero heap capacity.
         cache.clear_all();
@@ -2899,5 +2990,33 @@ mod tests {
         assert_eq!(cache.bloom_temp.capacity(), 0);
         assert_eq!(cache.prepared.capacity(), 0);
         assert_eq!(cache.pixels.capacity(), 0);
+    }
+
+    #[test]
+    fn streaming_png_round_trips_across_multiple_deflate_blocks() {
+        let (width, height) = (200usize, 100usize);
+        let mut pixels = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                pixels[i] = ((x * 7 + y * 3) & 255) as u8;
+                pixels[i + 1] = ((y * 11) & 255) as u8;
+                pixels[i + 2] = ((x * 5 ^ y * 13) & 255) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        let frame = Frame {
+            width,
+            height,
+            pixels: pixels.clone(),
+            triangles: 0,
+        };
+        let encoded = frame.to_png().unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
+        let mut reader = decoder.read_info().unwrap();
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!((info.width as usize, info.height as usize), (width, height));
+        assert_eq!(&decoded[..info.buffer_size()], &pixels[..]);
     }
 }

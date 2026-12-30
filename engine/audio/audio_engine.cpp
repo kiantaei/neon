@@ -305,8 +305,8 @@ AudioBuffer AudioEngine::render(usize frames) {
     buffer.frames = frames;
     buffer.samples.assign(frames * 2, 0.0f);
 
-    std::vector<SpatialParameters> spatial(sources_.size());
-    std::vector<bool> render_source(sources_.size(), false);
+    spatial_scratch_.resize(sources_.size());
+    render_source_scratch_.assign(sources_.size(), 0);
     usize active = 0;
     for (usize i = 0; i < sources_.size(); ++i) {
         auto& slot = sources_[i];
@@ -319,28 +319,28 @@ AudioBuffer AudioEngine::render(usize frames) {
             continue;
         }
         if (slot.source.age_seconds != static_cast<f32>(slot.elapsed)) slot.elapsed = slot.source.age_seconds;
-        spatial[i] = compute_spatial(slot.source);
-        render_source[i] = true;
+        spatial_scratch_[i] = compute_spatial(slot.source);
+        render_source_scratch_[i] = 1;
         ++active;
     }
 
     for (usize frame = 0; frame < frames; ++frame) {
         for (usize i = 0; i < sources_.size(); ++i) {
-            if (!render_source[i]) continue;
+            if (!render_source_scratch_[i]) continue;
             auto& slot = sources_[i];
             if (!slot.alive || !slot.source.enabled) continue;
             auto& source = slot.source;
             const AudioBus& bus = buses_[source.bus_index];
             const f32 bus_gain = bus.muted ? 0.0f : bus.gain;
-            const f32 gain = source.amplitude * spatial[i].distance_attenuation *
-                             spatial[i].occlusion * bus_gain * master_gain_;
-            const f32 frequency = source.frequency * spatial[i].doppler;
+            const f32 gain = source.amplitude * spatial_scratch_[i].distance_attenuation *
+                             spatial_scratch_[i].occlusion * bus_gain * master_gain_;
+            const f32 frequency = source.frequency * spatial_scratch_[i].doppler;
             if (!std::isfinite(gain) || !std::isfinite(frequency))
                 throw std::runtime_error("audio mix produced a non-finite gain or frequency");
             const f32 sample = sample_waveform(source, frequency);
             if (!std::isfinite(sample)) throw std::runtime_error("audio mixer produced a non-finite waveform");
-            buffer.samples[frame * 2] += sample * gain * spatial[i].left_gain;
-            buffer.samples[frame * 2 + 1] += sample * gain * spatial[i].right_gain;
+            buffer.samples[frame * 2] += sample * gain * spatial_scratch_[i].left_gain;
+            buffer.samples[frame * 2 + 1] += sample * gain * spatial_scratch_[i].right_gain;
             slot.elapsed += 1.0 / sample_rate_;
             source.age_seconds = static_cast<f32>(slot.elapsed);
             if (!source.loop && source.duration_seconds > 0.0f &&

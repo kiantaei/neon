@@ -423,6 +423,12 @@ impl<'a> Reader<'a> {
         if let Some(found) = self.images.get(&source) {
             return found.clone();
         }
+        // The cap keeps a file full of huge images from exhausting memory.
+        let held = self.images.values().filter(|i| i.is_some()).count();
+        if held >= 64 {
+            self.images.insert(source, None);
+            return None;
+        }
         let decoded = (|| {
             let image = list(self.root, "images").get(source)?;
             let view = list(self.root, "bufferViews").get(index(image, "bufferView")?)?;
@@ -431,9 +437,6 @@ impl<'a> Reader<'a> {
             Texture::decode(self.binary.get(offset..end)?).ok()
         })()
         .map(Arc::new);
-        // The cap keeps a file full of huge images from exhausting memory.
-        let held = self.images.values().filter(|i| i.is_some()).count();
-        let decoded = decoded.filter(|_| held < 64);
         self.images.insert(source, decoded.clone());
         decoded
     }
