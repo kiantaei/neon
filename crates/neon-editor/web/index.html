@@ -134,6 +134,14 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="6" height="5" rx="1.2"/><rect x="15" y="4" width="6" height="5" rx="1.2"/><rect x="9" y="15" width="6" height="5" rx="1.2"/><path d="M9 6.5h6M12 9v6"/></svg>
         <span>Triggers</span>
       </button>
+      <button data-pane="npcs" title="NPC Creator — Import GLB or Build from Scratch (Ctrl+7)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="7.5" r="3.5"/><path d="M5 20a7 7 0 0114 0"/><path d="M18.5 8v5M16 10.5h5"/></svg>
+        <span>NPCs</span>
+      </button>
+      <button data-pane="playtest" title="Auto Playtest &amp; Bug-Hunter Agent (Ctrl+8)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 4v5c0 5-3.2 8-7 9-3.8-1-7-4-7-9V7l7-4z"/><path d="M9.5 12.5l1.8 1.8 3.6-3.8"/></svg>
+        <span>Playtest</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -205,6 +213,8 @@
           <button data-pane="mcp">MCP</button>
           <button data-pane="profiler">Profiler</button>
           <button data-pane="triggers">Triggers</button>
+          <button data-pane="npcs">NPCs</button>
+          <button data-pane="playtest">Playtest</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -455,6 +465,159 @@
                   <textarea id="trigJson" spellcheck="false" class="trig-json"></textarea>
                 </div>
               </div>
+            </div>
+          </div>
+        </article>
+
+        <article id="npcs" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>NPC Creator</h3>
+                <p>Choose an NPC role, then <strong>import a .glb</strong> or <strong>build a GLB + editable Studio model from scratch</strong>.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <button id="npcRefreshBtn" class="mini-btn">Refresh GLBs</button>
+                <button id="npcCreateBtn" class="primary">＋ Create &amp; Spawn NPC</button>
+              </div>
+            </div>
+
+            <div class="glass-card">
+              <div class="prof-chart-head"><span>1 · Choose NPC Type</span><span id="npcRoleBadge" class="count-badge">guard</span></div>
+              <div id="npcPresetGrid" class="npc-preset-grid"></div>
+            </div>
+
+            <div class="npc-layout">
+              <div class="glass-card npc-col">
+                <div class="prof-chart-head"><span>2 · Source &amp; Model</span></div>
+                <div class="npc-mode-row" id="npcModeRow">
+                  <button type="button" class="ins-chip active" data-mode="scratch_glb">Make GLB &amp; Model</button>
+                  <button type="button" class="ins-chip" data-mode="import_glb">Import from GLB</button>
+                  <button type="button" class="ins-chip" data-mode="model_only">Model JSON Only</button>
+                </div>
+
+                <div id="npcImportBox" class="npc-section" hidden>
+                  <div class="npc-field">
+                    <label for="npcGlbSelect">Project .glb</label>
+                    <select id="npcGlbSelect"><option value="">No .glb files found yet</option></select>
+                  </div>
+                  <div class="npc-field">
+                    <label for="npcGlbPath">Or custom path</label>
+                    <input id="npcGlbPath" placeholder="assets/npcs/hero.glb">
+                  </div>
+                  <button type="button" id="npcInspectBtn" class="mini-btn">Inspect GLB File</button>
+                  <div id="npcGlbStats" class="npc-glb-stats">Select a .glb file and click Inspect to validate geometry, skins, and animations.</div>
+                </div>
+
+                <div id="npcScratchBox" class="npc-section">
+                  <div class="npc-field-grid">
+                    <label class="npc-field"><span>Body Type</span>
+                      <select id="npcBodyType">
+                        <option value="humanoid">Humanoid</option>
+                        <option value="robust">Robust</option>
+                        <option value="slender">Slender</option>
+                        <option value="robot">Robot</option>
+                        <option value="tiny">Tiny</option>
+                      </select>
+                    </label>
+                    <label class="npc-field"><span>Accessory</span>
+                      <select id="npcAccessory">
+                        <option value="none">None</option>
+                        <option value="helmet">Helmet</option>
+                        <option value="hat">Hat</option>
+                        <option value="cloak">Cloak</option>
+                        <option value="wings">Wings</option>
+                        <option value="halo">Halo</option>
+                        <option value="backpack">Backpack</option>
+                        <option value="visor">Visor</option>
+                      </select>
+                    </label>
+                    <label class="npc-field"><span>Weapon / Prop</span>
+                      <select id="npcWeapon">
+                        <option value="none">None</option>
+                        <option value="sword">Sword</option>
+                        <option value="staff">Staff</option>
+                        <option value="shield">Shield</option>
+                        <option value="blaster">Blaster</option>
+                      </select>
+                    </label>
+                    <label class="npc-field"><span>Height (m)</span><input id="npcHeight" type="number" step="0.05" min="0.7" max="3.2" value="1.80"></label>
+                    <label class="npc-field"><span>Head Scale</span><input id="npcHeadScale" type="number" step="0.05" min="0.6" max="1.8" value="1.00"></label>
+                    <label class="npc-field"><span>Shoulders</span><input id="npcShoulders" type="number" step="0.05" min="0.6" max="1.8" value="1.05"></label>
+                  </div>
+                  <div class="npc-color-row">
+                    <label><span>Primary</span><input id="npcColor1" type="color" value="#3b82f6"></label>
+                    <label><span>Secondary</span><input id="npcColor2" type="color" value="#334155"></label>
+                    <label><span>Accent</span><input id="npcColor3" type="color" value="#f59e0b"></label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="glass-card npc-col">
+                <div class="prof-chart-head"><span>3 · Identity, AI &amp; Spawn</span></div>
+                <div class="npc-field-grid">
+                  <label class="npc-field"><span>Display Name</span><input id="npcName" value="City Guard"></label>
+                  <label class="npc-field"><span>ID / File Slug</span><input id="npcId" placeholder="auto from name"></label>
+                  <label class="npc-field"><span>Behavior</span>
+                    <select id="npcBehavior">
+                      <option value="patrol">Patrol</option>
+                      <option value="idle">Idle</option>
+                      <option value="guard">Guard</option>
+                      <option value="follow">Follow</option>
+                      <option value="vendor">Vendor</option>
+                    </select>
+                  </label>
+                  <label class="npc-field"><span>Health (HP)</span><input id="npcHealth" type="number" min="1" max="10000" value="120"></label>
+                  <label class="npc-field"><span>Speed (m/s)</span><input id="npcSpeed" type="number" step="0.1" min="0" max="40" value="2.8"></label>
+                  <label class="npc-field"><span>Aggro Range</span><input id="npcAggro" type="number" step="0.5" min="0" max="200" value="10"></label>
+                </div>
+                <label class="npc-field"><span>Dialogue Line</span><input id="npcDialogue" value="Stay out of trouble, traveler."></label>
+                <div class="npc-pos-row">
+                  <span>Spawn XYZ</span>
+                  <input id="npcPosX" type="number" step="0.5" value="0" aria-label="Spawn X">
+                  <input id="npcPosY" type="number" step="0.5" value="0" aria-label="Spawn Y">
+                  <input id="npcPosZ" type="number" step="0.5" value="0" aria-label="Spawn Z">
+                </div>
+                <div class="npc-checks">
+                  <label class="trig-check"><input type="checkbox" id="npcAddPatrol" checked><span>Auto-add patrol waypoints</span></label>
+                  <label class="trig-check"><input type="checkbox" id="npcAddTrigger" checked><span>Create starter <code>on_interact</code> trigger</span></label>
+                </div>
+                <div id="npcResult" class="npc-result" hidden></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article id="playtest" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Auto Playtest &amp; Bug-Hunter Agent</h3>
+                <p>Simulate NPC patrols, validate trigger chains, check goal reachability, and flag Profiler frame-time spikes with one-click fixes.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <label class="pt-ticks-label">Ticks <input id="ptTicks" type="number" min="10" max="600" value="120"></label>
+                <button id="ptRunBtn" class="primary">▶ Run Playtest</button>
+              </div>
+            </div>
+
+            <div class="prof-kpi-grid">
+              <div class="glass-card prof-kpi"><span>Health Score</span><strong id="ptScore">--/100</strong></div>
+              <div class="glass-card prof-kpi"><span>Errors</span><strong id="ptErrors">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Warnings</span><strong id="ptWarnings">0</strong></div>
+              <div class="glass-card prof-kpi"><span>NPCs Checked</span><strong id="ptNpcs">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Triggers</span><strong id="ptTriggers">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Goals</span><strong id="ptGoals">0</strong></div>
+              <div class="glass-card prof-kpi"><span>Avg Frame</span><strong id="ptAvgMs">-- ms</strong></div>
+              <div class="glass-card prof-kpi"><span>P95 Frame</span><strong id="ptP95Ms">-- ms</strong></div>
+            </div>
+
+            <div class="glass-card pt-findings-wrap">
+              <div class="prof-chart-head">
+                <span id="ptSummary">Click Run Playtest to audit the open scene, triggers, and Profiler metrics.</span>
+                <span id="ptScenePath" class="count-badge">scene</span>
+              </div>
+              <div id="ptFindings" class="pt-findings"></div>
             </div>
           </div>
         </article>

@@ -108,6 +108,8 @@ public:
     const TriggerNode* find_node(const std::string& id) const;
     usize node_count() const { return nodes_.size(); }
     usize edge_count() const { return edges_.size(); }
+    const std::vector<TriggerNode>& nodes() const { return nodes_; }
+    const std::vector<TriggerEdge>& edges() const { return edges_; }
 
     void set_blackboard(Blackboard* bb) { blackboard_ = bb; }
     Blackboard& blackboard() { return blackboard_ ? *blackboard_ : local_bb_; }

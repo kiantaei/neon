@@ -19,6 +19,8 @@ pub mod json;
 pub mod mcp;
 pub mod mesh;
 pub mod model;
+pub mod npc;
+pub mod playtest;
 pub mod process;
 mod raytrace;
 pub mod project;

@@ -1220,6 +1220,8 @@ function switchPane(id) {
   if (id === 'mcp') renderMcpTools()
   if (id === 'profiler') run(refreshProfiler)()
   if (id === 'triggers') run(() => loadTriggers())()
+  if (id === 'npcs') run(initNpcPane)()
+  if (id === 'playtest') run(runPlaytest)()
   inspector()
   renderF3()
 }
@@ -2600,6 +2602,11 @@ const commandCatalog = [
   ['Pane: 3D Scene Viewport', 'Ctrl+2', () => switchPane('scene')],
   ['Pane: 3D Studio', 'Ctrl+3', () => switchPane('studio')],
   ['Pane: MCP Workbench', 'Ctrl+4', () => switchPane('mcp')],
+  ['Pane: Frame-Time & Memory Profiler', 'Ctrl+5', () => switchPane('profiler')],
+  ['Pane: Visual Trigger Graph', 'Ctrl+6', () => switchPane('triggers')],
+  ['Pane: NPC Creator', 'Ctrl+7', () => switchPane('npcs')],
+  ['Pane: Auto Playtest & Bug-Hunter', 'Ctrl+8', () => switchPane('playtest')],
+  ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
   ['Copy Viewport Image', '', actions.copyImage],
   ['Save Viewport PNG…', '', actions.saveImage],
   ['Print Active View', 'Ctrl+P', actions.print],
@@ -2753,6 +2760,8 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '4') { e.preventDefault(); switchPane('mcp') }
   else if (mod && k === '5') { e.preventDefault(); switchPane('profiler') }
   else if (mod && k === '6') { e.preventDefault(); switchPane('triggers') }
+  else if (mod && k === '7') { e.preventDefault(); switchPane('npcs') }
+  else if (mod && k === '8') { e.preventDefault(); switchPane('playtest') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }
@@ -3036,5 +3045,271 @@ $('trigLoadBtn')?.addEventListener('click', run(() => loadTriggers($('trigPreset
 $('trigSaveBtn')?.addEventListener('click', run(saveTriggers))
 $('trigTestBtn')?.addEventListener('click', run(testFireTriggers))
 $('trigJson')?.addEventListener('input', () => renderTriggerGraph($('trigJson').value))
+
+/* NPC Creator (Ctrl+7) & Auto Playtest Agent (Ctrl+8) */
+let npcPresets = []
+let npcSelectedRole = 'guard'
+let npcSourceMode = 'scratch_glb'
+let npcLoaded = false
+
+const npcHex = (rgb, fb = '#3b82f6') => Array.isArray(rgb) && rgb.length >= 3 ? rgbToHex(rgb.slice(0, 3)) : fb
+
+function syncNpcSourceMode() {
+  for (const b of document.querySelectorAll('#npcModeRow button[data-mode]')) {
+    b.classList.toggle('active', b.dataset.mode === npcSourceMode)
+  }
+  if ($('npcImportBox')) $('npcImportBox').hidden = npcSourceMode !== 'import_glb'
+  if ($('npcScratchBox')) $('npcScratchBox').hidden = npcSourceMode === 'import_glb'
+}
+
+function applyNpcPreset(role) {
+  const p = npcPresets.find(x => x.role === role) || npcPresets[0]
+  if (!p) return
+  npcSelectedRole = p.role
+  if ($('npcRoleBadge')) $('npcRoleBadge').textContent = p.role
+  if ($('npcName')) $('npcName').value = p.label
+  if ($('npcId')) $('npcId').value = ''
+  if ($('npcBehavior')) $('npcBehavior').value = p.behavior || 'patrol'
+  if ($('npcHealth')) $('npcHealth').value = String(p.health ?? 100)
+  if ($('npcSpeed')) $('npcSpeed').value = String(p.speed ?? 2.5)
+  if ($('npcAggro')) $('npcAggro').value = String(p.aggro_range ?? 8)
+  if ($('npcDialogue')) $('npcDialogue').value = p.dialogue || ''
+  const a = p.appearance || {}
+  if ($('npcBodyType')) $('npcBodyType').value = a.body_type || 'humanoid'
+  if ($('npcAccessory')) $('npcAccessory').value = a.accessory || 'none'
+  if ($('npcWeapon')) $('npcWeapon').value = a.weapon || 'none'
+  if ($('npcHeight')) $('npcHeight').value = Number(a.height ?? 1.8).toFixed(2)
+  if ($('npcHeadScale')) $('npcHeadScale').value = Number(a.head_scale ?? 1.0).toFixed(2)
+  if ($('npcShoulders')) $('npcShoulders').value = Number(a.shoulder_width ?? 1.0).toFixed(2)
+  if ($('npcColor1')) $('npcColor1').value = npcHex(a.primary_color, '#3b82f6')
+  if ($('npcColor2')) $('npcColor2').value = npcHex(a.secondary_color, '#334155')
+  if ($('npcColor3')) $('npcColor3').value = npcHex(a.accent_color, '#f59e0b')
+  for (const btn of document.querySelectorAll('.npc-preset-btn')) {
+    btn.classList.toggle('active', btn.dataset.role === npcSelectedRole)
+  }
+}
+
+function renderNpcPresets() {
+  const grid = $('npcPresetGrid')
+  if (!grid) return
+  grid.replaceChildren(...npcPresets.map(p => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'npc-preset-btn' + (p.role === npcSelectedRole ? ' active' : '')
+    b.dataset.role = p.role
+    const title = document.createElement('strong')
+    const sw = document.createElement('span')
+    sw.className = 'npc-swatch'
+    sw.style.background = npcHex(p.appearance?.primary_color)
+    title.append(sw, document.createTextNode(p.label))
+    const sub = document.createElement('span')
+    sub.textContent = `${p.behavior} · ${p.health} HP · ${p.appearance?.body_type || 'humanoid'}`
+    b.append(title, sub)
+    b.onclick = () => applyNpcPreset(p.role)
+    return b
+  }))
+}
+
+async function refreshNpcGlbs() {
+  const res = JSON.parse(await invoke('npc_list_glbs'))
+  const list = Array.isArray(res.glbs) ? res.glbs : []
+  const sel = $('npcGlbSelect')
+  if (!sel) return
+  if (!list.length) {
+    sel.replaceChildren(new Option('No .glb files in project yet', ''))
+  } else {
+    sel.replaceChildren(...list.map(p => new Option(p, p)))
+    if ($('npcGlbPath') && !$('npcGlbPath').value.trim()) $('npcGlbPath').value = list[0]
+  }
+}
+
+async function initNpcPane() {
+  if (!npcLoaded) {
+    const res = JSON.parse(await invoke('npcs_presets'))
+    npcPresets = Array.isArray(res.presets) ? res.presets : []
+    npcLoaded = true
+    renderNpcPresets()
+    applyNpcPreset(npcSelectedRole)
+  }
+  syncNpcSourceMode()
+  await refreshNpcGlbs()
+}
+
+async function inspectSelectedGlb() {
+  const target = ($('npcGlbPath')?.value || '').trim() || ($('npcGlbSelect')?.value || '').trim()
+  if (!target) {
+    toast('Choose or enter a .glb path first', 'warn')
+    return
+  }
+  const info = JSON.parse(await invoke('npc_inspect_glb', { path: target }))
+  const kb = (Number(info.file_bytes || 0) / 1024).toFixed(1)
+  const lo = (info.bounds_min || [0, 0, 0]).map(v => Number(v).toFixed(2)).join(', ')
+  const hi = (info.bounds_max || [0, 0, 0]).map(v => Number(v).toFixed(2)).join(', ')
+  $('npcGlbStats').textContent = [
+    `File: ${info.path} (${kb} KB)`,
+    `Meshes: ${info.mesh_count} · Nodes: ${info.node_count} · Skins: ${info.skin_count} · Animations: ${info.animation_count}`,
+    `Vertices: ${info.vertex_count} · Triangles: ${info.triangle_count}`,
+    `Bounds: [${lo}] → [${hi}]`,
+    `Generator: ${info.generator || 'unknown'}`,
+  ].join('\n')
+}
+
+function syncSceneTab(scenePath, sceneText) {
+  if (!scenePath || !sceneText) return
+  const tab = tabs.get(scenePath)
+  if (tab) {
+    tab.original = tab.text = sceneText
+    if (active === tab) { editor.value = sceneText; highlight() }
+    if (scene === tab) tabBar()
+  }
+}
+
+async function createNpcFromPane() {
+  const importPath = ($('npcGlbPath')?.value || '').trim() || ($('npcGlbSelect')?.value || '').trim()
+  const spec = {
+    role: npcSelectedRole,
+    name: ($('npcName')?.value || '').trim(),
+    id: ($('npcId')?.value || '').trim(),
+    behavior: $('npcBehavior')?.value || 'patrol',
+    health: Number($('npcHealth')?.value || 100),
+    speed: Number($('npcSpeed')?.value || 2.5),
+    aggro_range: Number($('npcAggro')?.value || 8),
+    dialogue: $('npcDialogue')?.value || '',
+    source_mode: npcSourceMode,
+    import_glb_path: importPath,
+    spawn_pos: [
+      Number($('npcPosX')?.value || 0),
+      Number($('npcPosY')?.value || 0),
+      Number($('npcPosZ')?.value || 0),
+    ],
+    add_patrol: !!$('npcAddPatrol')?.checked,
+    add_trigger: !!$('npcAddTrigger')?.checked,
+    appearance: {
+      body_type: $('npcBodyType')?.value || 'humanoid',
+      height: Number($('npcHeight')?.value || 1.8),
+      head_scale: Number($('npcHeadScale')?.value || 1.0),
+      shoulder_width: Number($('npcShoulders')?.value || 1.0),
+      primary_color: $('npcColor1')?.value || '#3b82f6',
+      secondary_color: $('npcColor2')?.value || '#334155',
+      accent_color: $('npcColor3')?.value || '#f59e0b',
+      accessory: $('npcAccessory')?.value || 'none',
+      weapon: $('npcWeapon')?.value || 'none',
+    },
+  }
+  const res = JSON.parse(await invoke('npc_create_and_spawn', { specJson: JSON.stringify(spec) }))
+  syncSceneTab(res.scene_path, res.scene_text)
+  await refreshProject()
+  await refreshNpcGlbs()
+  if (res.trigger_added) triggerLoaded = false
+  const box = $('npcResult')
+  if (box) {
+    box.hidden = false
+    const lines = [
+      `Spawned "${res.entity_name}" into ${res.scene_path}`,
+      `Parts: ${res.part_count} · Triangles: ${res.triangle_count}`,
+    ]
+    if (res.glb_path) lines.push(`GLB: ${res.glb_path}`)
+    if (res.model_path) lines.push(`Model: ${res.model_path}`)
+    if (res.trigger_added) lines.push('Starter on_interact trigger added to logic/main.triggers.json')
+    const msg = document.createElement('div')
+    msg.style.whiteSpace = 'pre-wrap'
+    msg.textContent = lines.join('\n')
+    const actionsRow = document.createElement('div')
+    actionsRow.className = 'npc-result-actions'
+    if (res.model_path) {
+      actionsRow.append(button('Open in Studio', async () => {
+        await open(res.model_path)
+        switchPane('studio')
+      }))
+    }
+    if (res.scene_path) {
+      actionsRow.append(button('Open Scene', async () => {
+        await open(res.scene_path)
+        switchPane('scene')
+      }))
+    }
+    box.replaceChildren(msg, actionsRow)
+  }
+  inspector()
+  toast(`Created NPC "${res.entity_name}"`, 'ok')
+}
+
+function renderPlaytestReport(r) {
+  if (!r) return
+  if ($('ptScore')) $('ptScore').textContent = `${r.health_score ?? '--'}/100`
+  if ($('ptErrors')) $('ptErrors').textContent = String(r.error_count ?? 0)
+  if ($('ptWarnings')) $('ptWarnings').textContent = String(r.warning_count ?? 0)
+  if ($('ptNpcs')) $('ptNpcs').textContent = String(r.npcs_checked ?? 0)
+  if ($('ptTriggers')) $('ptTriggers').textContent = String(r.trigger_nodes_checked ?? 0)
+  if ($('ptGoals')) $('ptGoals').textContent = String(r.goals_checked ?? 0)
+  if ($('ptAvgMs')) $('ptAvgMs').textContent = r.avg_frame_ms > 0 ? `${Number(r.avg_frame_ms).toFixed(1)} ms` : '-- ms'
+  if ($('ptP95Ms')) $('ptP95Ms').textContent = r.p95_frame_ms > 0 ? `${Number(r.p95_frame_ms).toFixed(1)} ms` : '-- ms'
+  if ($('ptSummary')) $('ptSummary').textContent = r.summary || 'Playtest complete'
+  if ($('ptScenePath') && r.scene_path) $('ptScenePath').textContent = r.scene_path
+
+  const wrap = $('ptFindings')
+  if (!wrap) return
+  const list = Array.isArray(r.findings) ? r.findings : []
+  if (!list.length) {
+    const empty = document.createElement('div')
+    empty.className = 'pt-item info'
+    empty.textContent = 'No issues found — scene, NPCs, triggers, and Profiler frame times look clean.'
+    wrap.replaceChildren(empty)
+    return
+  }
+  wrap.replaceChildren(...list.map(f => {
+    const card = document.createElement('div')
+    const sev = f.severity || 'info'
+    card.className = 'pt-item ' + sev
+    const head = document.createElement('div'); head.className = 'pt-item-head'
+    const meta = document.createElement('div'); meta.className = 'pt-item-meta'
+    const bSev = document.createElement('span'); bSev.className = 'pt-badge ' + sev; bSev.textContent = sev
+    const bCat = document.createElement('span'); bCat.className = 'pt-badge'; bCat.textContent = f.category || 'check'
+    const tgt = document.createElement('strong'); tgt.textContent = f.target || 'scene'
+    meta.append(bSev, bCat, tgt)
+    head.append(meta)
+    if (f.auto_fix_id) {
+      const fixBtn = button('Auto-Fix', async () => {
+        const res = JSON.parse(await invoke('playtest_auto_fix', { fixId: f.auto_fix_id }))
+        if (res.scene_text) syncSceneTab(res.scene_path, res.scene_text)
+        if (f.auto_fix_id === 'prune_dangling_edges' || f.auto_fix_id === 'add_key_trigger') triggerLoaded = false
+        await refreshProject()
+        if (res.report) {
+          res.report.scene_path = res.scene_path
+          renderPlaytestReport(res.report)
+        }
+        toast(res.message || 'Auto-fix applied', 'ok')
+      })
+      fixBtn.className = 'ins-chip active'
+      head.append(fixBtn)
+    }
+    const msg = document.createElement('div'); msg.className = 'pt-msg'; msg.textContent = f.message || ''
+    const fix = document.createElement('div'); fix.className = 'pt-fix'; fix.textContent = f.fix ? `Fix: ${f.fix}` : ''
+    card.append(head, msg)
+    if (f.fix) card.append(fix)
+    return card
+  }))
+}
+
+async function runPlaytest() {
+  const ticks = Math.max(10, Math.min(600, Number($('ptTicks')?.value || 120)))
+  const r = JSON.parse(await invoke('playtest_run', { simTicks: ticks }))
+  renderPlaytestReport(r)
+  status(r.summary || 'Playtest complete')
+}
+
+for (const b of document.querySelectorAll('#npcModeRow button[data-mode]')) {
+  b.addEventListener('click', () => {
+    npcSourceMode = b.dataset.mode
+    syncNpcSourceMode()
+  })
+}
+$('npcGlbSelect')?.addEventListener('change', e => {
+  if (e.target.value && $('npcGlbPath')) $('npcGlbPath').value = e.target.value
+})
+$('npcRefreshBtn')?.addEventListener('click', run(refreshNpcGlbs))
+$('npcInspectBtn')?.addEventListener('click', run(inspectSelectedGlb))
+$('npcCreateBtn')?.addEventListener('click', run(createNpcFromPane))
+$('ptRunBtn')?.addEventListener('click', run(runPlaytest))
 
 run(boot)()

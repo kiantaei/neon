@@ -3,6 +3,8 @@ use crate::game_code;
 use neon_core::{
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
+    npc::{self, NpcAppearance, NpcSpec},
+    playtest,
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     tools::{self, HotReloadTracker, TriggerGraph},
@@ -1964,6 +1966,225 @@ fn trigger_graph_test(json_text: String, event_kind: String, target: String, fla
     Ok(Json::obj([("log", Json::Array(arr))]).to_compact_string())
 }
 
+fn resolve_scene_rel(root: &std::path::Path) -> String {
+    if root.join("assets/level.scene.json").exists() {
+        return "assets/level.scene.json".into();
+    }
+    if let Ok(entries) = fs::read_dir(root.join("assets")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".scene.json") {
+                return format!("assets/{name}");
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".scene.json") {
+                return name;
+            }
+        }
+    }
+    "assets/level.scene.json".into()
+}
+
+fn parse_npc_color(obj: Option<&Json>, key: &str, fallback: [f32; 3]) -> [f32; 3] {
+    match obj.and_then(|o| o.get(key)) {
+        Some(Json::String(hex)) => npc::parse_hex_color(hex, fallback),
+        Some(v) => v.as_vec_n::<3>().unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+fn parse_npc_spec(json_text: &str) -> Result<NpcSpec, String> {
+    let root = Json::parse(json_text).map_err(|e| e.to_string())?;
+    let role = root.get("role").and_then(Json::as_str).unwrap_or("guard").to_string();
+    let preset = npc::preset_for(&role);
+    let app_json = root.get("appearance");
+    let appearance = NpcAppearance {
+        body_type: app_json
+            .and_then(|a| a.get("body_type"))
+            .and_then(Json::as_str)
+            .unwrap_or(&preset.appearance.body_type)
+            .to_string(),
+        height: app_json
+            .and_then(|a| a.get("height"))
+            .and_then(Json::as_f32)
+            .unwrap_or(preset.appearance.height)
+            .clamp(0.7, 3.2),
+        head_scale: app_json
+            .and_then(|a| a.get("head_scale"))
+            .and_then(Json::as_f32)
+            .unwrap_or(preset.appearance.head_scale)
+            .clamp(0.6, 1.8),
+        shoulder_width: app_json
+            .and_then(|a| a.get("shoulder_width"))
+            .and_then(Json::as_f32)
+            .unwrap_or(preset.appearance.shoulder_width)
+            .clamp(0.6, 1.8),
+        primary_color: parse_npc_color(app_json, "primary_color", preset.appearance.primary_color),
+        secondary_color: parse_npc_color(app_json, "secondary_color", preset.appearance.secondary_color),
+        accent_color: parse_npc_color(app_json, "accent_color", preset.appearance.accent_color),
+        accessory: app_json
+            .and_then(|a| a.get("accessory"))
+            .and_then(Json::as_str)
+            .unwrap_or(&preset.appearance.accessory)
+            .to_string(),
+        weapon: app_json
+            .and_then(|a| a.get("weapon"))
+            .and_then(Json::as_str)
+            .unwrap_or(&preset.appearance.weapon)
+            .to_string(),
+    };
+    let name = root.get("name").and_then(Json::as_str).unwrap_or(&preset.label).trim().to_string();
+    let id = root
+        .get("id")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| npc::slugify(&name));
+    Ok(NpcSpec {
+        id,
+        name,
+        role: preset.role,
+        behavior: root.get("behavior").and_then(Json::as_str).unwrap_or(&preset.behavior).to_string(),
+        health: root.get("health").and_then(Json::as_f32).unwrap_or(preset.health).clamp(1.0, 10000.0),
+        speed: root.get("speed").and_then(Json::as_f32).unwrap_or(preset.speed).clamp(0.0, 40.0),
+        aggro_range: root.get("aggro_range").and_then(Json::as_f32).unwrap_or(preset.aggro_range).clamp(0.0, 200.0),
+        dialogue: root.get("dialogue").and_then(Json::as_str).unwrap_or(&preset.dialogue).to_string(),
+        source_mode: root.get("source_mode").and_then(Json::as_str).unwrap_or("scratch_glb").to_string(),
+        import_glb_path: root.get("import_glb_path").and_then(Json::as_str).unwrap_or("").trim().to_string(),
+        spawn_pos: root.get("spawn_pos").and_then(Json::as_vec_n::<3>).unwrap_or([0.0, 0.0, 0.0]),
+        add_patrol: root.get("add_patrol").and_then(Json::as_bool).unwrap_or(true),
+        add_trigger: root.get("add_trigger").and_then(Json::as_bool).unwrap_or(true),
+        appearance,
+    })
+}
+
+#[tauri::command]
+fn npcs_presets() -> String {
+    let items = npc::npc_presets().into_iter().map(|p| p.to_json()).collect();
+    Json::obj([("presets", Json::Array(items))]).to_compact_string()
+}
+
+#[tauri::command]
+fn npc_list_glbs(state: Editor) -> String {
+    let ws = state.lock().unwrap();
+    let items = npc::list_project_glbs(ws.project.root())
+        .into_iter()
+        .map(Json::from)
+        .collect();
+    Json::obj([("glbs", Json::Array(items))]).to_compact_string()
+}
+
+#[tauri::command]
+fn npc_inspect_glb(state: Editor, path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Provide a .glb path to inspect".into());
+    }
+    let ws = state.lock().unwrap();
+    let candidate = PathBuf::from(trimmed);
+    let abs = if candidate.is_absolute() {
+        candidate
+    } else {
+        ws.path(trimmed)?
+    };
+    let summary = npc::inspect_glb_file(&abs)?;
+    Ok(summary.to_json().to_compact_string())
+}
+
+#[tauri::command]
+fn npc_create_and_spawn(state: Editor, spec_json: String) -> Result<String, String> {
+    let spec = parse_npc_spec(&spec_json)?;
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let created = npc::create_and_spawn_npc(&root, &mut sc, &spec)?;
+    if let Some(parent) = scene_abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scene_text = format!("{}\n", sc.to_pretty_string());
+    fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+    ws.scene = Some(sc);
+    ws.scene_cache = None;
+
+    let mut out = created.to_json();
+    out.set("scene_path", scene_rel.into());
+    out.set("scene_text", scene_text.into());
+    Ok(out.to_compact_string())
+}
+
+#[tauri::command]
+fn playtest_run(state: Editor, sim_ticks: usize) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let triggers = playtest::load_project_triggers(&root);
+    let samples: Vec<f32> = ws.frame_history.iter().copied().collect();
+    let report = playtest::run_playtest(&sc, triggers.as_ref(), &samples, sim_ticks.clamp(10, 600));
+    let mut out = report.to_json();
+    out.set("scene_path", scene_rel.into());
+    Ok(out.to_compact_string())
+}
+
+#[tauri::command]
+fn playtest_auto_fix(state: Editor, fix_id: String) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let message = playtest::apply_auto_fix(&root, &mut sc, &fix_id)?;
+    let mut scene_text = String::new();
+    if matches!(fix_id.as_str(), "add_patrol_waypoints" | "instance_repeated_props") {
+        if let Some(parent) = scene_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        scene_text = format!("{}\n", sc.to_pretty_string());
+        fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+        ws.scene = Some(sc.clone());
+        ws.scene_cache = None;
+    }
+    let triggers = playtest::load_project_triggers(&root);
+    let samples: Vec<f32> = ws.frame_history.iter().copied().collect();
+    let report = playtest::run_playtest(&sc, triggers.as_ref(), &samples, 120);
+    Ok(Json::obj([
+        ("message", message.into()),
+        ("scene_path", scene_rel.into()),
+        ("scene_text", scene_text.into()),
+        ("report", report.to_json()),
+    ])
+    .to_compact_string())
+}
+
 pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
     let cli = workspace_project.find_cli(cli.as_deref());
     let ws = Workspace {
@@ -2039,7 +2260,13 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             prefab_spawn,
             trigger_graph_load,
             trigger_graph_save,
-            trigger_graph_test
+            trigger_graph_test,
+            npcs_presets,
+            npc_list_glbs,
+            npc_inspect_glb,
+            npc_create_and_spawn,
+            playtest_run,
+            playtest_auto_fix
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
