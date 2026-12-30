@@ -430,7 +430,13 @@ function renderLevelInspector(panel) {
       configDoc.seed = Math.max(0, Math.round(Number(seedInp.value)))
       if (levelDoc) levelDoc.seed = configDoc.seed
     }
-    seedRow.append(seedInp)
+    const randSeed = button('🎲', () => {
+      const next = Math.floor(Math.random() * 999999) + 1
+      configDoc.seed = next; seedInp.value = next
+      if (levelDoc) levelDoc.seed = next
+    }, false, 'ins-chip')
+    randSeed.title = 'Randomize World Seed'
+    seedRow.append(seedInp, randSeed)
     rules.append(seedRow)
 
     const fields = [
@@ -439,15 +445,76 @@ function renderLevelInspector(panel) {
       ['jump', 'Jump Force', 2, 25, 0.5],
       ['max_jumps', 'Max Jumps', 1, 4, 1],
       ['gravity', 'Gravity', 1, 60, 1],
-      ['lives', 'Lives', 1, 10, 1],
+      ['lives', 'Lives', 1, 20, 1],
       ['friction', 'Friction', 0, 30, 0.5],
       ['pickup_radius', 'Pickup Rad', 0.2, 4, 0.05],
+      ['pickup_value', 'Pickup Pts', 1, 200, 1],
+      ['goal_radius', 'Goal Rad', 0.5, 8, 0.25],
+      ['prop_count', 'Seed Props', 0, 40, 1],
       ['time_limit', 'Time (s)', 10, 600, 5],
     ]
     for (const [key, label, min, max, step] of fields) {
       rules.append(sliderField(label, min, max, step, configDoc[key] ?? min, v => { configDoc[key] = v }))
     }
+    rules.append(toggleChip(
+      (configDoc.sound_enabled ?? true) ? 'Audio FX: ON' : 'Audio FX: OFF',
+      configDoc.sound_enabled ?? true,
+      () => { configDoc.sound_enabled = !(configDoc.sound_enabled ?? true); inspector() },
+    ))
     panel.append(rules)
+
+    const camSec = insSection('Camera Rig')
+    camSec.append(sliderField('Distance', 3, 20, 0.2, configDoc.cam_distance ?? 6.8, v => { configDoc.cam_distance = v }))
+    camSec.append(sliderField('Pitch', 0.08, 1.2, 0.02, configDoc.cam_pitch ?? 0.38, v => { configDoc.cam_pitch = v }))
+    camSec.append(sliderField('FOV (°)', 38, 100, 1, configDoc.cam_fov_deg ?? 54, v => { configDoc.cam_fov_deg = v }))
+    panel.append(camSec)
+
+    const envSec = insSection('World Environment & Post-FX')
+    const atmoRow = document.createElement('div')
+    atmoRow.className = 'ins-field'
+    atmoRow.innerHTML = '<span>Mood</span>'
+    const atmoSel = document.createElement('select')
+    for (const [id, lbl] of [['golden_hour', 'Golden Hour'], ['high_noon', 'High Noon'], ['cyber_dusk', 'Cyber Dusk'], ['midnight', 'Midnight']]) {
+      atmoSel.add(new Option(lbl, id))
+    }
+    atmoSel.value = configDoc.atmosphere || 'golden_hour'
+    atmoSel.onchange = () => { configDoc.atmosphere = atmoSel.value }
+    atmoRow.append(atmoSel)
+    envSec.append(atmoRow)
+
+    const qualRow = document.createElement('div')
+    qualRow.className = 'ins-field'
+    qualRow.innerHTML = '<span>Quality</span>'
+    const qualSel = document.createElement('select')
+    for (const [id, lbl] of [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['very_high', 'Very High'], ['extra_high', 'Extra High']]) {
+      qualSel.add(new Option(lbl, id))
+    }
+    qualSel.value = configDoc.quality || 'high'
+    qualSel.onchange = () => { configDoc.quality = qualSel.value }
+    qualRow.append(qualSel)
+    envSec.append(qualRow)
+
+    for (const [key, label, min, max, step, def] of [
+      ['sun_elevation', 'Sun Elev', 6, 85, 1, 34],
+      ['sun_azimuth', 'Sun Azim', -180, 180, 5, -42],
+      ['sun_intensity', 'Sun Power', 0.2, 5.0, 0.1, 2.35],
+      ['exposure', 'Exposure', 0.25, 2.0, 0.05, 0.78],
+      ['bloom', 'Bloom', 0.0, 1.4, 0.05, 0.36],
+      ['fog_density', 'Fog', 0.0, 0.012, 0.0005, 0.00045],
+      ['vignette', 'Vignette', 0.0, 0.75, 0.05, 0.22],
+      ['contrast', 'Contrast', 0.8, 1.35, 0.02, 1.06],
+      ['saturation', 'Saturation', 0.2, 1.8, 0.05, 1.10],
+    ]) {
+      envSec.append(sliderField(label, min, max, step, configDoc[key] ?? def, v => { configDoc[key] = v }))
+    }
+    const eTog = document.createElement('div')
+    eTog.className = 'ins-row'
+    for (const [k, lbl] of [['clouds', 'Clouds'], ['reflections', 'Reflect'], ['fxaa', 'FXAA'], ['anamorphic', 'Flare']]) {
+      const on = configDoc[k] ?? true
+      eTog.append(toggleChip(lbl, on, () => { configDoc[k] = !on; inspector() }))
+    }
+    envSec.append(eTog)
+    panel.append(envSec)
   }
 
   if (levelDoc) {
@@ -467,31 +534,70 @@ function renderLevelInspector(panel) {
     spLbl.append(spGrid)
     sp.append(spLbl)
 
-    const goalLbl = document.createElement('div')
-    goalLbl.className = 'ins-field'
-    goalLbl.innerHTML = '<span>Goal</span>'
-    const gGrid = document.createElement('div')
-    gGrid.className = 'ins-grid-3'; gGrid.style.flex = '1'
-    const goalPos = levelDoc.goal || [0, 3.8, -11.5]
-    for (let a = 0; a < 3; a++) {
-      const inp = document.createElement('input')
-      inp.type = 'number'; inp.step = '0.5'; inp.value = goalPos[a]
-      inp.onchange = () => {
-        levelDoc.goal = levelDoc.goal || [...goalPos]
-        levelDoc.goal[a] = Number(inp.value)
+    const hasGoal = Array.isArray(levelDoc.goal)
+    sp.append(toggleChip(hasGoal ? 'Goal Portal: ON' : 'Goal Portal: OFF (Collect All)', hasGoal, () => {
+      levelDoc.goal = hasGoal ? null : [0, 3.8, -11.5]
+      inspector()
+    }))
+    if (hasGoal) {
+      const goalLbl = document.createElement('div')
+      goalLbl.className = 'ins-field'
+      goalLbl.innerHTML = '<span>Goal</span>'
+      const gGrid = document.createElement('div')
+      gGrid.className = 'ins-grid-3'; gGrid.style.flex = '1'
+      for (let a = 0; a < 3; a++) {
+        const inp = document.createElement('input')
+        inp.type = 'number'; inp.step = '0.5'; inp.value = levelDoc.goal[a]
+        inp.onchange = () => { levelDoc.goal[a] = Number(inp.value) }
+        gGrid.append(inp)
       }
-      gGrid.append(inp)
+      goalLbl.append(gGrid)
+      sp.append(goalLbl)
     }
-    goalLbl.append(gGrid)
-    sp.append(goalLbl)
     panel.append(sp)
+
+    const lightsSec = insSection(`Point Lights (${(levelDoc.lights || []).length})`)
+    levelDoc.lights = levelDoc.lights || []
+    lightsSec.append(button('＋ Add Light', () => {
+      levelDoc.lights.push({ position: [0, 3.2, 0], color: [0.2, 0.9, 1.0], intensity: 10.0, radius: 13.0 })
+      inspector()
+    }, false, 'ins-chip'))
+    levelDoc.lights.forEach((lt, i) => {
+      const card = document.createElement('div')
+      card.className = 'ins-card'
+      const top = document.createElement('div')
+      top.className = 'ins-row'
+      const lbl = document.createElement('strong')
+      lbl.textContent = `Light #${i + 1}`; lbl.style.fontSize = '11px'
+      const pick = document.createElement('input')
+      pick.type = 'color'; pick.value = rgbToHex(lt.color || [0.2, 0.9, 1.0])
+      pick.onchange = () => { lt.color = hexToRgb(pick.value) }
+      const del = button('×', () => { levelDoc.lights.splice(i, 1); inspector() }, false, 'ins-danger')
+      del.style.marginLeft = 'auto'
+      top.append(lbl, pick, del)
+      const pRow = document.createElement('div')
+      pRow.className = 'ins-grid-3'
+      lt.position = lt.position || [0, 3.2, 0]
+      for (let a = 0; a < 3; a++) {
+        const inp = document.createElement('input')
+        inp.type = 'number'; inp.step = '0.5'; inp.value = lt.position[a]
+        inp.onchange = () => { lt.position[a] = Number(inp.value) }
+        pRow.append(inp)
+      }
+      card.append(top, pRow)
+      card.append(sliderField('Power', 1, 40, 0.5, lt.intensity ?? 10.0, v => { lt.intensity = v }))
+      card.append(sliderField('Radius', 2, 40, 1, lt.radius ?? 13.0, v => { lt.radius = v }))
+      lightsSec.append(card)
+    })
+    panel.append(lightsSec)
 
     const blocks = insSection(`Platforms (${(levelDoc.blocks || []).length})`)
     levelDoc.blocks = levelDoc.blocks || []
     blocks.append(button('＋ Add Platform', () => {
-      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5], kind: 'solid' })
+      levelDoc.blocks.push({ center: [0, 0.8, 0], size: [2.5, 0.8, 2.5], kind: 'solid', pattern: 'brushed_metal' })
       inspector()
     }, false, 'ins-chip'))
+    const patOpts = [['', 'Default'], ['solid', 'Solid'], ['grid_tile', 'Sci-Fi Grid'], ['brushed_metal', 'Brushed Metal'], ['asphalt', 'Wet Asphalt'], ['carbon_weave', 'Carbon Fiber'], ['marble', 'Marble']]
     levelDoc.blocks.forEach((b, i) => {
       const card = document.createElement('div')
       card.className = 'ins-card'
@@ -505,9 +611,15 @@ function renderLevelInspector(panel) {
       for (const k of ['solid', 'moving', 'bounce', 'checkpoint', 'hazard']) kindSel.add(new Option(k, k))
       kindSel.value = b.kind || 'solid'
       kindSel.onchange = () => { b.kind = kindSel.value; inspector() }
+      const dup = button('⧉', () => {
+        const copy = JSON.parse(JSON.stringify(b))
+        copy.center[0] = Number(copy.center[0]) + 2.5
+        levelDoc.blocks.splice(i + 1, 0, copy)
+        inspector()
+      }, false, 'ins-chip')
+      dup.title = 'Duplicate Platform'; dup.style.marginLeft = 'auto'
       const del = button('×', () => { levelDoc.blocks.splice(i, 1); inspector() }, false, 'ins-danger')
-      del.style.marginLeft = 'auto'
-      top.append(lbl, kindSel, del)
+      top.append(lbl, kindSel, dup, del)
       const cRow = document.createElement('div')
       cRow.className = 'ins-grid-3'
       for (let a = 0; a < 3; a++) {
@@ -526,8 +638,31 @@ function renderLevelInspector(panel) {
         inp.onchange = () => { b.size[a] = Math.max(0.2, Number(inp.value)) }
         sRow.append(inp)
       }
-      card.append(top, cRow, sRow)
+      const matRow = document.createElement('div')
+      matRow.className = 'ins-row'
+      const patSel = document.createElement('select')
+      patSel.style.flex = '1'; patSel.style.fontSize = '10px'
+      for (const [id, pl] of patOpts) patSel.add(new Option(pl, id))
+      patSel.value = b.pattern || ''
+      patSel.onchange = () => { if (patSel.value) b.pattern = patSel.value; else delete b.pattern }
+      const cPick = document.createElement('input')
+      cPick.type = 'color'; cPick.value = b.color ? rgbToHex(b.color) : '#4f6582'
+      cPick.title = 'Override Platform Color'
+      cPick.onchange = () => { b.color = hexToRgb(cPick.value) }
+      matRow.append(patSel, cPick)
+      card.append(top, cRow, sRow, matRow)
+      card.append(sliderField('Clearcoat', 0, 1, 0.05, b.clearcoat ?? 0, v => { b.clearcoat = v }))
+      card.append(sliderField('Emissive', 0, 4, 0.1, b.emissive ?? 0, v => { b.emissive = v }))
       if (b.kind === 'moving') {
+        const axRow = document.createElement('div')
+        axRow.className = 'ins-field'
+        axRow.innerHTML = '<span>Axis</span>'
+        const axSel = document.createElement('select')
+        axSel.add(new Option('X', '0')); axSel.add(new Option('Y', '1')); axSel.add(new Option('Z', '2'))
+        axSel.value = String(b.move_axis ?? 0)
+        axSel.onchange = () => { b.move_axis = Number(axSel.value) }
+        axRow.append(axSel)
+        card.append(axRow)
         card.append(sliderField('Amp', 0.5, 10, 0.5, b.move_amp ?? 3.0, v => { b.move_amp = v }))
         card.append(sliderField('Speed', 0.2, 6, 0.2, b.move_speed ?? 1.5, v => { b.move_speed = v }))
       }
@@ -593,13 +728,23 @@ function inspector() {
     if (!model) return
     const g = model.graphics
     if (model.session) {
-      const playSec = insSection('Play Session')
+      const playSec = insSection('Live Play Controls (UE Eject)')
       const rates = document.createElement('div')
       rates.className = 'ins-grid-3'
       for (const rate of [0.25, 0.5, 1]) {
         rates.append(button(rate + '×', () => studio('rate', 0, 0, rate), model.rate === rate, 'ins-chip'))
       }
       playSec.append(rates)
+      if (model.live_game) {
+        const lg = model.live_game
+        playSec.append(sliderField('Run Speed', 1, 30, 0.5, lg.speed, v => setLiveGame('speed', v)))
+        playSec.append(sliderField('Sprint ×', 1, 3, 0.05, lg.sprint_mult, v => setLiveGame('sprint_mult', v)))
+        playSec.append(sliderField('Jump', 2, 25, 0.5, lg.jump, v => setLiveGame('jump', v)))
+        playSec.append(sliderField('Gravity', 1, 60, 1, lg.gravity, v => setLiveGame('gravity', v)))
+        playSec.append(sliderField('Cam Dist', 3, 20, 0.2, lg.cam_distance, v => setLiveGame('cam_distance', v)))
+        playSec.append(sliderField('Cam FOV', 38, 100, 1, lg.cam_fov_deg, v => setLiveGame('cam_fov_deg', v)))
+      }
+      playSec.append(button('Save World to Game', saveWorldLook, false, 'accent-outline'))
       playSec.append(button('Restart Run', actions.restart, false, 'ins-chip'))
       playSec.append(button('Stop & Edit', actions.end, false, 'ins-danger'))
       panel.append(playSec)
@@ -709,18 +854,23 @@ function inspector() {
       const gfx = insSection('Atmosphere & Post-FX')
       gfx.append(sliderField('Sun Elev', 6, 85, 1, g.sun_elevation, v => setGraphics('knob', 'sun_elevation', v)))
       gfx.append(sliderField('Sun Azim', -180, 180, 5, g.sun_azimuth, v => setGraphics('knob', 'sun_azimuth', v)))
+      gfx.append(sliderField('Sun Power', 0.2, 5.0, 0.1, g.intensity, v => setGraphics('knob', 'intensity', v)))
       gfx.append(sliderField('Exposure', 0.25, 2.0, 0.05, g.exposure, v => setGraphics('knob', 'exposure', v)))
       gfx.append(sliderField('Bloom', 0.0, 1.4, 0.05, g.bloom, v => setGraphics('knob', 'bloom', v)))
       gfx.append(sliderField('Fog', 0.0, 0.012, 0.0005, g.fog, v => setGraphics('knob', 'fog', v)))
       gfx.append(sliderField('Vignette', 0.0, 0.75, 0.05, g.vignette, v => setGraphics('knob', 'vignette', v)))
+      gfx.append(sliderField('Contrast', 0.8, 1.35, 0.02, g.contrast ?? 1.06, v => setGraphics('knob', 'contrast', v)))
+      gfx.append(sliderField('Saturation', 0.2, 1.8, 0.05, g.saturation ?? 1.10, v => setGraphics('knob', 'saturation', v)))
       const toggles = document.createElement('div')
       toggles.className = 'ins-row'
       toggles.append(
         toggleChip('Clouds', g.clouds, () => setGraphics('knob', 'clouds', g.clouds ? 0 : 1)),
-        toggleChip('Reflections', g.reflections, () => setGraphics('knob', 'reflections', g.reflections ? 0 : 1)),
+        toggleChip('Reflect', g.reflections, () => setGraphics('knob', 'reflections', g.reflections ? 0 : 1)),
         toggleChip('FXAA', g.fxaa, () => setGraphics('knob', 'fxaa', g.fxaa ? 0 : 1)),
+        toggleChip('Flare', g.anamorphic ?? true, () => setGraphics('knob', 'anamorphic', (g.anamorphic ?? true) ? 0 : 1)),
       )
       gfx.append(toggles)
+      if (!model.session) gfx.append(button('Save Look to game.neon.json', saveWorldLook, false, 'ins-chip'))
       panel.append(gfx)
     }
     return
@@ -790,6 +940,15 @@ async function applyMatPreset(preset) {
   }
   inspector()
   await refreshStudioFrame()
+}
+
+async function setLiveGame(key, value) {
+  model = JSON.parse(await invoke('set_live_game_knob', { key, value }))
+}
+
+async function saveWorldLook() {
+  model = JSON.parse(await invoke('save_world_to_game'))
+  status('Saved lighting, post-FX & physics to game.neon.json')
 }
 
 function syncGraphicsBadges() {

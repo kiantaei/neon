@@ -13,7 +13,12 @@ Both the **Scene Viewport** and the **Studio Modeler / Play Viewport** render fr
 - **One-click Studio Material Preset Library** (*Wet Asphalt*, *Obsidian Glass*, *Brushed Ti*, *24K Gold*, *Carbon Fiber*, *Marble*, *Sci-Fi Grid*, *Ruby Coat*)
 - **Persistent work-stealing thread pool + cached object-space BVHs + adaptive resolution scaling** for smooth, stable frame pacing even on integrated laptops
 - **Procedural atmospheric sky** with Mie sun corona, volumetric sun-shaft fog glow, sun disk, and layered fBM clouds (`Golden Hour`, `High Noon`, `Cyber Dusk`, `Midnight`)
-- **Linear HDR bloom**, **ACES filmic tonemapping**, anti-banding IGN film dither, contrast/saturation grading, vignette, and **FXAA**
+- **Linear HDR bloom** with optional **horizontal cinema anamorphic glare streak**, **ACES filmic tonemapping**, anti-banding IGN film dither, contrast/saturation grading, vignette, and **FXAA**
+- **Night sky starfield** automatically rendered for `Midnight` and `Cyber Dusk` moods
+- **Atmospheric rim edge lighting** separating silhouettes against skies and fog
+- **Full Unreal-style World & Game Control in the IDE**:
+  - **Level Builder** edits game rules (`seed`, randomize `🎲`, `speed`, `sprint_mult`, `jump`, `max_jumps`, `gravity`, `lives`, `friction`, `pickup_radius`, `pickup_value`, `goal_radius`, `prop_count`, `time_limit`, `sound_enabled`), **Camera Rig** (`cam_distance`, `cam_pitch`, `cam_fov_deg`), **World Environment & Post-FX** (`atmosphere`, `quality`, `sun_elevation`, `sun_azimuth`, `sun_intensity`, `exposure`, `bloom`, `fog_density`, `vignette`, `contrast`, `saturation`, `clouds`, `reflections`, `fxaa`, `anamorphic`), **Custom Point Lights** (`lights` array in `level.neon.json`), and **per-platform PBR overrides** (`color`, `pattern`, `clearcoat`, `emissive`, `move_axis`, duplicate `⧉`).
+  - **Live Play Controls (UE Eject style)**: adjust physics, camera distance/FOV, lighting, and post-FX *while playing*, and click **Save World to Game** to persist straight into `game.neon.json` with 100% parity inside exported executables (`neon_render.dll`).
 - **Interleaved Gradient Noise** rotation for smooth soft shadow penumbrae
 - **Scalable quality presets** (`Low`, `Medium`, `High`, `Very High`, `Extra High`) with internal `render_scale` so previewing works smoothly on any GPU or CPU-only machine
 - **Real ray-AABB entity selection** (`viewport_pick`), software world grid with X (red) and Z (blue) axes, optional wireframe overlay, and RGB XYZ gizmo arrows drawn directly into the engine framebuffer

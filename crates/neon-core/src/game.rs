@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::json::Json;
 use crate::mesh;
 use crate::model::ModelDocument;
-use crate::render::{self, Frame, Instance, Material, PointLight, Settings, SurfacePattern};
+use crate::render::{self, AtmospherePreset, Frame, Instance, Light, Material, PointLight, QualityPreset, Settings, SurfacePattern};
 use crate::scene::{Scene, Transform};
 use crate::viewport::{Camera, Vec3};
 
@@ -51,6 +51,50 @@ pub struct GameConfig {
     pub sprint_mult: f32,
     /// Number of jumps before landing (2 = double jump).
     pub max_jumps: u32,
+    /// Points awarded per pickup before combo multiplier.
+    pub pickup_value: u32,
+    /// Goal portal trigger radius.
+    pub goal_radius: f32,
+    /// Number of procedural seeded world props (pillars & beacons).
+    pub prop_count: u32,
+    /// Enable procedural sound effects in exported games.
+    pub sound_enabled: bool,
+    /// Chase camera distance in world units.
+    pub cam_distance: f32,
+    /// Chase camera pitch angle in radians.
+    pub cam_pitch: f32,
+    /// Chase camera vertical field of view in degrees.
+    pub cam_fov_deg: f32,
+    /// World time-of-day atmosphere preset id.
+    pub atmosphere: String,
+    /// Default graphics quality preset id.
+    pub quality: String,
+    /// Sun elevation angle in degrees.
+    pub sun_elevation: f32,
+    /// Sun azimuth angle in degrees.
+    pub sun_azimuth: f32,
+    /// Sun/moon directional intensity.
+    pub sun_intensity: f32,
+    /// ACES exposure multiplier.
+    pub exposure: f32,
+    /// HDR bloom intensity.
+    pub bloom: f32,
+    /// Vignette intensity.
+    pub vignette: f32,
+    /// Height-aware aerial fog density.
+    pub fog_density: f32,
+    /// Post-process contrast multiplier.
+    pub contrast: f32,
+    /// Post-process saturation multiplier.
+    pub saturation: f32,
+    /// Procedural fBM clouds toggle.
+    pub clouds: bool,
+    /// Ray-traced glossy reflections toggle.
+    pub reflections: bool,
+    /// FXAA edge smoothing toggle.
+    pub fxaa: bool,
+    /// Cinema horizontal anamorphic flare streak toggle.
+    pub anamorphic: bool,
 }
 
 impl Default for GameConfig {
@@ -67,6 +111,28 @@ impl Default for GameConfig {
             lives: 3,
             sprint_mult: 1.55,
             max_jumps: 1,
+            pickup_value: 10,
+            goal_radius: 1.8,
+            prop_count: 14,
+            sound_enabled: true,
+            cam_distance: 6.8,
+            cam_pitch: 0.38,
+            cam_fov_deg: 54.0,
+            atmosphere: "golden_hour".to_string(),
+            quality: "high".to_string(),
+            sun_elevation: 34.0,
+            sun_azimuth: -42.0,
+            sun_intensity: 2.35,
+            exposure: 0.78,
+            bloom: 0.36,
+            vignette: 0.22,
+            fog_density: 0.00045,
+            contrast: 1.06,
+            saturation: 1.10,
+            clouds: true,
+            reflections: true,
+            fxaa: true,
+            anamorphic: true,
         }
     }
 }
@@ -78,6 +144,34 @@ impl GameConfig {
             name: name.into(),
             ..Self::default()
         }
+    }
+
+    /// Builds the engine directional/sky light rig from this config.
+    pub fn build_light(&self) -> Light {
+        let mood = AtmospherePreset::parse(&self.atmosphere).unwrap_or(AtmospherePreset::GoldenHour);
+        let mut light = Light::atmosphere(mood).with_sun_angles(self.sun_elevation, self.sun_azimuth);
+        light.intensity = self.sun_intensity.clamp(0.1, 6.0);
+        light.fog_density = self.fog_density.clamp(0.0, 0.02);
+        light
+    }
+
+    /// Builds renderer [`Settings`] from this config.
+    pub fn build_settings(&self, width: usize, height: usize, realtime: bool) -> Settings {
+        let preset = QualityPreset::parse(&self.quality).unwrap_or(QualityPreset::High);
+        let mut s = Settings::for_preset(preset, width, height);
+        s.exposure = self.exposure.clamp(0.2, 2.5);
+        s.bloom = self.bloom.clamp(0.0, 1.5);
+        s.vignette = self.vignette.clamp(0.0, 0.8);
+        s.contrast = self.contrast.clamp(0.75, 1.4);
+        s.saturation = self.saturation.clamp(0.0, 2.0);
+        s.clouds = self.clouds;
+        s.reflections = self.reflections && (!realtime || !matches!(preset, QualityPreset::Low | QualityPreset::Medium));
+        s.fxaa = self.fxaa;
+        s.anamorphic = self.anamorphic;
+        if realtime {
+            s.sampling = 1;
+        }
+        s
     }
 
     /// Serialises the configuration.
@@ -94,45 +188,67 @@ impl GameConfig {
             ("lives", Json::number(self.lives as f64)),
             ("sprint_mult", Json::number(self.sprint_mult as f64)),
             ("max_jumps", Json::number(self.max_jumps as f64)),
+            ("pickup_value", Json::number(self.pickup_value as f64)),
+            ("goal_radius", Json::number(self.goal_radius as f64)),
+            ("prop_count", Json::number(self.prop_count as f64)),
+            ("sound_enabled", Json::Bool(self.sound_enabled)),
+            ("cam_distance", Json::number(self.cam_distance as f64)),
+            ("cam_pitch", Json::number(self.cam_pitch as f64)),
+            ("cam_fov_deg", Json::number(self.cam_fov_deg as f64)),
+            ("atmosphere", Json::from(self.atmosphere.as_str())),
+            ("quality", Json::from(self.quality.as_str())),
+            ("sun_elevation", Json::number(self.sun_elevation as f64)),
+            ("sun_azimuth", Json::number(self.sun_azimuth as f64)),
+            ("sun_intensity", Json::number(self.sun_intensity as f64)),
+            ("exposure", Json::number(self.exposure as f64)),
+            ("bloom", Json::number(self.bloom as f64)),
+            ("vignette", Json::number(self.vignette as f64)),
+            ("fog_density", Json::number(self.fog_density as f64)),
+            ("contrast", Json::number(self.contrast as f64)),
+            ("saturation", Json::number(self.saturation as f64)),
+            ("clouds", Json::Bool(self.clouds)),
+            ("reflections", Json::Bool(self.reflections)),
+            ("fxaa", Json::Bool(self.fxaa)),
+            ("anamorphic", Json::Bool(self.anamorphic)),
         ])
     }
 
     /// Parses a configuration, falling back to defaults per field.
     pub fn from_json(value: &Json) -> Self {
         let mut config = Self::default();
-        if let Some(name) = value.get("name").and_then(Json::as_str) {
-            config.name = name.to_string();
-        }
-        if let Some(gravity) = value.get("gravity").and_then(Json::as_f32) {
-            config.gravity = gravity.max(0.0);
-        }
-        if let Some(speed) = value.get("speed").and_then(Json::as_f32) {
-            config.speed = speed.max(0.5);
-        }
-        if let Some(jump) = value.get("jump").and_then(Json::as_f32) {
-            config.jump = jump.max(1.0);
-        }
-        if let Some(friction) = value.get("friction").and_then(Json::as_f32) {
-            config.friction = friction.max(0.0);
-        }
-        if let Some(radius) = value.get("pickup_radius").and_then(Json::as_f32) {
-            config.pickup_radius = radius.clamp(0.1, 5.0);
-        }
-        if let Some(limit) = value.get("time_limit").and_then(Json::as_f32) {
-            config.time_limit = limit.clamp(5.0, 3600.0);
-        }
-        if let Some(seed) = value.get("seed").and_then(Json::as_i64) {
-            config.seed = seed.unsigned_abs();
-        }
-        if let Some(lives) = value.get("lives").and_then(Json::as_usize) {
-            config.lives = lives.clamp(1, 20) as u32;
-        }
-        if let Some(mult) = value.get("sprint_mult").and_then(Json::as_f32) {
-            config.sprint_mult = mult.clamp(1.0, 3.0);
-        }
-        if let Some(jumps) = value.get("max_jumps").and_then(Json::as_usize) {
-            config.max_jumps = jumps.clamp(1, 5) as u32;
-        }
+        if let Some(name) = value.get("name").and_then(Json::as_str) { config.name = name.to_string(); }
+        if let Some(gravity) = value.get("gravity").and_then(Json::as_f32) { config.gravity = gravity.max(0.0); }
+        if let Some(speed) = value.get("speed").and_then(Json::as_f32) { config.speed = speed.max(0.5); }
+        if let Some(jump) = value.get("jump").and_then(Json::as_f32) { config.jump = jump.max(1.0); }
+        if let Some(friction) = value.get("friction").and_then(Json::as_f32) { config.friction = friction.max(0.0); }
+        if let Some(radius) = value.get("pickup_radius").and_then(Json::as_f32) { config.pickup_radius = radius.clamp(0.1, 5.0); }
+        if let Some(limit) = value.get("time_limit").and_then(Json::as_f32) { config.time_limit = limit.clamp(5.0, 3600.0); }
+        if let Some(seed) = value.get("seed").and_then(Json::as_i64) { config.seed = seed.unsigned_abs(); }
+        if let Some(lives) = value.get("lives").and_then(Json::as_usize) { config.lives = lives.clamp(1, 20) as u32; }
+        if let Some(mult) = value.get("sprint_mult").and_then(Json::as_f32) { config.sprint_mult = mult.clamp(1.0, 3.0); }
+        if let Some(jumps) = value.get("max_jumps").and_then(Json::as_usize) { config.max_jumps = jumps.clamp(1, 5) as u32; }
+        if let Some(v) = value.get("pickup_value").and_then(Json::as_usize) { config.pickup_value = v.clamp(1, 1000) as u32; }
+        if let Some(v) = value.get("goal_radius").and_then(Json::as_f32) { config.goal_radius = v.clamp(0.5, 10.0); }
+        if let Some(v) = value.get("prop_count").and_then(Json::as_usize) { config.prop_count = v.clamp(0, 48) as u32; }
+        if let Some(v) = value.get("sound_enabled").and_then(Json::as_bool) { config.sound_enabled = v; }
+        if let Some(v) = value.get("cam_distance").and_then(Json::as_f32) { config.cam_distance = v.clamp(3.0, 22.0); }
+        if let Some(v) = value.get("cam_pitch").and_then(Json::as_f32) { config.cam_pitch = v.clamp(0.08, 1.25); }
+        if let Some(v) = value.get("cam_fov_deg").and_then(Json::as_f32) { config.cam_fov_deg = v.clamp(35.0, 105.0); }
+        if let Some(s) = value.get("atmosphere").and_then(Json::as_str) { config.atmosphere = s.to_string(); }
+        if let Some(s) = value.get("quality").and_then(Json::as_str) { config.quality = s.to_string(); }
+        if let Some(v) = value.get("sun_elevation").and_then(Json::as_f32) { config.sun_elevation = v.clamp(4.0, 88.0); }
+        if let Some(v) = value.get("sun_azimuth").and_then(Json::as_f32) { config.sun_azimuth = v.clamp(-180.0, 180.0); }
+        if let Some(v) = value.get("sun_intensity").and_then(Json::as_f32) { config.sun_intensity = v.clamp(0.1, 6.0); }
+        if let Some(v) = value.get("exposure").and_then(Json::as_f32) { config.exposure = v.clamp(0.2, 2.5); }
+        if let Some(v) = value.get("bloom").and_then(Json::as_f32) { config.bloom = v.clamp(0.0, 1.5); }
+        if let Some(v) = value.get("vignette").and_then(Json::as_f32) { config.vignette = v.clamp(0.0, 0.8); }
+        if let Some(v) = value.get("fog_density").and_then(Json::as_f32) { config.fog_density = v.clamp(0.0, 0.02); }
+        if let Some(v) = value.get("contrast").and_then(Json::as_f32) { config.contrast = v.clamp(0.75, 1.4); }
+        if let Some(v) = value.get("saturation").and_then(Json::as_f32) { config.saturation = v.clamp(0.0, 2.0); }
+        if let Some(v) = value.get("clouds").and_then(Json::as_bool) { config.clouds = v; }
+        if let Some(v) = value.get("reflections").and_then(Json::as_bool) { config.reflections = v; }
+        if let Some(v) = value.get("fxaa").and_then(Json::as_bool) { config.fxaa = v; }
+        if let Some(v) = value.get("anamorphic").and_then(Json::as_bool) { config.anamorphic = v; }
         config
     }
 
@@ -233,6 +349,18 @@ pub struct Block {
     pub move_speed: f32,
     /// Upward launch velocity for `Bounce` pads.
     pub bounce_force: f32,
+    /// Optional designer color override (linear RGB `0..=1`).
+    pub color: Option<[f32; 3]>,
+    /// Optional roughness override (`0.04..=1.0`).
+    pub roughness: Option<f32>,
+    /// Optional metallic override (`0.0..=1.0`).
+    pub metallic: Option<f32>,
+    /// Optional clearcoat override (`0.0..=1.0`).
+    pub clearcoat: Option<f32>,
+    /// Optional HDR emissive override (`0.0..=16.0`).
+    pub emissive: Option<f32>,
+    /// Optional procedural PBR surface pattern override.
+    pub pattern: Option<SurfacePattern>,
 }
 
 impl Block {
@@ -247,6 +375,12 @@ impl Block {
             move_amp: 0.0,
             move_speed: 1.4,
             bounce_force: 14.5,
+            color: None,
+            roughness: None,
+            metallic: None,
+            clearcoat: None,
+            emissive: None,
+            pattern: None,
         }
     }
 
@@ -387,6 +521,8 @@ pub struct Runtime {
     pub blocks: Vec<Block>,
     /// Collectibles.
     pub pickups: Vec<Pickup>,
+    /// Designer-placed colored local point lights from `level.neon.json`.
+    pub custom_lights: Vec<PointLight>,
     /// Active HDR particle sparks.
     pub particles: Vec<Particle>,
     /// Optional finish gate position.
@@ -449,6 +585,7 @@ impl Runtime {
             on_ground: true,
             blocks,
             pickups,
+            custom_lights: Vec::new(),
             particles: Vec::new(),
             goal: None,
             world_seed,
@@ -523,10 +660,39 @@ impl Runtime {
             if let Some(bf) = item.get("bounce_force").and_then(Json::as_f32) {
                 block.bounce_force = bf.clamp(4.0, 40.0);
             }
+            if let Some(col) = item.get("color").and_then(Json::as_vec_n::<3>) {
+                block.color = Some([col[0].clamp(0.0, 1.0), col[1].clamp(0.0, 1.0), col[2].clamp(0.0, 1.0)]);
+            }
+            if let Some(v) = item.get("roughness").and_then(Json::as_f32) {
+                block.roughness = Some(v.clamp(0.04, 1.0));
+            }
+            if let Some(v) = item.get("metallic").and_then(Json::as_f32) {
+                block.metallic = Some(v.clamp(0.0, 1.0));
+            }
+            if let Some(v) = item.get("clearcoat").and_then(Json::as_f32) {
+                block.clearcoat = Some(v.clamp(0.0, 1.0));
+            }
+            if let Some(v) = item.get("emissive").and_then(Json::as_f32) {
+                block.emissive = Some(v.clamp(0.0, 16.0));
+            }
+            if let Some(p) = item.get("pattern").and_then(Json::as_str).and_then(SurfacePattern::parse) {
+                block.pattern = Some(p);
+            }
             if block.overlaps(spawn, PLAYER_HALF) {
                 return Err(format!("spawn intersects blocks[{i}]"));
             }
             blocks.push(block);
+        }
+        let mut custom_lights = Vec::new();
+        if let Some(lights_arr) = level.get("lights").and_then(Json::as_array) {
+            for item in lights_arr.iter().take(12) {
+                if let Ok(pos) = point(item.get("position"), "light.position") {
+                    let col = item.get("color").and_then(Json::as_vec_n::<3>).unwrap_or([0.25, 0.85, 1.0]);
+                    let intensity = item.get("intensity").and_then(Json::as_f32).unwrap_or(10.0).clamp(0.0, 60.0);
+                    let radius = item.get("radius").and_then(Json::as_f32).unwrap_or(12.0).clamp(1.0, 60.0);
+                    custom_lights.push(PointLight::new(pos, [col[0].clamp(0.0, 1.0), col[1].clamp(0.0, 1.0), col[2].clamp(0.0, 1.0)], intensity, radius));
+                }
+            }
         }
         if let Some(seed) = level.get("seed").and_then(Json::as_i64) {
             self.world_seed = seed.unsigned_abs();
@@ -539,6 +705,7 @@ impl Runtime {
         }
         self.blocks = blocks;
         self.pickups = pickups;
+        self.custom_lights = custom_lights;
         self.spawn = spawn;
         self.restart();
         Ok(())
@@ -677,11 +844,12 @@ impl Runtime {
 
         self.check_special_blocks();
         self.collect();
+        let r = self.config.goal_radius.max(0.5);
         if let Some(goal) = self.goal {
             let dx = goal.x - self.position.x;
             let dz = goal.z - self.position.z;
             let dy = goal.y - self.position.y;
-            if dx * dx + dz * dz <= 1.8 * 1.8 && dy.abs() <= 2.4 {
+            if dx * dx + dz * dz <= r * r && dy.abs() <= 2.4 {
                 self.status = Status::Won;
             }
         }
@@ -798,7 +966,7 @@ impl Runtime {
                 self.emit_burst(pos, [0.18, 0.96, 0.92], 12, 4.8);
             }
             for _ in 0..collected {
-                self.score += 10 * self.combo as usize;
+                self.score += self.config.pickup_value.max(1) as usize * self.combo as usize;
                 self.combo = (self.combo + 1).min(4);
                 self.combo_timer = 3.5;
             }
@@ -882,7 +1050,7 @@ impl Runtime {
             ),
         );
         for block in &self.blocks {
-            let material = match block.kind {
+            let mut material = match block.kind {
                 BlockKind::Solid => Material::new([0.16, 0.19, 0.27])
                     .with_roughness(0.36)
                     .with_metallic(0.55)
@@ -908,6 +1076,12 @@ impl Runtime {
                     .with_clearcoat(0.65)
                     .with_emissive(0.65),
             };
+            if let Some(c) = block.color { material.color = c; }
+            if let Some(r) = block.roughness { material.roughness = r; }
+            if let Some(m) = block.metallic { material.metallic = m; }
+            if let Some(cc) = block.clearcoat { material.clearcoat = cc; }
+            if let Some(e) = block.emissive { material.emissive = e; }
+            if let Some(p) = block.pattern { material.pattern = p; }
             scene.add_instance(
                 Instance::new(cube, block.center)
                     .with_scale(Vec3::new(
@@ -939,7 +1113,10 @@ impl Runtime {
                 _ => {}
             }
         }
-        for (pos, size, beacon) in seed_props(self.world_seed, 14) {
+        for &pl in &self.custom_lights {
+            scene.add_point_light(pl);
+        }
+        for (pos, size, beacon) in seed_props(self.world_seed, self.config.prop_count as usize) {
             scene.add_instance(
                 Instance::new(cube, pos).with_scale(size).with_material(
                     Material::new(if beacon { [0.16, 0.24, 0.34] } else { [0.10, 0.12, 0.16] })
@@ -1004,8 +1181,9 @@ impl Runtime {
         let mut camera = Camera::default();
         camera.target = Vec3::new(self.position.x, self.position.y + 0.6, self.position.z);
         camera.yaw = 0.0;
-        camera.pitch = 0.42;
-        camera.distance = 9.0;
+        camera.pitch = self.config.cam_pitch.clamp(0.08, 1.25);
+        camera.distance = self.config.cam_distance.clamp(3.0, 22.0);
+        camera.fov_y = self.config.cam_fov_deg.clamp(35.0, 105.0).to_radians();
         camera
     }
 
@@ -1063,20 +1241,6 @@ impl ModelViewport {
         let pickup_start = scene.instances.len().saturating_sub(game.pickups.len());
         let pickups = scene.instances.split_off(pickup_start);
         let spark_mesh = scene.add_mesh(mesh::sphere(1.0, 8, 6));
-        let tile = scene.add_mesh(mesh::plane(2.0));
-        for x in -5..=5 {
-            for z in -5..=5 {
-                let color = if (x + z) % 2 == 0 { [0.09, 0.13, 0.19] } else { [0.13, 0.18, 0.25] };
-                scene.add_instance(
-                    Instance::new(tile, Vec3::new(x as f32 * 2.0, 0.002, z as f32 * 2.0))
-                        .with_material(
-                            Material::new(color)
-                                .with_roughness(if (x + z) % 2 == 0 { 0.36 } else { 0.62 })
-                                .with_metallic(if (x + z) % 2 == 0 { 0.25 } else { 0.08 }),
-                        ),
-                );
-            }
-        }
         let player_start = scene.instances.len();
         if let Some((lo, hi)) = model.bounds() {
             let size = hi.sub(lo);
@@ -1149,6 +1313,9 @@ impl ModelViewport {
         }
         self.scene.point_lights.clear();
         let pulse = 0.88 + 0.14 * (game.elapsed * 3.8).sin();
+        for &pl in &game.custom_lights {
+            self.scene.add_point_light(pl);
+        }
         if let Some(goal) = game.goal {
             self.scene.add_point_light(PointLight::new(
                 Vec3::new(goal.x, goal.y + 1.2, goal.z + 0.6),
@@ -1580,9 +1747,34 @@ mod tests {
 
     #[test]
     fn config_round_trips() {
-        let config = GameConfig::named("tuned");
+        let mut config = GameConfig::named("tuned");
+        config.atmosphere = "midnight".to_string();
+        config.cam_fov_deg = 68.0;
+        config.anamorphic = false;
+        config.prop_count = 20;
+        config.pickup_value = 25;
+        config.goal_radius = 2.5;
         let json = Json::parse(&config.to_json().to_pretty_string()).unwrap();
         let restored = GameConfig::from_json(&json);
         assert_eq!(restored, config);
+    }
+
+    #[test]
+    fn world_lights_and_block_pbr_overrides_load() {
+        let doc = Json::parse(r#"{
+            "seed": 9001,
+            "spawn": [0, 0.9, 6],
+            "lights": [{"position":[2,3,1],"color":[1,0.2,0.5],"intensity":14,"radius":15}],
+            "blocks": [{"center":[0,0.5,0],"size":[3,1,3],"kind":"solid","pattern":"marble","clearcoat":0.9,"color":[0.9,0.85,0.8],"emissive":0.2}],
+            "pickups": [[0,1.8,0]]
+        }"#).unwrap();
+        let mut rt = Runtime::starter(GameConfig::default());
+        rt.load_course(&doc).unwrap();
+        assert_eq!(rt.custom_lights.len(), 1);
+        assert_eq!(rt.blocks[0].pattern, Some(SurfacePattern::Marble));
+        assert_eq!(rt.blocks[0].clearcoat, Some(0.9));
+        let scene = rt.level_scene(false);
+        assert!(!scene.point_lights.is_empty());
+        assert_eq!(scene.instances[1].material.pattern, SurfacePattern::Marble);
     }
 }

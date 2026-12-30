@@ -325,6 +325,10 @@ pub struct NeonGameRenderer {
     ema_ms: f32,
     auto_scale: f32,
     good_frames: u32,
+    user_atmo_override: bool,
+    user_qual_override: bool,
+    last_atmo_arg: u32,
+    last_qual_arg: u32,
 }
 
 /// C-compatible block snapshot for animated moving platforms.
@@ -413,6 +417,10 @@ pub unsafe extern "C" fn neon_game_renderer_create(project_dir: *const c_char) -
         ema_ms: 16.0,
         auto_scale: 1.0,
         good_frames: 0,
+        user_atmo_override: false,
+        user_qual_override: false,
+        last_atmo_arg: 0,
+        last_qual_arg: 2,
     }))
 }
 
@@ -468,20 +476,31 @@ pub unsafe extern "C" fn neon_game_renderer_render(
         }
     }
 
-    let mood = match p.atmosphere {
-        1 => AtmospherePreset::HighNoon,
-        2 => AtmospherePreset::CyberDusk,
-        3 => AtmospherePreset::Midnight,
-        _ => AtmospherePreset::GoldenHour,
+    if p.atmosphere != r.last_atmo_arg {
+        r.last_atmo_arg = p.atmosphere;
+        r.user_atmo_override = true;
+    }
+    if p.quality != r.last_qual_arg {
+        r.last_qual_arg = p.quality;
+        r.user_qual_override = true;
+    }
+    let cfg = &r.game.config;
+    let preset = if r.user_qual_override {
+        match p.quality {
+            0 => QualityPreset::Low,
+            1 => QualityPreset::Medium,
+            2 => QualityPreset::High,
+            3 => QualityPreset::VeryHigh,
+            _ => QualityPreset::ExtraHigh,
+        }
+    } else {
+        QualityPreset::parse(&cfg.quality).unwrap_or(QualityPreset::High)
     };
-    let preset = match p.quality {
-        0 => QualityPreset::Low,
-        1 => QualityPreset::Medium,
-        2 => QualityPreset::High,
-        3 => QualityPreset::VeryHigh,
-        _ => QualityPreset::ExtraHigh,
+    let mut settings = if r.user_qual_override {
+        Settings::for_preset(preset, w, h)
+    } else {
+        cfg.build_settings(w, h, true)
     };
-    let mut settings = Settings::for_preset(preset, w, h);
     settings.sampling = 1;
     // Scale gracefully on slower laptop CPUs so gameplay stays fluid and tear-free.
     let base_scale = match preset {
@@ -497,11 +516,26 @@ pub unsafe extern "C" fn neon_game_renderer_render(
         }
     };
     settings.render_scale = (base_scale * r.auto_scale).clamp(0.55, 1.0);
-    let light = Light::atmosphere(mood);
+    let light = if r.user_atmo_override {
+        let mood = match p.atmosphere {
+            1 => AtmospherePreset::HighNoon,
+            2 => AtmospherePreset::CyberDusk,
+            3 => AtmospherePreset::Midnight,
+            _ => AtmospherePreset::GoldenHour,
+        };
+        Light::atmosphere(mood)
+    } else {
+        cfg.build_light()
+    };
     let mut camera = r.game.chase_camera();
     camera.yaw = p.cam_yaw;
-    camera.pitch = p.cam_pitch.clamp(0.12, 1.1);
-    camera.distance = p.cam_distance.clamp(4.0, 16.0);
+    camera.pitch = if r.user_qual_override || cfg.cam_pitch <= 0.01 {
+        p.cam_pitch.clamp(0.08, 1.25)
+    } else {
+        cfg.cam_pitch.clamp(0.08, 1.25)
+    };
+    camera.distance = cfg.cam_distance.clamp(3.0, 22.0);
+    camera.fov_y = cfg.cam_fov_deg.clamp(35.0, 105.0).to_radians();
 
     let started = Instant::now();
     let frame = r.viewport.render_lit_with_camera(&r.game, &camera, light, settings);

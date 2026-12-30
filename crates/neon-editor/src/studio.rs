@@ -77,9 +77,12 @@ pub struct Studio {
     pub exposure: f32,
     pub bloom: f32,
     pub vignette: f32,
+    pub contrast: f32,
+    pub saturation: f32,
     pub clouds: bool,
     pub reflections: bool,
     pub fxaa: bool,
+    pub anamorphic: bool,
     pub sun_elevation: f32,
     pub sun_azimuth: f32,
     pub last_render_ms: f32,
@@ -119,9 +122,12 @@ impl Studio {
             exposure: 0.78,
             bloom: 0.36,
             vignette: 0.24,
+            contrast: 1.06,
+            saturation: 1.10,
             clouds: true,
             reflections: true,
             fxaa: true,
+            anamorphic: true,
             sun_elevation: 25.0,
             sun_azimuth: -38.0,
             last_render_ms: 0.0,
@@ -228,7 +234,9 @@ impl Studio {
     /// Starts (or resumes) the game.
     pub fn play(&mut self) -> Result<(), String> {
         if self.game.is_none() {
-            self.game = Some(Runtime::from_project(&self.root)?);
+            let loaded = Runtime::from_project(&self.root)?;
+            self.load_graphics_from_config(&loaded.config);
+            self.game = Some(loaded);
         }
         if let Some(game) = &mut self.game {
             if game.status.is_over() {
@@ -454,6 +462,90 @@ impl Studio {
         self.refresh_status();
     }
 
+    /// Loads world atmosphere, lighting, and post-FX values from `game.neon.json`.
+    pub fn load_graphics_from_config(&mut self, cfg: &game::GameConfig) {
+        if let Some(p) = QualityPreset::parse(&cfg.quality) {
+            self.quality = p;
+        }
+        if let Some(m) = AtmospherePreset::parse(&cfg.atmosphere) {
+            self.atmosphere = m;
+        }
+        self.light = cfg.build_light();
+        self.sun_elevation = cfg.sun_elevation;
+        self.sun_azimuth = cfg.sun_azimuth;
+        self.exposure = cfg.exposure;
+        self.bloom = cfg.bloom;
+        self.vignette = cfg.vignette;
+        self.contrast = cfg.contrast;
+        self.saturation = cfg.saturation;
+        self.clouds = cfg.clouds;
+        self.reflections = cfg.reflections;
+        self.fxaa = cfg.fxaa;
+        self.anamorphic = cfg.anamorphic;
+    }
+
+    /// Writes the active Studio world lighting and post-FX settings into `game.neon.json`.
+    pub fn save_world_to_game(&mut self) -> Result<(), String> {
+        let path = self.root.join("game.neon.json");
+        let mut cfg = if path.is_file() {
+            game::GameConfig::load(&path)?
+        } else {
+            self.game.as_ref().map(|g| g.config.clone()).unwrap_or_default()
+        };
+        cfg.quality = self.quality.as_str().to_string();
+        cfg.atmosphere = self.atmosphere.as_str().to_string();
+        cfg.sun_elevation = self.sun_elevation;
+        cfg.sun_azimuth = self.sun_azimuth;
+        cfg.sun_intensity = self.light.intensity;
+        cfg.fog_density = self.light.fog_density;
+        cfg.exposure = self.exposure;
+        cfg.bloom = self.bloom;
+        cfg.vignette = self.vignette;
+        cfg.contrast = self.contrast;
+        cfg.saturation = self.saturation;
+        cfg.clouds = self.clouds;
+        cfg.reflections = self.reflections;
+        cfg.fxaa = self.fxaa;
+        cfg.anamorphic = self.anamorphic;
+        if let Some(g) = self.game.as_mut() {
+            cfg.speed = g.config.speed;
+            cfg.sprint_mult = g.config.sprint_mult;
+            cfg.jump = g.config.jump;
+            cfg.gravity = g.config.gravity;
+            cfg.cam_distance = g.config.cam_distance;
+            cfg.cam_pitch = g.config.cam_pitch;
+            cfg.cam_fov_deg = g.config.cam_fov_deg;
+            g.config = cfg.clone();
+        }
+        let mut doc = cfg.to_json();
+        doc.set("format", neon_core::Json::from("neon.game"));
+        doc.set("version", neon_core::Json::number(1.0));
+        doc.set("level", neon_core::Json::from("level.neon.json"));
+        std::fs::write(&path, doc.to_pretty_string()).map_err(|e| e.to_string())?;
+        self.note(Stream::Ide, "world: saved lighting & post-FX to game.neon.json".to_string());
+        Ok(())
+    }
+
+    /// Tweaks gameplay physics or camera rig live during a Play session (UE5 Eject style).
+    pub fn set_live_game_knob(&mut self, key: &str, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let Some(g) = self.game.as_mut() else {
+            return;
+        };
+        match key {
+            "speed" => g.config.speed = value.clamp(0.5, 35.0),
+            "sprint_mult" => g.config.sprint_mult = value.clamp(1.0, 3.0),
+            "jump" => g.config.jump = value.clamp(1.0, 30.0),
+            "gravity" => g.config.gravity = value.clamp(0.0, 60.0),
+            "cam_distance" => g.config.cam_distance = value.clamp(3.0, 22.0),
+            "cam_pitch" => g.config.cam_pitch = value.clamp(0.08, 1.25),
+            "cam_fov_deg" => g.config.cam_fov_deg = value.clamp(35.0, 105.0),
+            _ => {}
+        }
+    }
+
     /// Switches the active quality preset and syncs the post-processing knobs.
     pub fn set_quality(&mut self, preset: QualityPreset) {
         self.quality = preset;
@@ -461,9 +553,12 @@ impl Studio {
         self.exposure = s.exposure;
         self.bloom = s.bloom;
         self.vignette = s.vignette;
+        self.contrast = s.contrast;
+        self.saturation = s.saturation;
         self.clouds = s.clouds;
         self.reflections = s.reflections;
         self.fxaa = s.fxaa;
+        self.anamorphic = s.anamorphic;
         self.note(Stream::Ide, format!("graphics: preset set to {}", preset.label()));
     }
 
@@ -486,11 +581,14 @@ impl Studio {
             "exposure" => self.exposure = value.clamp(0.2, 2.5),
             "bloom" => self.bloom = value.clamp(0.0, 1.5),
             "vignette" => self.vignette = value.clamp(0.0, 0.8),
+            "contrast" => self.contrast = value.clamp(0.75, 1.4),
+            "saturation" => self.saturation = value.clamp(0.0, 2.0),
             "fog" => self.light.fog_density = value.clamp(0.0, 0.02),
             "intensity" => self.light.intensity = value.clamp(0.1, 6.0),
             "clouds" => self.clouds = value > 0.5,
             "reflections" => self.reflections = value > 0.5,
             "fxaa" => self.fxaa = value > 0.5,
+            "anamorphic" => self.anamorphic = value > 0.5,
             "sun_elevation" => {
                 self.sun_elevation = value.clamp(4.0, 88.0);
                 self.light = self.light.with_sun_angles(self.sun_elevation, self.sun_azimuth);
@@ -509,9 +607,12 @@ impl Studio {
         s.exposure = self.exposure;
         s.bloom = self.bloom;
         s.vignette = self.vignette;
+        s.contrast = self.contrast;
+        s.saturation = self.saturation;
         s.clouds = self.clouds;
         s.reflections = self.reflections && (!realtime || matches!(self.quality, QualityPreset::High | QualityPreset::VeryHigh | QualityPreset::ExtraHigh));
         s.fxaa = self.fxaa;
+        s.anamorphic = self.anamorphic;
         if realtime {
             s.sampling = 1;
             s.ambient_occlusion = s.ambient_occlusion.min(if self.playing { 0 } else { 2 });

@@ -763,6 +763,8 @@ pub struct Settings {
     pub saturation: f32,
     /// Subtle lens chromatic aberration in normalized UV units (`0.0` = off).
     pub chromatic_aberration: f32,
+    /// Horizontal cinema anamorphic glare streak over bright HDR emitters.
+    pub anamorphic: bool,
     /// Internal shading scale (`0.5..=1.0`) for smooth performance on any GPU/CPU.
     pub render_scale: f32,
 }
@@ -786,6 +788,7 @@ impl Default for Settings {
             contrast: 1.06,
             saturation: 1.10,
             chromatic_aberration: 0.0,
+            anamorphic: false,
             render_scale: 1.0,
         }
     }
@@ -812,6 +815,7 @@ impl Settings {
                 contrast: 1.02,
                 saturation: 1.04,
                 chromatic_aberration: 0.0,
+                anamorphic: false,
                 render_scale: 0.65,
             },
             QualityPreset::Medium => Self {
@@ -831,6 +835,7 @@ impl Settings {
                 contrast: 1.04,
                 saturation: 1.06,
                 chromatic_aberration: 0.0,
+                anamorphic: false,
                 render_scale: 0.85,
             },
             QualityPreset::High => Self {
@@ -850,6 +855,7 @@ impl Settings {
                 contrast: 1.06,
                 saturation: 1.10,
                 chromatic_aberration: 0.0,
+                anamorphic: true,
                 render_scale: 1.0,
             },
             QualityPreset::VeryHigh => Self {
@@ -869,6 +875,7 @@ impl Settings {
                 contrast: 1.08,
                 saturation: 1.12,
                 chromatic_aberration: 0.0012,
+                anamorphic: true,
                 render_scale: 1.0,
             },
             QualityPreset::ExtraHigh => Self::high_quality(width, height),
@@ -894,6 +901,7 @@ impl Settings {
             contrast: 1.09,
             saturation: 1.14,
             chromatic_aberration: 0.0016,
+            anamorphic: true,
             render_scale: 1.0,
         }
     }
@@ -918,6 +926,7 @@ impl Settings {
             contrast: 1.05,
             saturation: 1.08,
             chromatic_aberration: 0.0,
+            anamorphic: false,
             render_scale: 1.0,
         }
     }
@@ -1139,6 +1148,7 @@ pub fn render_cached(
             out_height,
             settings.bloom_threshold,
             settings.bloom,
+            settings.anamorphic,
             &mut cache.bloom_bright,
             &mut cache.bloom_temp,
         );
@@ -1251,6 +1261,31 @@ fn sample_sky(dir: Vec3, light: &Light, clouds: bool) -> [f32; 3] {
     };
     for c in 0..3 {
         sky[c] += light.color[c] * (mie * 0.65 + sun_disk);
+    }
+
+    // Subtle multi-magnitude night starfield on dark zenith skies (Midnight / Cyber Dusk).
+    let zenith_lum = 0.2126 * light.sky_top[0] + 0.7152 * light.sky_top[1] + 0.0722 * light.sky_top[2];
+    if zenith_lum < 0.065 && d.y > 0.06 {
+        let su = d.x / (d.y + 0.25) * 48.0;
+        let sv = d.z / (d.y + 0.25) * 48.0;
+        let ix = su.floor() as i32;
+        let iy = sv.floor() as i32;
+        let h = hash2(ix, iy);
+        if h > 0.990 {
+            let fx = (su - su.floor()) - 0.5;
+            let fy = (sv - sv.floor()) - 0.5;
+            let dist2 = fx * fx + fy * fy;
+            if dist2 < 0.08 {
+                let falloff = (1.0 - dist2 / 0.08).powi(3);
+                let night_vis = ((0.065 - zenith_lum) / 0.055).clamp(0.0, 1.0)
+                    * ((d.y - 0.06) / 0.22).clamp(0.0, 1.0);
+                let mag = (0.7 + 1.8 * ((h - 0.990) / 0.010)) * falloff * night_vis;
+                let tint = hash2(ix + 19, iy - 7);
+                sky[0] += mag * (0.85 + 0.25 * tint);
+                sky[1] += mag * 0.92;
+                sky[2] += mag * (1.10 - 0.25 * tint);
+            }
+        }
     }
 
     // Layered procedural fBM clouds with sun silver-lining (3+2+1 octaves for speed).
@@ -1488,9 +1523,11 @@ fn shade_full(
         let grazing = f0.max(sharp);
         let env_fresnel = f0 + (grazing - f0) * (1.0 - n_v).powi(5);
         let indirect_specular = environment * (env_fresnel + clearcoat * 0.14 * (1.0 - n_v).powi(3)) * (1.0 - 0.25 * roughness);
+        // Subtle atmospheric rim edge separation from the primary directional light.
+        let rim = (1.0 - n_v).powi(3) * (0.25 + 0.75 * fill_dot) * light.color[channel] * 0.11 * visibility.max(0.25);
         let emissive_hdr = albedo * material.emissive * 2.15;
 
-        color[channel] = direct + (indirect_diffuse + indirect_specular) * (0.45 + 0.55 * occlusion) + emissive_hdr;
+        color[channel] = direct + (indirect_diffuse + indirect_specular) * (0.45 + 0.55 * occlusion) + rim + emissive_hdr;
     }
 
     for pl in point_lights {
@@ -2142,13 +2179,16 @@ fn resample_bilinear_hdr_into(
     }
 }
 
-/// Separable half-res HDR Gaussian bloom with soft luminance knee and reused buffers.
+/// Separable half-res HDR Gaussian bloom with soft luminance knee, optional
+/// cinema horizontal anamorphic flare streak, and reused buffers.
+#[allow(clippy::too_many_arguments)]
 fn apply_bloom_cached(
     hdr: &mut [[f32; 3]],
     width: usize,
     height: usize,
     threshold: f32,
     strength: f32,
+    anamorphic: bool,
     bright: &mut Vec<[f32; 3]>,
     temp: &mut Vec<[f32; 3]>,
 ) {
@@ -2219,6 +2259,44 @@ fn apply_bloom_cached(
                 let top = bright[y0 * bw + x0][k] * (1.0 - wx) + bright[y0 * bw + x1][k] * wx;
                 let bot = bright[y1 * bw + x0][k] * (1.0 - wx) + bright[y1 * bw + x1][k] * wx;
                 dst[k] += (top * (1.0 - wy) + bot * wy) * strength;
+            }
+        }
+    }
+
+    // Horizontal cinema anamorphic glare streak across super-bright highlights.
+    if anamorphic && bw >= 16 {
+        let streak_gain = strength * 0.20;
+        for y in 0..bh {
+            let row = y * bw;
+            let mut acc = [0.0f32; 3];
+            for x in 0..bw {
+                let p = bright[row + x];
+                for c in 0..3 {
+                    acc[c] = acc[c] * 0.86 + p[c] * 0.14;
+                }
+                temp[row + x] = acc;
+            }
+            acc = [0.0; 3];
+            for x in (0..bw).rev() {
+                let p = bright[row + x];
+                for c in 0..3 {
+                    acc[c] = acc[c] * 0.86 + p[c] * 0.14;
+                    temp[row + x][c] = (temp[row + x][c] + acc[c]) * 0.5;
+                }
+            }
+        }
+        for y in 0..height {
+            let sy = ((y * bh) / height).min(bh - 1);
+            let src_row = sy * bw;
+            let dst_row = y * width;
+            for x in 0..width {
+                let sx = ((x * bw) / width).min(bw - 1);
+                let s = temp[src_row + sx];
+                let d = &mut hdr[dst_row + x];
+                // Slight cool sapphire cinema lens tint on horizontal streak.
+                d[0] += s[0] * streak_gain * 0.72;
+                d[1] += s[1] * streak_gain * 0.92;
+                d[2] += s[2] * streak_gain * 1.25;
             }
         }
     }

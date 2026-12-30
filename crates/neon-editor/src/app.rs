@@ -882,15 +882,19 @@ fn create_game_setup(state: Editor, name: String) -> Result<Vec<String>, String>
   "seed": 421337,
   "spawn": [0.0, 0.9, 7.0],
   "goal": [0.0, 3.8, -11.5],
+  "lights": [
+    { "position": [-5.2, 3.0, 2.0], "color": [0.18, 0.88, 1.0], "intensity": 10.0, "radius": 14.0 },
+    { "position": [5.2, 3.0, -4.0], "color": [1.0, 0.36, 0.72], "intensity": 10.0, "radius": 14.0 }
+  ],
   "blocks": [
-    { "center": [0.0, 0.5, 2.2], "size": [3.2, 1.0, 2.2], "kind": "solid" },
-    { "center": [0.0, 0.6, -1.6], "size": [2.8, 0.8, 2.0], "kind": "moving", "move_axis": 0, "move_amp": 3.0, "move_speed": 1.6 },
+    { "center": [0.0, 0.5, 2.2], "size": [3.2, 1.0, 2.2], "kind": "solid", "pattern": "marble", "clearcoat": 0.65 },
+    { "center": [0.0, 0.6, -1.6], "size": [2.8, 0.8, 2.0], "kind": "moving", "move_axis": 0, "move_amp": 3.0, "move_speed": 1.6, "pattern": "carbon_weave", "clearcoat": 0.85 },
     { "center": [0.0, 0.4, -5.2], "size": [2.4, 0.6, 2.2], "kind": "checkpoint" },
     { "center": [-3.6, 0.3, -5.2], "size": [2.0, 0.4, 2.0], "kind": "bounce", "bounce_force": 15.0 },
     { "center": [3.8, 0.25, -3.5], "size": [2.4, 0.3, 2.4], "kind": "hazard" },
-    { "center": [0.0, 2.6, -10.5], "size": [4.2, 1.2, 3.8], "kind": "solid" },
-    { "center": [-4.2, 1.8, -8.5], "size": [2.4, 0.8, 2.8], "kind": "solid" },
-    { "center": [4.2, 1.4, -8.0], "size": [2.4, 0.8, 2.8], "kind": "solid" }
+    { "center": [0.0, 2.6, -10.5], "size": [4.2, 1.2, 3.8], "kind": "solid", "pattern": "grid_tile", "clearcoat": 0.7 },
+    { "center": [-4.2, 1.8, -8.5], "size": [2.4, 0.8, 2.8], "kind": "solid", "pattern": "brushed_metal", "metallic": 0.85 },
+    { "center": [4.2, 1.4, -8.0], "size": [2.4, 0.8, 2.8], "kind": "solid", "pattern": "brushed_metal", "metallic": 0.85 }
   ],
   "pickups": [
     [0.0, 1.6, 2.2],
@@ -971,6 +975,20 @@ fn apply_material_preset(state: Editor, preset: String) -> Result<String, String
         return Err("Stop playback to edit the model".into());
     }
     ws.studio.apply_material_preset(&preset);
+    Ok(studio_state(&ws.studio))
+}
+
+#[tauri::command]
+fn set_live_game_knob(state: Editor, key: String, value: f32) -> String {
+    let mut ws = state.lock().unwrap();
+    ws.studio.set_live_game_knob(&key, value);
+    studio_state(&ws.studio)
+}
+
+#[tauri::command]
+fn save_world_to_game(state: Editor) -> Result<String, String> {
+    let mut ws = state.lock().unwrap();
+    ws.studio.save_world_to_game()?;
     Ok(studio_state(&ws.studio))
 }
 
@@ -1078,6 +1096,8 @@ fn studio_state(studio: &Studio) -> String {
         ("exposure", Json::number(studio.exposure as f64)),
         ("bloom", Json::number(studio.bloom as f64)),
         ("vignette", Json::number(studio.vignette as f64)),
+        ("contrast", Json::number(studio.contrast as f64)),
+        ("saturation", Json::number(studio.saturation as f64)),
         ("fog", Json::number(studio.light.fog_density as f64)),
         ("intensity", Json::number(studio.light.intensity as f64)),
         ("sun_elevation", Json::number(studio.sun_elevation as f64)),
@@ -1085,14 +1105,27 @@ fn studio_state(studio: &Studio) -> String {
         ("clouds", Json::Bool(studio.clouds)),
         ("reflections", Json::Bool(studio.reflections)),
         ("fxaa", Json::Bool(studio.fxaa)),
+        ("anamorphic", Json::Bool(studio.anamorphic)),
         ("last_render_ms", Json::number(studio.last_render_ms as f64)),
         ("last_triangles", Json::number(studio.last_triangles as f64)),
     ]);
+    let live_game = studio.game.as_ref().map(|g| {
+        Json::obj([
+            ("speed", Json::number(g.config.speed as f64)),
+            ("sprint_mult", Json::number(g.config.sprint_mult as f64)),
+            ("jump", Json::number(g.config.jump as f64)),
+            ("gravity", Json::number(g.config.gravity as f64)),
+            ("cam_distance", Json::number(g.config.cam_distance as f64)),
+            ("cam_pitch", Json::number(g.config.cam_pitch as f64)),
+            ("cam_fov_deg", Json::number(g.config.cam_fov_deg as f64)),
+        ])
+    });
     Json::obj([
         ("nodes", Json::Array(nodes)),
         ("selected", Json::number(studio.selected as f64)),
         ("node", active_node.unwrap_or(Json::Null)),
         ("graphics", graphics),
+        ("live_game", live_game.unwrap_or(Json::Null)),
         ("status", studio.status.clone().into()),
         ("rate", Json::number(studio.time_scale as f64)),
         ("playing", Json::Bool(studio.is_playing())),
@@ -1285,6 +1318,8 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             set_graphics,
             edit_node,
             apply_material_preset,
+            set_live_game_knob,
+            save_world_to_game,
             build_game,
             select_model,
             create_model,

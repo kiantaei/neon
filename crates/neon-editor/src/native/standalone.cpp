@@ -248,9 +248,9 @@ struct Particle { V3 pos, vel; float r, g, b, life, max_life, size; };
 struct GameState {
     std::string title = "NEON Game";
     float gravity = 22.0f, speed = 6.0f, jump = 8.2f, friction = 12.0f;
-    float pickup_radius = 0.8f, time_limit = 90.0f, sprint_mult = 1.55f;
+    float pickup_radius = 0.8f, time_limit = 90.0f, sprint_mult = 1.55f, goal_radius = 1.8f;
     uint64_t seed = 421337;
-    int lives_max = 3, max_jumps = 2;
+    int lives_max = 3, max_jumps = 2, pickup_value = 10;
 
     V3 spawn{0, 0.9f, 6.0f};
     V3 checkpoint{0, 0.9f, 6.0f};
@@ -320,6 +320,9 @@ struct GameState {
             if (json_find_key(cfg, "lives", 0, cfg.size(), p) && json_number(cfg, p, f)) lives_max = std::clamp(int(f), 1, 20);
             if (json_find_key(cfg, "sprint_mult", 0, cfg.size(), p) && json_number(cfg, p, f)) sprint_mult = std::clamp(f, 1.0f, 3.0f);
             if (json_find_key(cfg, "max_jumps", 0, cfg.size(), p) && json_number(cfg, p, f)) max_jumps = std::clamp(int(f), 1, 5);
+            if (json_find_key(cfg, "pickup_value", 0, cfg.size(), p) && json_number(cfg, p, f)) pickup_value = std::clamp(int(f), 1, 1000);
+            if (json_find_key(cfg, "goal_radius", 0, cfg.size(), p) && json_number(cfg, p, f)) goal_radius = std::clamp(f, 0.5f, 10.0f);
+            if (json_find_key(cfg, "sound_enabled", 0, cfg.size(), p) && cfg.compare(p, 5, "false") == 0) sound_enabled = false;
         }
         std::string lvl = read_file(dir / "level.neon.json");
         if (!lvl.empty()) {
@@ -419,7 +422,7 @@ struct GameState {
         int taken_count = 0;
         for (const auto& p : pickups) if (p.taken) ++taken_count;
         NeonFrame nf{pos.x, pos.y, pos.z, elapsed, fwd, str, grounded ? 1 : 0, jump_edge ? 1 : 0,
-                     taken_count, speed, jump, gravity, pickup_radius, 10};
+                     taken_count, speed, jump, gravity, pickup_radius, pickup_value};
         neon_tick(&nf);
         float eff_speed = std::clamp(nf.speed, 0.5f, 35.0f);
         float eff_jump = std::clamp(nf.jump, 1.0f, 30.0f);
@@ -515,7 +518,7 @@ struct GameState {
         }
         if (has_goal) {
             float dx = goal.x - pos.x, dz = goal.z - pos.z, dy = goal.y - pos.y;
-            if (dx * dx + dz * dz <= 3.24f && std::fabs(dy) <= 2.4f) {
+            if (dx * dx + dz * dz <= goal_radius * goal_radius && std::fabs(dy) <= 2.4f) {
                 status = 1;
                 emit_burst(pos, 0.2f, 0.98f, 0.85f, 28, 6.5f);
                 play_tone(523.0f, 1046.0f, 0.30f, 0.35f, sound_enabled);
