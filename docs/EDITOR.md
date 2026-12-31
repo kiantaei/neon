@@ -48,6 +48,8 @@ Press **F5** to build and play. The NEON Studio simulation uses the active model
 
 ## Plugin DLLs
 Open the **Plugins** pane to load your own native C++ plugin DLLs (`.dll` / `.so` / `.dylib`) for new gameplay systems, physics effects, or tools. Build a plugin against the single-header SDK in `sdk/include/neon_plugin.h`, put the built library in the project's `plugins/` folder, tick it in the pane (which writes `logic/plugins.json`), and it ticks after your `neon_tick` game code every frame. Plugins export right alongside the exe and DLLs, in the game's `plugins/` folder. The full step-by-step tutorial — hello-world build commands, the SDK frame fields, versioning, and troubleshooting — is in [Plugin DLLs](PLUGINS.md).
+## Visual Shader Graphs
+Open the **Shader Graphs** pane to build water, lava, glow, glass, and stylized materials by connecting nodes instead of writing shader code. Drag nodes (noise, voronoi, wave, ramp, mix, fresnel, …) onto the canvas, wire their ports, tune every parameter, and watch the live preview — the graph compiles to your native PBR renderer with no shader code and stays cheap on integrated GPUs. Saved graphs live in `logic/shaders/<id>.shadergraph.json`, level blocks reference one with `"shader_graph": "<id>"`, and they export beside the exe when the **Visual Shader Graphs** system is ticked. The full tutorial — node catalogue, presets, wiring rules, and troubleshooting — is in [Visual Shader Graphs](SHADER_GRAPH.md).
 ## Custom courses and physics
 
 Open [Sky Steps](../samples/SkySteps) as a project or copy its `level.neon.json` beside your game's `game.neon.json`. Without a course file, Play uses the original arena. The MCP game preview also reads this course when no model path is specified.

@@ -361,6 +361,11 @@ pub struct Block {
     pub emissive: Option<f32>,
     /// Optional procedural PBR surface pattern override.
     pub pattern: Option<SurfacePattern>,
+    /// Optional visual shader graph: index into [`Runtime::shader_graphs`]
+    /// (loaded from `logic/shaders/<id>.shadergraph.json`). The level JSON
+    /// key is `"shader_graph"` (a graph id string). Stored as an index so
+    /// `Block` stays `Copy` for the physics loop.
+    pub shader_graph: Option<u32>,
 }
 
 impl Block {
@@ -381,6 +386,7 @@ impl Block {
             clearcoat: None,
             emissive: None,
             pattern: None,
+            shader_graph: None,
         }
     }
 
@@ -547,6 +553,9 @@ pub struct Runtime {
     pub input: Input,
     /// Ticks simulated so far.
     pub ticks: u32,
+    /// Visual shader graphs loaded from `logic/shaders/`; blocks reference
+    /// them by index via [`Block::shader_graph`].
+    pub shader_graphs: Vec<crate::shadergraph::ShaderGraph>,
     spawn: Vec3,
     jump_buffer: f32,
     grace: f32,
@@ -598,6 +607,7 @@ impl Runtime {
             status: Status::Running,
             input: Input::default(),
             ticks: 0,
+            shader_graphs: Vec::new(),
             spawn: Vec3::new(0.0, PLAYER_HALF.y, 5.0),
             jump_buffer: 0.0,
             grace: 0.0,
@@ -614,6 +624,7 @@ impl Runtime {
         } else {
             GameConfig::default()
         });
+        game.load_shader_graphs(root);
         let path = root.join("level.neon.json");
         if path.try_exists().map_err(|e| e.to_string())? {
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -622,6 +633,35 @@ impl Runtime {
                 .map_err(|e| format!("level.neon.json: {e}"))?;
         }
         Ok(game)
+    }
+
+    /// Loads every `logic/shaders/*.shadergraph.json` graph in the project.
+    /// Broken files are skipped (the block falls back to its flat material)
+    /// so a bad graph can never stop the game from starting.
+    fn load_shader_graphs(&mut self, root: &Path) {
+        let dir = root.join("logic").join("shaders");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false)
+                && p.file_name().map(|n| n.to_string_lossy().ends_with(".shadergraph.json")).unwrap_or(false))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(json) = Json::parse(&text) else { continue };
+            if let Ok(graph) = crate::shadergraph::ShaderGraph::from_json(&json) {
+                self.shader_graphs.push(graph);
+            }
+        }
+    }
+
+    /// Index of a loaded shader graph by id, if present.
+    pub fn shader_graph_index(&self, id: &str) -> Option<u32> {
+        self.shader_graphs
+            .iter()
+            .position(|g| g.id == id)
+            .map(|i| i as u32)
     }
 
     fn load_course(&mut self, level: &Json) -> Result<(), String> {
@@ -677,6 +717,9 @@ impl Runtime {
             }
             if let Some(p) = item.get("pattern").and_then(Json::as_str).and_then(SurfacePattern::parse) {
                 block.pattern = Some(p);
+            }
+            if let Some(id) = item.get("shader_graph").and_then(Json::as_str) {
+                block.shader_graph = self.shader_graph_index(id);
             }
             if block.overlaps(spawn, PLAYER_HALF) {
                 return Err(format!("spawn intersects blocks[{i}]"));
@@ -1076,6 +1119,19 @@ impl Runtime {
                     .with_clearcoat(0.65)
                     .with_emissive(0.65),
             };
+            if let Some(gid) = block.shader_graph {
+                if let Some(graph) = self.shader_graphs.get(gid as usize) {
+                    let compiled = graph.compile(&crate::shadergraph::EvalContext {
+                        position: [block.center.x, block.center.y, block.center.z],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0, 0.0],
+                        time: self.elapsed,
+                        view_dir: None,
+                    });
+                    material = compiled;
+                    material.shader_graph = Some(scene.add_shader_graph(graph.clone()));
+                }
+            }
             if let Some(c) = block.color { material.color = c; }
             if let Some(r) = block.roughness { material.roughness = r; }
             if let Some(m) = block.metallic { material.metallic = m; }
@@ -1173,6 +1229,10 @@ impl Runtime {
 
     /// Renders the current state.
     pub fn render(&self, camera: &Camera, settings: Settings) -> Frame {
+        let mut settings = settings;
+        if settings.time == 0.0 {
+            settings.time = self.elapsed;
+        }
         render::render(&self.scene(), camera, settings)
     }
 
@@ -1379,6 +1439,10 @@ impl ModelViewport {
         let horiz_speed = (game.velocity.x * game.velocity.x + game.velocity.z * game.velocity.z).sqrt();
         if horiz_speed > 7.5 {
             dyn_cam.fov_y = (dyn_cam.fov_y + ((horiz_speed - 7.5) * 0.012).min(0.14)).min(1.22);
+        }
+        let mut settings = settings;
+        if settings.time == 0.0 {
+            settings.time = game.elapsed;
         }
         render::render_cached(&self.scene, &dyn_cam, settings, &mut self.cache)
     }
@@ -1776,5 +1840,34 @@ mod tests {
         let scene = rt.level_scene(false);
         assert!(!scene.point_lights.is_empty());
         assert_eq!(scene.instances[1].material.pattern, SurfacePattern::Marble);
+    }
+
+    #[test]
+    fn block_shader_graph_compiles_into_scene_material() {
+        let mut rt = Runtime::starter(GameConfig::default());
+        rt.shader_graphs.push(crate::shadergraph::ShaderGraph::preset("water"));
+        let doc = Json::parse(r#"{
+            "spawn": [0, 0.9, 6],
+            "blocks": [{"center":[0,0.5,0],"size":[3,1,3],"kind":"solid","shader_graph":"water"}],
+            "pickups": []
+        }"#).unwrap();
+        rt.load_course(&doc).unwrap();
+        assert_eq!(rt.blocks[0].shader_graph, Some(0));
+        let scene = rt.level_scene(false);
+        let material = scene.instances[1].material;
+        assert_eq!(material.pattern, SurfacePattern::Asphalt);
+        assert!(material.shader_graph.is_some());
+        assert!(!scene.shader_graphs.is_empty());
+        // Explicit block overrides still win over the compiled graph.
+        let mut rt2 = Runtime::starter(GameConfig::default());
+        rt2.shader_graphs.push(crate::shadergraph::ShaderGraph::preset("water"));
+        let doc2 = Json::parse(r#"{
+            "spawn": [0, 0.9, 6],
+            "blocks": [{"center":[0,0.5,0],"size":[3,1,3],"kind":"solid","shader_graph":"water","roughness":0.99}],
+            "pickups": []
+        }"#).unwrap();
+        rt2.load_course(&doc2).unwrap();
+        let scene2 = rt2.level_scene(false);
+        assert_eq!(scene2.instances[1].material.roughness, 0.99);
     }
 }

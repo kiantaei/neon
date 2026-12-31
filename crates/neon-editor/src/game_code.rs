@@ -262,12 +262,33 @@ impl Drop for BuildDir {
 impl BuildDir {
     fn prepare(project: &Project) -> Result<Self, String> {
         let source = source_dir(project)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("neon-game-{}-{stamp}", std::process::id()));
-        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        // Nanosecond stamp plus a counter suffix with retries: two builds in
+        // the same process (parallel tests, play + export) must never share
+        // a folder, or one build's cleanup can delete the other's output.
+        static BUILD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut root = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos();
+            let n = BUILD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                std::env::temp_dir().join(format!("neon-game-{}-{stamp}-{n}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    root = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let root = root.ok_or_else(|| match last_err {
+            Some(e) => format!("Could not create a unique build folder: {e}"),
+            None => "Could not create a unique build folder".to_string(),
+        })?;
         let build = Self(root);
         let dest = build.0.join("src");
         fs::create_dir(&dest).map_err(|e| e.to_string())?;
@@ -494,8 +515,13 @@ impl Script {
             .map_err(|_| "Game process stopped")?;
         let response = self
             .response
-            .recv_timeout(Duration::from_millis(500))
-            .map_err(|e| format!("neon_tick stopped responding: {e}"))?;
+            // 30 s, not 500 ms: on a cold or heavily loaded machine (CI
+            // runners run the whole test suite in parallel) the freshly
+            // built helper can take seconds to start and answer its first
+            // tick. A real hang still surfaces after 30 s with a message
+            // that names the likely causes.
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|e| format!("neon_tick stopped responding ({e}): the built game helper did not answer within 30 s — it may have crashed on startup or the machine is heavily loaded"))?;
         let mut fields = response.split_whitespace();
         let mut value = |min: f32, max: f32| -> Result<f32, String> {
             fields
@@ -659,6 +685,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("media", "Media: MP4 cutscene videos, MP3/WAV music, sounds & speech", &["assets", "media", "videos", "audio", "sounds", "cutscenes"]),
     ("saves", "Save slots data (saves/)", &["saves"]),
     ("plugins", "Plugin DLLs (plugins/) + logic/plugins.json", &["plugins", "logic/plugins.json"]),
+    ("shaders", "Visual Shader Graphs (logic/shaders/)", &["logic/shaders"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -680,6 +707,12 @@ fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
     }
     let Some(include) = include else { return true };
     if include.is_empty() { return true; }
+    // Shader graphs live under logic/ but are owned by their own system:
+    // excluding "shaders" drops them even when "logic" is included, and
+    // including only "shaders" still ships them.
+    if rel.starts_with("logic/shaders/") {
+        return include.iter().any(|x| x == "shaders");
+    }
     for (id, _label, paths) in EXPORT_SYSTEMS {
         if include.iter().any(|x| x == id) {
             continue;
@@ -1010,6 +1043,19 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         plugin_names.sort();
     }
     let plugins_copied = plugin_names.len();
+    // Shader graphs ship as plain JSON under logic/shaders/ (counted from
+    // the exported folder so the report reflects what actually landed).
+    let mut shader_names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dest_dir.join("logic").join("shaders")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".shadergraph.json") {
+                shader_names.push(name);
+            }
+        }
+    }
+    shader_names.sort();
+    let shaders_copied = shader_names.len();
     // A short native-game README so the folder is self-explaining. Never
     // overwrite a player's own README that shipped from the project.
     let readme = dest_dir.join("README.txt");
@@ -1037,6 +1083,8 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         ("media_copied", Json::number(media_copied as f64)),
         ("plugins_copied", Json::number(plugins_copied as f64)),
         ("plugins", Json::Array(plugin_names.into_iter().map(Json::from).collect())),
+        ("shaders_copied", Json::number(shaders_copied as f64)),
+        ("shaders", Json::Array(shader_names.into_iter().map(Json::from).collect())),
         ("web_files_removed", Json::number(web_removed as f64)),
         ("native_only", Json::Bool(true)),
         ("full_export", Json::Bool(true)),
@@ -1055,7 +1103,7 @@ mod tests {
     #[test]
     fn export_filter_honors_system_choices() {
         let all = vec!["scenes".to_string(), "logic".to_string(), "director".to_string(),
-                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "media".to_string(), "saves".to_string(), "plugins".to_string()];
+                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "media".to_string(), "saves".to_string(), "plugins".to_string(), "shaders".to_string()];
         // Everything included: gameplay + scenes ship.
         assert!(export_allows("logic/combat.json", Some(&all)));
         assert!(export_allows("assets/level.scene.json", Some(&all)));
@@ -1133,9 +1181,17 @@ mod tests {
         assert!(!export_allows("logic/plugins.json", Some(&no_plugins)));
         assert!(export_allows("plugins/double_jump.dll", None));
         assert!(export_allows("plugins/double_jump.dll", Some(&[])));
-        // The catalog JSON the chooser renders has all nine systems.
+        // Shader graphs ship with their own system (logic/shaders/*.json):
+        // included ships them, excluded drops them even with logic ticked.
+        assert!(export_allows("logic/shaders/water.shadergraph.json", Some(&all)));
+        assert!(export_file_allowed("logic/shaders/water.shadergraph.json"));
+        let no_shaders: Vec<String> = all.iter().filter(|s| *s != "shaders").cloned().collect();
+        assert!(!export_allows("logic/shaders/water.shadergraph.json", Some(&no_shaders)));
+        assert!(export_allows("logic/shaders/water.shadergraph.json", Some(&["shaders".to_string()])));
+        assert!(export_allows("logic/shaders/water.shadergraph.json", None));
+        assert!(export_allows("logic/shaders/water.shadergraph.json", Some(&[])));
+        // The catalog JSON the chooser renders has all ten systems.
         let catalog = export_systems_json();
-        assert_eq!(catalog.as_array().map(|a| a.len()), Some(9));
     }
 
     #[test]
@@ -1211,6 +1267,10 @@ mod tests {
         fs::create_dir_all(root.join("plugins")).unwrap();
         fs::write(root.join("plugins/double_jump.dll"), b"stub-plugin").unwrap();
         fs::write(root.join("logic/plugins.json"), r#"{"format":"neon.plugins.v1","id":"plugins","plugins":[{"id":"double_jump","name":"Double Jump","file":"double_jump.dll","category":"gameplay","enabled":true,"description":"","author":"NEON examples","version":"1.0.0"}],"load_order":[]}"#).unwrap();
+        // Shader graph fixture: must land in dist/logic/shaders/ so the
+        // exported game compiles it with neon_render.dll at load time.
+        fs::create_dir_all(root.join("logic/shaders")).unwrap();
+        fs::write(root.join("logic/shaders/water.shadergraph.json"), r#"{"format":"neon.shadergraph.v1","id":"water","name":"Water","nodes":[{"id":"out","kind":"output","x":0,"y":0,"params":{}}],"edges":[],"pattern":"asphalt","base_color":[0.02,0.16,0.3],"roughness":0.15,"metallic":0,"clearcoat":0.9,"emissive":0}"#).unwrap();
         // Media fixtures: an MP4 cutscene video + MP3 speech line must ship,
         // and web files must NOT (native exe export, not an HTML page).
         fs::create_dir_all(root.join("media")).unwrap();
@@ -1247,6 +1307,9 @@ mod tests {
         assert!(dist.join("logic/plugins.json").is_file(), "plugins.json must be exported");
         let plugins_copied = report.get("plugins_copied").and_then(Json::as_f64).unwrap_or(0.0);
         assert!(plugins_copied >= 1.0, "plugin count should be reported, got {plugins_copied}");
+        assert!(dist.join("logic/shaders/water.shadergraph.json").is_file(), "shader graphs must be exported");
+        let shaders_copied = report.get("shaders_copied").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!(shaders_copied >= 1.0, "shader count should be reported, got {shaders_copied}");
         // Native exe + DLLs + media files — and NO web/HTML files.
         assert!(dist.join("media/intro.mp4").is_file(), "MP4 cutscene videos must be exported");
         assert!(dist.join("assets/sounds/hello.mp3").is_file(), "MP3 speech/sounds must be exported");

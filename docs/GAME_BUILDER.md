@@ -152,3 +152,4 @@ cargo test --workspace
 cargo run --bin neon-editor -- --smoke-test
 cargo run --bin neon-mcp -- --selftest
 ```
+   - `logic/shaders/` (your visual shader graphs, compiled by the native renderer at load), when the **Visual Shader Graphs** system is ticked in the export chooser — see [Visual Shader Graphs](SHADER_GRAPH.md)

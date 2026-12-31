@@ -39,6 +39,7 @@ pub mod project;
 pub mod render;
 pub mod scene;
 pub mod theme;
+pub mod shadergraph;
 pub mod tracker;
 pub mod texture;
 pub mod tools;

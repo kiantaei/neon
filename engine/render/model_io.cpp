@@ -6,6 +6,7 @@
 #include "render/renderer.h"
 #include "render/primitives.h"
 #include "render/glb_io.h"
+#include "render/shader_graph.h"
 #include "core/math/quat.h"
 
 #include "core/platform/fs.h"
@@ -60,6 +61,37 @@ Material material_from_json(const json::Value& value) {
     material.roughness = static_cast<f32>(value["roughness"].as_number(0.5));
     material.metallic = static_cast<f32>(value["metallic"].as_number(0.0));
     material.emission = vec3_from_json(value["emission"], material.emission);
+    // A visual shader graph ("shader_graph": { ... } inline object, or a
+    // path to a logic/shaders/<id>.shadergraph.json file) compiles to the
+    // same native PBR fields at the origin point; explicit albedo /
+    // roughness / metallic / emission fields above already ran, so re-apply
+    // them only when present to keep them authoritative over the graph.
+    if (value.contains("shader_graph")) {
+        const json::Value& sg = value["shader_graph"];
+        ShaderGraphContext ctx;
+        Material compiled;
+        bool ok = false;
+        if (sg.is_object()) {
+            ok = compile_shader_graph(sg, ctx, compiled);
+        } else if (sg.is_string()) {
+            std::ifstream file(sg.as_string(""));
+            if (file) {
+                std::stringstream buffer;
+                buffer << file.rdbuf();
+                ok = compile_shader_graph_json(buffer.str(), ctx, compiled);
+            }
+        }
+        if (ok) {
+            material.albedo = compiled.albedo;
+            material.roughness = compiled.roughness;
+            material.metallic = compiled.metallic;
+            material.emission = compiled.emission;
+            if (value.contains("albedo")) material.albedo = vec3_from_json(value["albedo"], material.albedo);
+            if (value.contains("roughness")) material.roughness = static_cast<f32>(value["roughness"].as_number(material.roughness));
+            if (value.contains("metallic")) material.metallic = static_cast<f32>(value["metallic"].as_number(material.metallic));
+            if (value.contains("emission")) material.emission = vec3_from_json(value["emission"], material.emission);
+        }
+    }
     return material;
 }
 

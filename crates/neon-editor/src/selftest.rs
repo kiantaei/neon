@@ -363,6 +363,30 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         plugins_ok,
         "example plugins enable, simulate a tick and clamp outputs".to_string(),
     ));
+    let shadergraph_ok = {
+        let ctx = neon_core::shadergraph::EvalContext {
+            position: [0.3, 0.0, 0.7],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            time: 0.0,
+            view_dir: None,
+        };
+        let water = neon_core::shadergraph::ShaderGraph::preset("water");
+        let lava = neon_core::shadergraph::ShaderGraph::preset("lava");
+        let wm = water.compile(&ctx);
+        let lm = lava.compile(&ctx);
+        !water.has_errors()
+            && !lava.has_errors()
+            && wm.roughness >= 0.04
+            && wm.roughness <= 0.4
+            && wm.clearcoat >= 0.9
+            && lm.emissive > 0.0
+    };
+    checks.push(Check::new(
+        "shader graphs",
+        shadergraph_ok,
+        "water/lava presets validate and compile to clamped native PBR".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

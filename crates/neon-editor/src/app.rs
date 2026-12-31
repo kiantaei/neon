@@ -19,6 +19,7 @@ use neon_core::{
     progression::ProgressionConfig,
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
+    shadergraph::{EvalContext, ShaderGraph},
     tools::{self, HotReloadTracker, TriggerGraph},
     tracker::TrackerConfig,
     viewport::{self, Camera, Vec3},
@@ -3577,7 +3578,12 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             plugins_load,
             plugins_save,
             plugins_simulate,
-            plugins_scan
+            plugins_scan,
+            shadergraph_load,
+            shadergraph_save,
+            shadergraph_compile,
+            shadergraph_preview,
+            shadergraph_list
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -4108,6 +4114,150 @@ fn plugins_scan(state: Editor) -> Result<String, String> {
     let count = files.len();
     Ok(Json::obj([
         ("folder", "plugins".into()),
+        ("count", Json::number(count as f64)),
+        ("files", Json::Array(files)),
+    ])
+    .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Shader Graph pane: visual node editor compiling to native PBR materials.
+// Graphs live at logic/shaders/<id>.shadergraph.json and ship with the game.
+// ---------------------------------------------------------------------------
+#[tauri::command]
+fn shadergraph_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(ShaderGraph::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/shaders/water.shadergraph.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let g = ShaderGraph::from_json(&parsed)?;
+        return Ok(g.to_json().to_pretty_string());
+    }
+    Ok(ShaderGraph::preset("water").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn shadergraph_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let g = ShaderGraph::from_json(&parsed)?;
+    let pretty = format!("{}\n", g.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Shader graph")
+}
+fn shader_ctx(ctx_json: &str) -> Result<EvalContext, String> {
+    let v = Json::parse(ctx_json).map_err(|e| e.to_string())?;
+    let pos = v.get("position").and_then(Json::as_vec_n::<3>).unwrap_or([0.0, 0.0, 0.0]);
+    let nrm = v.get("normal").and_then(Json::as_vec_n::<3>).unwrap_or([0.0, 1.0, 0.0]);
+    let uv = v.get("uv").and_then(Json::as_vec_n::<2>).unwrap_or([0.0, 0.0]);
+    let time = v.get("time").and_then(Json::as_f32).unwrap_or(0.0);
+    let view = v.get("view_dir").and_then(Json::as_vec_n::<3>);
+    Ok(EvalContext {
+        position: [pos[0], pos[1], pos[2]],
+        normal: [nrm[0], nrm[1], nrm[2]],
+        uv: [uv[0], uv[1]],
+        time,
+        view_dir: view.map(|a| [a[0], a[1], a[2]]),
+    })
+}
+/// Compiles the graph at one sample point: native PBR values + validation
+/// issues, so the pane can show the live preview and problems together.
+#[tauri::command]
+fn shadergraph_compile(json_text: String, ctx_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let g = ShaderGraph::from_json(&parsed)?;
+    let ctx = shader_ctx(&ctx_json)?;
+    let compiled = g.compiled_json(&ctx);
+    let issues = g.validate();
+    Ok(Json::obj([
+        ("compiled", compiled),
+        ("issues", Json::Array(issues.into_iter().map(Json::from).collect())),
+        ("has_errors", Json::Bool(g.has_errors())),
+    ])
+    .to_compact_string())
+}
+/// Live viewport preview data: a small grid of compiled base colours over a
+/// ground plane (plus emissive/roughness samples) the pane paints on a
+/// canvas. Cheap: at most 32x32 graph evaluations per refresh.
+#[tauri::command]
+fn shadergraph_preview(json_text: String, ctx_json: String, size: Option<f64>) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let g = ShaderGraph::from_json(&parsed)?;
+    let base = shader_ctx(&ctx_json)?;
+    let n = size.unwrap_or(24.0).clamp(4.0, 32.0) as usize;
+    let span = 6.0f32;
+    let mut colors: Vec<Json> = Vec::with_capacity(n * n);
+    let mut rough: Vec<Json> = Vec::with_capacity(n * n);
+    let mut emis: Vec<Json> = Vec::with_capacity(n * n);
+    for iy in 0..n {
+        for ix in 0..n {
+            let fx = ix as f32 / (n - 1).max(1) as f32;
+            let fy = iy as f32 / (n - 1).max(1) as f32;
+            let mut ctx = base;
+            ctx.position = [fx * span, 0.0, fy * span];
+            ctx.normal = [0.0, 1.0, 0.0];
+            ctx.uv = [fx, fy];
+            let m = g.compile(&ctx);
+            colors.push(Json::Array(vec![
+                Json::number(m.color[0] as f64),
+                Json::number(m.color[1] as f64),
+                Json::number(m.color[2] as f64),
+            ]));
+            rough.push(Json::number(m.roughness as f64));
+            emis.push(Json::number(m.emissive as f64));
+        }
+    }
+    Ok(Json::obj([
+        ("size", Json::number(n as f64)),
+        ("colors", Json::Array(colors)),
+        ("roughness", Json::Array(rough)),
+        ("emissive", Json::Array(emis)),
+        ("issues", Json::Array(g.validate().into_iter().map(Json::from).collect())),
+    ])
+    .to_compact_string())
+}
+/// Lists saved shader graphs in logic/shaders/ (id, name, path, node count).
+#[tauri::command]
+fn shadergraph_list(state: Editor) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    let dir = ws.project.root().join("logic").join("shaders");
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".shadergraph.json") {
+                continue;
+            }
+            let (mut id, mut label, mut nodes) = (String::new(), String::new(), 0usize);
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(parsed) = Json::parse(&text) {
+                    if let Ok(g) = ShaderGraph::from_json(&parsed) {
+                        id = g.id.clone();
+                        label = g.name.clone();
+                        nodes = g.nodes.len();
+                    }
+                }
+            }
+            files.push(Json::obj([
+                ("file", name.clone().into()),
+                ("id", id.into()),
+                ("name", label.into()),
+                ("nodes", Json::number(nodes as f64)),
+                ("path", format!("logic/shaders/{name}").into()),
+            ]));
+        }
+    }
+    files.sort_by(|a, b| {
+        let an = a.get("file").and_then(Json::as_str).unwrap_or("");
+        let bn = b.get("file").and_then(Json::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+    let count = files.len();
+    Ok(Json::obj([
+        ("folder", "logic/shaders".into()),
         ("count", Json::number(count as f64)),
         ("files", Json::Array(files)),
     ])

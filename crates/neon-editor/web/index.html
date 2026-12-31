@@ -9,6 +9,7 @@
   <script defer src="director.js"></script>
   <script defer src="gameplay.js"></script>
   <script defer src="plugins.js"></script>
+  <script defer src="shadergraph.js"></script>
 </head>
 <body>
   <header>
@@ -162,6 +163,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3"/><rect x="8" y="8" width="8" height="8" rx="1.5"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
         <span>Plugins</span>
       </button>
+      <button data-pane="shadergraph" title="Shader Graphs — Visual material node editor (logic/shaders/)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="6" r="2.2"/><circle cx="5" cy="18" r="2.2"/><circle cx="19" cy="12" r="2.2"/><path d="M7.2 6h6a2 2 0 012 2v2.8M7.2 18h6a2 2 0 002-2v-1.8"/></svg>
+        <span>Shaders</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -238,6 +243,7 @@
           <button data-pane="director">Director</button>
           <button data-pane="gameplay">Game Systems</button>
           <button data-pane="plugins">Plugins</button>
+          <button data-pane="shadergraph">Shader Graphs</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1384,6 +1390,58 @@
               </div>
               <div class="gs-row"><button id="plSimulate" class="ins-chip accent-outline">▶ Run one tick</button></div>
               <div id="plSimOut" class="gs-preview">The example plugins (Double Jump, Speed Boost) are applied in tick order, then clamped to the same ranges the engine applies after every real plugin tick.</div>
+            </section>
+          </div>
+        </article>
+
+        <article id="shadergraph" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Shader Graphs — Visual Materials</h3>
+                <p>Build water, lava, glow, glass, and stylized materials by connecting nodes instead of writing shader code. The graph compiles to your native PBR renderer, previews live on the ground plane below, and stays cheap on integrated GPUs (a handful of procedural nodes, no shader code). Saved graphs live in <code>logic/shaders/&lt;id&gt;.shadergraph.json</code>; reference one from a level block with <code>"shader_graph": "&lt;id&gt;"</code>. Full tutorial: <code>docs/SHADER_GRAPH.md</code>.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <span id="sgStatus" class="count-badge">Ready</span>
+              </div>
+            </div>
+            <section class="glass-card gs-card">
+              <div class="gs-card-head">
+                <h4>🎨 Material graph <span id="sgCount" class="count-badge"></span></h4>
+                <div class="gs-row">
+                  <label>Preset<select id="sgPresetName"><option value="water">Water</option><option value="lava">Lava</option><option value="glow">Glow</option><option value="glass">Glass</option><option value="stylized">Stylized</option><option value="blank">Blank</option></select></label>
+                  <button id="sgPreset" class="ins-chip">Load preset</button>
+                  <button id="sgListSavedBtn" class="ins-chip">Refresh saved list</button>
+                  <button id="sgSave" class="ins-chip accent-outline">Save graph</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Graph id (file name)<input id="sgGraphId" type="text" placeholder="water"></label>
+                <label>Display name<input id="sgGraphName" type="text"></label>
+                <label>Fallback base colour<input id="sgBaseColor" type="color"></label>
+                <label>Fallback roughness (0.02–1)<input id="sgRoughness" type="number" step="0.01" min="0" max="1"></label>
+                <label>Fallback metallic (0–1)<input id="sgMetallic" type="number" step="0.01" min="0" max="1"></label>
+                <label>Fallback clearcoat (0–1)<input id="sgClearcoat" type="number" step="0.01" min="0" max="1"></label>
+                <label>Fallback emissive (0–64)<input id="sgEmissive" type="number" step="0.05" min="0" max="64"></label>
+                <label>Surface pattern<select id="sgPattern"><option value="solid">solid</option><option value="grid_tile">grid_tile</option><option value="brushed_metal">brushed_metal</option><option value="asphalt">asphalt</option><option value="carbon_weave">carbon_weave</option><option value="marble">marble</option></select></label>
+                <label>Preview time (seconds)<input id="sgTime" type="number" step="0.25" min="0" value="1.25"></label>
+              </div>
+              <h5>Node palette — add any node, drag it, wire ● outputs to inputs</h5>
+              <div class="gs-row">
+                <label>Node kind<select id="sgNewKind"><option value="constant">constant</option><option value="color">color</option><option value="time">time</option><option value="noise">noise</option><option value="voronoi">voronoi</option><option value="wave">wave</option><option value="checker">checker</option><option value="grid">grid</option><option value="ramp">ramp</option><option value="mix">mix</option><option value="multiply">multiply</option><option value="add">add</option><option value="power">power</option><option value="clamp">clamp</option><option value="fresnel">fresnel</option><option value="output">output</option></select></label>
+                <button id="sgAddNode" class="ins-chip">+ Add node</button>
+                <button id="sgClearWires" class="ins-chip">Clear wires</button>
+                <button id="sgRefresh" class="ins-chip accent-outline">↻ Refresh preview</button>
+              </div>
+              <div id="sgBoard" class="sg-board">
+                <svg id="sgWires" class="sg-wires" aria-hidden="true"></svg>
+              </div>
+              <div id="sgIssues" class="gs-issues"></div>
+              <div id="sgCompiled" class="gs-preview">Compiled material values appear here.</div>
+              <h5>Live preview (compiled colours over a 6×6 m ground plane)</h5>
+              <canvas id="sgPreviewCanvas" class="sg-preview-canvas" width="24" height="24"></canvas>
+              <h5>Saved graphs (logic/shaders/)</h5>
+              <div id="sgSavedList" class="gs-preview">No saved graphs listed yet.</div>
             </section>
           </div>
         </article>

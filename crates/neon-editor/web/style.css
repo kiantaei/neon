@@ -2738,3 +2738,16 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
 .gs-dialog-card .gs-sys { display: flex; gap: 8px; align-items: center; padding: 8px 6px; border-radius: 8px; font-size: 13px; }
 .gs-dialog-card .gs-sys:hover { background: rgba(255,255,255,.06); }
 .gs-dialog-card .gs-sys small { opacity: .65; display: block; font-size: 11px; }
+.sg-board { position: relative; min-height: 420px; overflow: auto; border-radius: 12px; border: 1px solid rgba(255,255,255,.16); background: radial-gradient(circle, rgba(255,255,255,.14) 1px, transparent 1px) 0 0/22px 22px, rgba(16,20,32,.85); }
+.sg-wires { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.sg-wire { fill: none; stroke: #7dd3fc; stroke-width: 2.2; opacity: .9; }
+.sg-node { position: absolute; width: 190px; border-radius: 12px; background: rgba(26,32,48,.97); border: 1px solid rgba(255,255,255,.2); box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 12px; }
+.sg-node-head { cursor: grab; padding: 7px 10px; font-weight: 700; border-bottom: 1px solid rgba(255,255,255,.12); border-radius: 12px 12px 0 0; background: rgba(125,211,252,.14); user-select: none; }
+.sg-node-head:active { cursor: grabbing; }
+.sg-node-body { padding: 8px 10px; display: grid; gap: 6px; }
+.sg-node-body label { display: grid; gap: 2px; font-size: 11px; opacity: .9; }
+.sg-ports { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 10px 8px; }
+.sg-port { border: 1px solid rgba(255,255,255,.25); background: rgba(255,255,255,.08); color: inherit; border-radius: 999px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
+.sg-port:hover { background: rgba(125,211,252,.25); }
+.sg-port.pending, .sg-pending { outline: 2px solid #fbbf24; background: rgba(251,191,36,.25); }
+.sg-preview-canvas { width: 192px; height: 192px; image-rendering: pixelated; border-radius: 12px; border: 1px solid rgba(255,255,255,.2); background: #0b0f18; }

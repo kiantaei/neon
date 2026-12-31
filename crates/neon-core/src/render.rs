@@ -373,6 +373,10 @@ pub struct Material {
     pub pattern: SurfacePattern,
     /// Optional index into [`Scene::textures`] multiplying `color`.
     pub texture: Option<u32>,
+    /// Optional index into [`Scene::shader_graphs`]; when set, the graph is
+    /// evaluated per-pixel and its compiled PBR values replace the fields
+    /// above (texture still multiplies the compiled base colour).
+    pub shader_graph: Option<u32>,
 }
 
 impl Default for Material {
@@ -385,6 +389,7 @@ impl Default for Material {
             clearcoat: 0.0,
             pattern: SurfacePattern::Solid,
             texture: None,
+            shader_graph: None,
         }
     }
 }
@@ -425,6 +430,13 @@ impl Material {
     /// Builder: sets the procedural world-space surface pattern.
     pub fn with_pattern(mut self, pattern: SurfacePattern) -> Self {
         self.pattern = pattern;
+        self
+    }
+
+    /// Builder: evaluates a [`Scene::shader_graphs`] entry per-pixel instead
+    /// of using the flat fields above.
+    pub fn with_shader_graph(mut self, id: u32) -> Self {
+        self.shader_graph = Some(id);
         self
     }
 }
@@ -695,6 +707,8 @@ pub struct Scene {
     pub instances: Vec<Instance>,
     /// Shared mipmapped colour textures referenced by [`Material::texture`].
     pub textures: Vec<Arc<Texture>>,
+    /// Visual shader graphs referenced by [`Material::shader_graph`].
+    pub shader_graphs: Vec<crate::shadergraph::ShaderGraph>,
     /// Real-time colored local point lights (orbs, portals, sparks, street lamps).
     pub point_lights: Vec<PointLight>,
     /// The scene directional light & sky dome.
@@ -717,6 +731,7 @@ impl Scene {
             meshes: Vec::new(),
             instances: Vec::new(),
             textures: Vec::new(),
+            shader_graphs: Vec::new(),
             point_lights: Vec::new(),
             light: Light::default(),
         }
@@ -727,6 +742,13 @@ impl Scene {
         if self.point_lights.len() < 16 {
             self.point_lights.push(light);
         }
+    }
+
+    /// Adds a visual shader graph and returns its index for
+    /// [`Material::with_shader_graph`].
+    pub fn add_shader_graph(&mut self, graph: crate::shadergraph::ShaderGraph) -> u32 {
+        self.shader_graphs.push(graph);
+        (self.shader_graphs.len() - 1) as u32
     }
 
     /// Adds a mesh to the pool and returns its index.
@@ -790,6 +812,9 @@ pub struct Settings {
     pub anamorphic: bool,
     /// Internal shading scale (`0.5..=1.0`) for smooth performance on any GPU/CPU.
     pub render_scale: f32,
+    /// Game clock in seconds fed to visual shader graphs (animated water,
+    /// waves, pulsing glow). `0.0` freezes time-based nodes.
+    pub time: f32,
 }
 
 impl Default for Settings {
@@ -813,6 +838,7 @@ impl Default for Settings {
             chromatic_aberration: 0.0,
             anamorphic: false,
             render_scale: 1.0,
+            time: 0.0,
         }
     }
 }
@@ -840,6 +866,7 @@ impl Settings {
                 chromatic_aberration: 0.0,
                 anamorphic: false,
                 render_scale: 0.65,
+                time: 0.0,
             },
             QualityPreset::Medium => Self {
                 width,
@@ -860,6 +887,7 @@ impl Settings {
                 chromatic_aberration: 0.0,
                 anamorphic: false,
                 render_scale: 0.85,
+                time: 0.0,
             },
             QualityPreset::High => Self {
                 width,
@@ -880,6 +908,7 @@ impl Settings {
                 chromatic_aberration: 0.0,
                 anamorphic: true,
                 render_scale: 1.0,
+                time: 0.0,
             },
             QualityPreset::VeryHigh => Self {
                 width,
@@ -900,6 +929,7 @@ impl Settings {
                 chromatic_aberration: 0.0012,
                 anamorphic: true,
                 render_scale: 1.0,
+                time: 0.0,
             },
             QualityPreset::ExtraHigh => Self::high_quality(width, height),
         }
@@ -926,6 +956,7 @@ impl Settings {
             chromatic_aberration: 0.0016,
             anamorphic: true,
             render_scale: 1.0,
+            time: 0.0,
         }
     }
 
@@ -951,6 +982,7 @@ impl Settings {
             chromatic_aberration: 0.0,
             anamorphic: false,
             render_scale: 1.0,
+            time: 0.0,
         }
     }
 }
@@ -1163,12 +1195,14 @@ pub fn render_cached(
         ambient_occlusion: settings.ambient_occlusion.min(16),
         reflections: settings.reflections,
         clouds: settings.clouds,
+        time: settings.time,
     };
 
     // Disjoint horizontal row slices written directly into `hdr_full` (zero copy).
     let hdr_base = cache.hdr_full.as_mut_ptr() as usize;
     let prepared = &cache.prepared;
     let textures = &scene.textures;
+    let shader_graphs = &scene.shader_graphs;
     let point_lights = &scene.point_lights;
     let occluders_ref = occluders.as_ref();
     global_pool().dispatch(threads, total_chunks, &|chunk_idx: usize| {
@@ -1187,7 +1221,7 @@ pub fn render_cached(
         let mut band = base_band;
         band.row_start = row_start;
         band.row_end = row_end;
-        render_band_into(band, prepared, textures, point_lights, occluders_ref, out_slice);
+        render_band_into(band, prepared, textures, shader_graphs, point_lights, occluders_ref, out_slice);
     });
 
     let active_hdr: &mut Vec<[f32; 3]> = if sampling == 1 {
@@ -1740,6 +1774,7 @@ struct Band {
     ambient_occlusion: u32,
     reflections: bool,
     clouds: bool,
+    time: f32,
 }
 
 
@@ -1953,6 +1988,7 @@ fn render_band_into(
     band: Band,
     triangles: &[Triangle],
     textures: &[Arc<Texture>],
+    shader_graphs: &[crate::shadergraph::ShaderGraph],
     point_lights: &[PointLight],
     occluders: Option<&Occluders>,
     hdr: &mut [[f32; 3]],
@@ -2100,6 +2136,22 @@ fn render_band_into(
                     _ => 1.0,
                 };
                 let mut material = triangle.material;
+                if let Some(graph) = material.shader_graph.and_then(|id| shader_graphs.get(id as usize)) {
+                    let view = band.eye.sub(world).normalized();
+                    let compiled = graph.compile(&crate::shadergraph::EvalContext {
+                        position: [world.x, world.y, world.z],
+                        normal: [normal.x, normal.y, normal.z],
+                        uv: [0.0, 0.0],
+                        time: band.time,
+                        view_dir: Some([view.x, view.y, view.z]),
+                    });
+                    material.color = compiled.color;
+                    material.roughness = compiled.roughness;
+                    material.metallic = compiled.metallic;
+                    material.clearcoat = compiled.clearcoat;
+                    material.emissive = compiled.emissive;
+                    material.pattern = compiled.pattern;
+                }
                 if let Some(texture) = material.texture.and_then(|id| textures.get(id as usize)) {
                     let uv = [0, 1].map(|k| {
                         (inv_za * triangle.uv[0][k] + inv_zb * triangle.uv[1][k] + inv_zc * triangle.uv[2][k]) * z
