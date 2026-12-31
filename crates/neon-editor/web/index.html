@@ -142,6 +142,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 4v5c0 5-3.2 8-7 9-3.8-1-7-4-7-9V7l7-4z"/><path d="M9.5 12.5l1.8 1.8 3.6-3.8"/></svg>
         <span>Playtest</span>
       </button>
+      <button data-pane="ai" title="AI Game Coding Agent — OpenAI-Compatible (Ctrl+9)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
+        <span>AI Agent</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -644,6 +648,90 @@
                 <span id="ptScenePath" class="count-badge">scene</span>
               </div>
               <div id="ptFindings" class="pt-findings"></div>
+            </div>
+          </div>
+        </article>
+
+        <article id="ai" hidden>
+          <div class="tool-pane ai-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>AI Game Coding Agent</h3>
+                <p>OpenAI-compatible chatbot (Base URL + API Key) that reads, creates, and edits your game directly inside the IDE.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <span id="aiStatusBadge" class="pt-badge info">Not configured</span>
+                <button id="aiSettingsToggleBtn" class="ins-chip active">API Settings</button>
+                <button id="aiClearBtn" class="mini-btn">Clear Chat</button>
+              </div>
+            </div>
+
+            <div id="aiSettingsCard" class="glass-card ai-settings">
+              <div class="ai-presets" id="aiProviderPresets">
+                <span class="ai-presets-label">Presets:</span>
+                <button type="button" class="ins-chip" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+                <button type="button" class="ins-chip" data-url="https://openrouter.ai/api/v1" data-model="openai/gpt-4o-mini">OpenRouter</button>
+                <button type="button" class="ins-chip" data-url="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq</button>
+                <button type="button" class="ins-chip" data-url="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+                <button type="button" class="ins-chip" data-url="http://localhost:11434/v1" data-model="qwen2.5-coder:7b">Ollama</button>
+                <button type="button" class="ins-chip" data-url="http://localhost:1234/v1" data-model="local-model">LM Studio</button>
+              </div>
+              <div class="ai-cfg-grid">
+                <label class="npc-field">
+                  <span>Base URL</span>
+                  <input id="aiBaseUrl" placeholder="https://api.openai.com/v1" value="https://api.openai.com/v1">
+                </label>
+                <label class="npc-field">
+                  <span>API Key <small>(stored locally only, never in git)</small></span>
+                  <div class="ai-key-row">
+                    <input id="aiApiKey" type="password" placeholder="sk-... (leave empty for Ollama/LM Studio)" autocomplete="off">
+                    <button type="button" id="aiKeyRevealBtn" class="mini-btn" title="Show / hide key">Show</button>
+                    <button type="button" id="aiKeyClearBtn" class="mini-btn" title="Clear key">Clear</button>
+                  </div>
+                </label>
+                <label class="npc-field">
+                  <span>Model</span>
+                  <div class="ai-key-row">
+                    <input id="aiModel" list="aiModelList" placeholder="gpt-4o-mini" value="gpt-4o-mini">
+                    <datalist id="aiModelList"></datalist>
+                    <button type="button" id="aiFetchModelsBtn" class="mini-btn">Fetch Models</button>
+                  </div>
+                </label>
+              </div>
+              <div class="ai-cfg-foot">
+                <label class="trig-check">
+                  <input type="checkbox" id="aiAutoApply" checked>
+                  <span>Auto-apply file edits &amp; NPC spawns directly in project</span>
+                </label>
+                <label class="pt-ticks-label">Temp <input id="aiTemp" type="number" min="0" max="2" step="0.1" value="0.2"></label>
+                <button type="button" id="aiSaveCfgBtn" class="ins-chip active">Save Settings</button>
+              </div>
+              <label class="npc-field">
+                <span>Custom System Prompt <small>(optional — leave empty for NEON Game Coder default)</small></span>
+                <textarea id="aiSystemPrompt" class="ai-sys-prompt" rows="2" placeholder="Leave blank for the built-in NEON Game Coding Agent instructions…"></textarea>
+              </label>
+            </div>
+
+            <div class="glass-card ai-chat-wrap">
+              <div id="aiEmpty" class="ai-empty">
+                <h4>Code your game with any OpenAI-compatible model</h4>
+                <p>Enter your Base URL, API Key, and Model above, then ask the agent to read files, write C++ gameplay code, spawn NPCs, wire triggers, run playtests, or tune for 8 GB / iGPU laptops.</p>
+                <div class="ai-starters">
+                  <button type="button" class="ins-chip" data-prompt="Inspect my project files and summarize the current game structure plus 3 quick upgrades we can code next.">Inspect my game</button>
+                  <button type="button" class="ins-chip" data-prompt="Create a clean C++ coin pickup and score counter component in src/ with comments and tell me how to wire it.">Code a coin pickup</button>
+                  <button type="button" class="ins-chip" data-prompt="Spawn a patrolling Guard NPC named Harbor Sentinel near (4, 0, 2) with starter dialogue and run Playtest to verify.">Spawn Guard NPC</button>
+                  <button type="button" class="ins-chip" data-prompt="Read the Profiler snapshot and run the Low-Spec Auto-Tuner agent to inspect or optimize for 8 GB / iGPU laptops.">Auto-tune for 8 GB</button>
+                </div>
+              </div>
+              <div id="aiMessages" class="ai-messages"></div>
+            </div>
+
+            <div class="glass-card ai-composer">
+              <textarea id="aiPrompt" rows="2" placeholder="Ask the AI Agent to code your game… (Enter to send, Shift+Enter for new line)"></textarea>
+              <div class="ai-composer-actions">
+                <span id="aiWorking" class="ai-working" hidden>Thinking…</span>
+                <button id="aiSendBtn" class="primary">Send</button>
+              </div>
             </div>
           </div>
         </article>

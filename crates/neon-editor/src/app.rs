@@ -1,6 +1,7 @@
 use crate::studio::Studio;
 use crate::game_code;
 use neon_core::{
+    ai_agent,
     auto_tuner,
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
@@ -2323,6 +2324,557 @@ fn autotune_apply(state: Editor, action_id: String, target_fps: Option<f32>) -> 
     .to_compact_string())
 }
 
+struct TempBodyFile(PathBuf);
+impl Drop for TempBodyFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn curl_http_json(url: &str, api_key: &str, body_json: Option<&str>, timeout_secs: u32) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let temp = if let Some(body) = body_json {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("neon_ai_{}_{}.json", std::process::id(), stamp));
+        fs::write(&path, body).map_err(|e| format!("failed to write temp request body: {e}"))?;
+        Some(TempBodyFile(path))
+    } else {
+        None
+    };
+    let cfg = ai_agent::build_curl_config(url, api_key, temp.as_ref().map(|t| t.0.as_path()), timeout_secs);
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut child = Command::new(curl_bin)
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {curl_bin} (is curl installed?): {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .map_err(|e| format!("failed to pass request config to curl: {e}"))?;
+    }
+    let output = child.wait_with_output().map_err(|e| format!("curl failed: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("HTTP request failed (exit {})", output.status)
+        } else {
+            format!("HTTP request failed: {err}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn collect_project_files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= limit {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | "target" | "build" | "node_modules") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_project_files(root, &path, out, limit);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn execute_agent_tool(
+    ws: &mut Workspace,
+    name: &str,
+    args: &Json,
+    auto_apply: bool,
+) -> (bool, String, Option<(String, String)>) {
+    let root = ws.project.root().to_path_buf();
+    let rel_str = |k: &str| args.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
+    match name {
+        "list_files" => {
+            let sub = rel_str("path");
+            let target = if sub.is_empty() || sub == "." {
+                root.clone()
+            } else {
+                match ai_agent::resolve_safe_path(&root, &sub, false) {
+                    Ok(p) => p,
+                    Err(e) => return (false, e, None),
+                }
+            };
+            let mut files = Vec::new();
+            collect_project_files(&root, &target, &mut files, 200);
+            (true, Json::obj([("files", Json::Array(files.into_iter().map(Json::from).collect()))]).to_compact_string(), None)
+        }
+        "read_file" => {
+            let rel = rel_str("path");
+            let path = match ai_agent::resolve_safe_path(&root, &rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e, None),
+            };
+            let text = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => return (false, format!("could not read '{rel}': {e}"), None),
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let total = lines.len();
+            let start = args.get("start_line").and_then(Json::as_usize).unwrap_or(1).max(1);
+            let end = args.get("end_line").and_then(Json::as_usize).unwrap_or(total.min(start + 250)).min(total);
+            let slice = if start <= end && start <= total {
+                lines[start - 1..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}: {l}", start + i))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+            let capped = if slice.chars().count() > 14000 {
+                format!("{}\n...[truncated]", slice.chars().take(14000).collect::<String>())
+            } else {
+                slice
+            };
+            (
+                true,
+                Json::obj([
+                    ("path", rel.into()),
+                    ("total_lines", (total as f64).into()),
+                    ("content", capped.into()),
+                ])
+                .to_compact_string(),
+                None,
+            )
+        }
+        "write_file" => {
+            let rel = rel_str("path");
+            let content = args.get("content").and_then(Json::as_str).unwrap_or("").to_string();
+            let path = match ai_agent::resolve_safe_path(&root, &rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e, None),
+            };
+            if !auto_apply {
+                return (
+                    true,
+                    format!("PREVIEW ONLY (auto-apply is off): would write {} bytes to '{rel}'.", content.len()),
+                    None,
+                );
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return (false, format!("failed creating parent dir: {e}"), None);
+                }
+            }
+            if let Err(e) = fs::write(&path, &content) {
+                return (false, format!("failed writing '{rel}': {e}"), None);
+            }
+            if rel.ends_with(".scene.json") {
+                if let Ok(sc) = Scene::parse(&content) {
+                    ws.scene = Some(sc);
+                    ws.scene_cache = None;
+                }
+            }
+            ws.preview_cache = None;
+            (
+                true,
+                Json::obj([("status", "written".into()), ("path", rel.clone().into()), ("bytes", (content.len() as f64).into())])
+                    .to_compact_string(),
+                Some((rel, "write".to_string())),
+            )
+        }
+        "edit_file" => {
+            let rel = rel_str("path");
+            let old_text = args.get("old_text").and_then(Json::as_str).unwrap_or("");
+            let new_text = args.get("new_text").and_then(Json::as_str).unwrap_or("");
+            if old_text.is_empty() {
+                return (false, "old_text must not be empty".to_string(), None);
+            }
+            let path = match ai_agent::resolve_safe_path(&root, &rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e, None),
+            };
+            let cur = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => return (false, format!("could not read '{rel}': {e}"), None),
+            };
+            let count = cur.matches(old_text).count();
+            if count == 0 {
+                return (false, format!("old_text not found in '{rel}'"), None);
+            }
+            if count > 1 {
+                return (false, format!("old_text matched {count} places in '{rel}'; provide more context"), None);
+            }
+            if !auto_apply {
+                return (true, format!("PREVIEW ONLY (auto-apply is off): would edit '{rel}'."), None);
+            }
+            let updated = cur.replacen(old_text, new_text, 1);
+            if let Err(e) = fs::write(&path, &updated) {
+                return (false, format!("failed writing '{rel}': {e}"), None);
+            }
+            if rel.ends_with(".scene.json") {
+                if let Ok(sc) = Scene::parse(&updated) {
+                    ws.scene = Some(sc);
+                    ws.scene_cache = None;
+                }
+            }
+            ws.preview_cache = None;
+            (
+                true,
+                Json::obj([("status", "edited".into()), ("path", rel.clone().into())]).to_compact_string(),
+                Some((rel, "edit".to_string())),
+            )
+        }
+        "search_files" => {
+            let q = rel_str("query").to_ascii_lowercase();
+            if q.is_empty() {
+                return (false, "query must not be empty".to_string(), None);
+            }
+            let mut files = Vec::new();
+            collect_project_files(&root, &root, &mut files, 300);
+            let mut hits = Vec::new();
+            for rel in files {
+                let full = root.join(&rel);
+                let Ok(meta) = fs::metadata(&full) else { continue };
+                if meta.len() > 256_000 {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&full) else { continue };
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q) {
+                        hits.push(Json::obj([
+                            ("path", rel.clone().into()),
+                            ("line", ((idx + 1) as f64).into()),
+                            ("text", line.trim().chars().take(180).collect::<String>().into()),
+                        ]));
+                        if hits.len() >= 40 {
+                            break;
+                        }
+                    }
+                }
+                if hits.len() >= 40 {
+                    break;
+                }
+            }
+            (true, Json::obj([("hits", Json::Array(hits))]).to_compact_string(), None)
+        }
+        "create_npc" => {
+            if !auto_apply {
+                return (true, "PREVIEW ONLY (auto-apply is off): would spawn NPC.".to_string(), None);
+            }
+            let npc_name = {
+                let n = rel_str("name");
+                if n.is_empty() { "Companion".to_string() } else { n }
+            };
+            let preset_id = {
+                let p = rel_str("preset");
+                if p.is_empty() { "guard".to_string() } else { p }
+            };
+            let x = args.get("x").and_then(Json::as_f32).unwrap_or(0.0);
+            let y = args.get("y").and_then(Json::as_f32).unwrap_or(0.0);
+            let z = args.get("z").and_then(Json::as_f32).unwrap_or(0.0);
+            let mut spec_obj = Json::obj([
+                ("name", npc_name.into()),
+                ("role", preset_id.into()),
+                ("source_mode", "scratch_glb".into()),
+                ("spawn_pos", Json::Array(vec![(x as f64).into(), (y as f64).into(), (z as f64).into()])),
+                ("add_patrol", Json::Bool(true)),
+                ("add_trigger", Json::Bool(true)),
+            ]);
+            let beh = rel_str("behavior");
+            if !beh.is_empty() {
+                spec_obj.set("behavior", beh.into());
+            }
+            let dlg = rel_str("dialogue");
+            if !dlg.is_empty() {
+                spec_obj.set("dialogue", dlg.into());
+            }
+            let spec = match parse_npc_spec(&spec_obj.to_compact_string()) {
+                Ok(s) => s,
+                Err(e) => return (false, e, None),
+            };
+            let scene_rel = resolve_scene_rel(&root);
+            let scene_abs = root.join(&scene_rel);
+            let mut sc = ws.scene.clone().or_else(|| {
+                fs::read_to_string(&scene_abs).ok().and_then(|t| Scene::parse(&t).ok())
+            }).unwrap_or_else(|| Scene::new("Level"));
+            match npc::create_and_spawn_npc(&root, &mut sc, &spec) {
+                Ok(res) => {
+                    if let Some(parent) = scene_abs.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let scene_text = format!("{}\n", sc.to_pretty_string());
+                    let _ = fs::write(&scene_abs, &scene_text);
+                    ws.scene = Some(sc);
+                    ws.scene_cache = None;
+                    ws.preview_cache = None;
+                    (true, res.to_json().to_compact_string(), Some((scene_rel, "npc".to_string())))
+                }
+                Err(e) => (false, e, None),
+            }
+        }
+        "run_playtest" => {
+            let ticks = args.get("sim_ticks").and_then(Json::as_usize).unwrap_or(120).clamp(10, 600);
+            let scene_rel = resolve_scene_rel(&root);
+            let scene_abs = root.join(&scene_rel);
+            let sc = ws.scene.clone().or_else(|| {
+                fs::read_to_string(&scene_abs).ok().and_then(|t| Scene::parse(&t).ok())
+            }).unwrap_or_else(|| Scene::new("Level"));
+            let triggers = playtest::load_project_triggers(&root);
+            let samples: Vec<f32> = ws.frame_history.iter().copied().collect();
+            let report = playtest::run_playtest(&sc, triggers.as_ref(), &samples, ticks);
+            (true, report.to_json().to_compact_string(), None)
+        }
+        "get_profiler" => {
+            let (_, _, snap) = build_autotune_inputs(ws, &root);
+            (
+                true,
+                Json::obj([
+                    ("avg_ms", Json::number(snap.avg_ms as f64)),
+                    ("p95_ms", Json::number(snap.p95_ms as f64)),
+                    ("ema_ms", Json::number(snap.ema_ms as f64)),
+                    ("render_scale", Json::number(snap.render_scale as f64)),
+                    ("auto_scale", Json::number(snap.auto_scale as f64)),
+                    ("dynamic_res", Json::Bool(snap.dynamic_res)),
+                    ("draw_calls", Json::number(snap.draw_calls as f64)),
+                    ("instanced_entities", Json::number(snap.instanced_entities as f64)),
+                    ("triangles", Json::number(snap.triangles as f64)),
+                    ("rss_mb", Json::number(snap.rss_mb)),
+                    ("total_ram_mb", Json::number(snap.total_ram_mb)),
+                    ("quality", snap.quality.label().into()),
+                    ("shadows_enabled", Json::Bool(snap.shadows_enabled)),
+                    ("shadow_samples", Json::number(snap.shadow_samples as f64)),
+                ])
+                .to_compact_string(),
+                None,
+            )
+        }
+        "run_auto_tuner" => {
+            let apply = args.get("apply").and_then(Json::as_bool).unwrap_or(false) && auto_apply;
+            let fps = args.get("target_fps").and_then(Json::as_f32).unwrap_or(60.0);
+            let (mut sc, scene_rel, snap) = build_autotune_inputs(ws, &root);
+            let report = auto_tuner::analyze(&sc, &snap, fps);
+            if !apply {
+                return (true, report.to_json().to_compact_string(), None);
+            }
+            let mut ts = auto_tuner::TunerState {
+                quality: ws.studio.quality,
+                dynamic_res: ws.dynamic_res_enabled,
+                auto_scale: ws.studio.auto_scale,
+                shadows_enabled: ws.studio.shadows,
+                shadow_samples: ws.studio.light.shadow_samples,
+                reflections_enabled: ws.studio.reflections,
+                clouds_enabled: ws.studio.clouds,
+                bloom: ws.studio.bloom,
+            };
+            match auto_tuner::apply_action("all", &mut sc, &mut ts, &report) {
+                Ok((msg, mutated)) => {
+                    if ts.quality != ws.studio.quality {
+                        ws.studio.set_quality(ts.quality);
+                    }
+                    ws.dynamic_res_enabled = ts.dynamic_res;
+                    ws.studio.auto_scale = ts.auto_scale;
+                    ws.studio.shadows = ts.shadows_enabled;
+                    ws.studio.light.shadow_samples = ts.shadow_samples;
+                    ws.studio.reflections = ts.reflections_enabled;
+                    ws.studio.clouds = ts.clouds_enabled;
+                    ws.studio.bloom = ts.bloom;
+                    ws.preview_cache = None;
+                    let touched = if mutated {
+                        let scene_abs = root.join(&scene_rel);
+                        let _ = fs::write(&scene_abs, format!("{}\n", sc.to_pretty_string()));
+                        ws.scene = Some(sc);
+                        ws.scene_cache = None;
+                        Some((scene_rel, "tune".to_string()))
+                    } else {
+                        None
+                    };
+                    (true, Json::obj([("message", msg.into()), ("report", report.to_json())]).to_compact_string(), touched)
+                }
+                Err(e) => (false, e, None),
+            }
+        }
+        "run_mcp_tool" => {
+            let tool_name = rel_str("name");
+            let raw_args = rel_str("arguments_json");
+            let parsed = if raw_args.is_empty() {
+                Json::object()
+            } else {
+                Json::parse(&raw_args).unwrap_or_else(|_| Json::object())
+            };
+            let out = ws.mcp.call_tool(&tool_name, &parsed);
+            (out.ok, out.payload.to_compact_string(), None)
+        }
+        _ => (false, format!("unknown tool '{name}'"), None),
+    }
+}
+
+#[tauri::command]
+fn ai_agent_models(base_url: String, api_key: String) -> Result<String, String> {
+    let url = format!("{}/models", ai_agent::normalize_base_url(&base_url));
+    let raw = curl_http_json(&url, &api_key, None, 25)?;
+    let models = ai_agent::parse_models_response(&raw)?;
+    Ok(Json::obj([
+        ("base_url", ai_agent::normalize_base_url(&base_url).into()),
+        ("models", Json::Array(models.into_iter().map(Json::from).collect())),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn ai_agent_chat(
+    state: Editor,
+    base_url: String,
+    api_key: String,
+    model: String,
+    system_prompt: String,
+    messages_json: String,
+    temperature: Option<f32>,
+    auto_apply: Option<bool>,
+) -> Result<String, String> {
+    let model = model.trim().to_string();
+    if model.is_empty() {
+        return Err("Enter a model name (for example gpt-4o-mini or qwen2.5-coder).".to_string());
+    }
+    let url = format!("{}/chat/completions", ai_agent::normalize_base_url(&base_url));
+    let apply_edits = auto_apply.unwrap_or(true);
+    let temp = temperature.unwrap_or(0.2);
+
+    let parsed_history = Json::parse(&messages_json)
+        .map_err(|e| format!("invalid messages_json: {e}"))?;
+    let mut conversation: Vec<Json> = parsed_history
+        .as_array()
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+
+    let (proj_name, scene_path) = {
+        let ws = state.lock().unwrap();
+        let root = ws.project.root();
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "game".to_string());
+        (name, resolve_scene_rel(root))
+    };
+    let sys = if system_prompt.trim().is_empty() {
+        ai_agent::default_system_prompt(&proj_name, &scene_path)
+    } else {
+        system_prompt.trim().to_string()
+    };
+
+    let mut api_messages: Vec<Json> = Vec::with_capacity(conversation.len() + 2);
+    api_messages.push(Json::obj([("role", "system".into()), ("content", sys.into())]));
+    for m in &conversation {
+        let role = m.get("role").and_then(Json::as_str).unwrap_or("user");
+        let content = m.get("content").and_then(Json::as_str).unwrap_or("");
+        if matches!(role, "user" | "assistant") && !content.is_empty() {
+            api_messages.push(Json::obj([("role", role.into()), ("content", content.into())]));
+        }
+    }
+
+    let mut tool_events: Vec<Json> = Vec::new();
+    let mut touched_files: Vec<Json> = Vec::new();
+    let mut seen_touched: HashSet<String> = HashSet::new();
+    let mut final_text = String::new();
+    let mut final_model = model.clone();
+    let mut final_reason = "stop".to_string();
+    let mut rounds = 0usize;
+
+    for round in 0..8 {
+        rounds = round + 1;
+        let req_body = ai_agent::build_chat_request(&model, &api_messages, temp, true).to_compact_string();
+        let raw = curl_http_json(&url, &api_key, Some(&req_body), 90)?;
+        let reply = ai_agent::parse_chat_response(&raw)?;
+        if !reply.model.is_empty() {
+            final_model = reply.model.clone();
+        }
+        final_reason = reply.finish_reason.clone();
+        if reply.tool_calls.is_empty() {
+            final_text = reply.content;
+            break;
+        }
+
+        let assistant_tool_calls = Json::Array(
+            reply
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    Json::obj([
+                        ("id", tc.id.clone().into()),
+                        ("type", "function".into()),
+                        (
+                            "function",
+                            Json::obj([
+                                ("name", tc.name.clone().into()),
+                                ("arguments", tc.arguments_raw.clone().into()),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+        api_messages.push(Json::obj([
+            ("role", "assistant".into()),
+            ("content", if reply.content.is_empty() { Json::Null } else { reply.content.clone().into() }),
+            ("tool_calls", assistant_tool_calls),
+        ]));
+
+        for tc in &reply.tool_calls {
+            let args = tc.parsed_args();
+            let (ok, result_text, touched) = {
+                let mut ws = state.lock().unwrap();
+                execute_agent_tool(&mut ws, &tc.name, &args, apply_edits)
+            };
+            let preview: String = result_text.chars().take(280).collect();
+            tool_events.push(Json::obj([
+                ("name", tc.name.clone().into()),
+                ("args", tc.arguments_raw.chars().take(220).collect::<String>().into()),
+                ("ok", Json::Bool(ok)),
+                ("preview", preview.into()),
+            ]));
+            if let Some((path, action)) = touched {
+                if seen_touched.insert(path.clone()) {
+                    touched_files.push(Json::obj([
+                        ("path", path.into()),
+                        ("action", action.into()),
+                    ]));
+                }
+            }
+            api_messages.push(Json::obj([
+                ("role", "tool".into()),
+                ("tool_call_id", tc.id.clone().into()),
+                ("content", result_text.into()),
+            ]));
+        }
+        final_text = reply.content;
+    }
+
+    conversation.push(Json::obj([("role", "assistant".into()), ("content", final_text.clone().into())]));
+    Ok(Json::obj([
+        ("reply", final_text.into()),
+        ("messages", Json::Array(conversation)),
+        ("tool_events", Json::Array(tool_events)),
+        ("touched_files", Json::Array(touched_files)),
+        ("model", final_model.into()),
+        ("rounds", (rounds as f64).into()),
+        ("finish_reason", final_reason.into()),
+    ])
+    .to_compact_string())
+}
+
 pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> Result<(), String> {
     let cli = workspace_project.find_cli(cli.as_deref());
     let ws = Workspace {
@@ -2406,7 +2958,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             playtest_run,
             playtest_auto_fix,
             autotune_analyze,
-            autotune_apply
+            autotune_apply,
+            ai_agent_models,
+            ai_agent_chat
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())

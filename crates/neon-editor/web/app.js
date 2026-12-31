@@ -1222,6 +1222,7 @@ function switchPane(id) {
   if (id === 'triggers') run(() => loadTriggers())()
   if (id === 'npcs') run(initNpcPane)()
   if (id === 'playtest') run(runPlaytest)()
+  if (id === 'ai') initAiPane()
   inspector()
   renderF3()
 }
@@ -2607,6 +2608,8 @@ const commandCatalog = [
   ['Pane: NPC Creator', 'Ctrl+7', () => switchPane('npcs')],
   ['Pane: Auto Playtest & Bug-Hunter', 'Ctrl+8', () => switchPane('playtest')],
   ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
+  ['Pane: AI Game Coding Agent (OpenAI-Compatible)', 'Ctrl+9', () => switchPane('ai')],
+  ['AI Agent: Open API Settings', '', () => { switchPane('ai'); const c = $('aiSettingsCard'); if (c) c.hidden = false }],
   ['Auto-Tune for Low-Spec Laptop (8 GB / iGPU)', '', () => { switchPane('profiler'); return applyAutoTune('all') }],
   ['Copy Viewport Image', '', actions.copyImage],
   ['Save Viewport PNG…', '', actions.saveImage],
@@ -2763,6 +2766,7 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '6') { e.preventDefault(); switchPane('triggers') }
   else if (mod && k === '7') { e.preventDefault(); switchPane('npcs') }
   else if (mod && k === '8') { e.preventDefault(); switchPane('playtest') }
+  else if (mod && k === '9') { e.preventDefault(); switchPane('ai') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }
@@ -3389,5 +3393,288 @@ $('npcRefreshBtn')?.addEventListener('click', run(refreshNpcGlbs))
 $('npcInspectBtn')?.addEventListener('click', run(inspectSelectedGlb))
 $('npcCreateBtn')?.addEventListener('click', run(createNpcFromPane))
 $('ptRunBtn')?.addEventListener('click', run(runPlaytest))
+
+/* AI Game Coding Agent — OpenAI-Compatible (Ctrl+9) */
+const AI_CFG_KEY = 'neon.aiAgent.v1'
+let aiReady = false
+let aiBusy = false
+let aiHistory = [] // [{ role, content, toolEvents?, touchedFiles?, model?, isError? }]
+
+function loadAiConfig() {
+  try {
+    return JSON.parse(localStorage.getItem(AI_CFG_KEY) || '{}')
+  } catch {
+    return {}
+  }
+}
+
+function saveAiConfig(silent = false) {
+  const cfg = {
+    baseUrl: ($('aiBaseUrl')?.value || '').trim() || 'https://api.openai.com/v1',
+    apiKey: $('aiApiKey')?.value || '',
+    model: ($('aiModel')?.value || '').trim() || 'gpt-4o-mini',
+    autoApply: $('aiAutoApply') ? !!$('aiAutoApply').checked : true,
+    temperature: Math.max(0, Math.min(2, Number($('aiTemp')?.value ?? 0.2))),
+    systemPrompt: $('aiSystemPrompt')?.value || '',
+  }
+  localStorage.setItem(AI_CFG_KEY, JSON.stringify(cfg))
+  updateAiBadge(cfg)
+  if (!silent) toast('AI Agent settings saved locally', 'ok')
+  return cfg
+}
+
+function updateAiBadge(cfg = loadAiConfig()) {
+  const badge = $('aiStatusBadge')
+  if (!badge) return
+  const model = cfg.model || $('aiModel')?.value?.trim() || ''
+  const base = cfg.baseUrl || $('aiBaseUrl')?.value?.trim() || ''
+  const isLocal = /localhost|127\.0\.0\.1/i.test(base)
+  const configured = !!model && (!!cfg.apiKey || isLocal)
+  badge.textContent = configured ? model : 'Configure API'
+  badge.className = 'pt-badge ' + (configured ? 'info' : 'warning')
+}
+
+function initAiPane() {
+  if (aiReady) return
+  aiReady = true
+  const cfg = loadAiConfig()
+  if ($('aiBaseUrl') && cfg.baseUrl) $('aiBaseUrl').value = cfg.baseUrl
+  if ($('aiApiKey') && typeof cfg.apiKey === 'string') $('aiApiKey').value = cfg.apiKey
+  if ($('aiModel') && cfg.model) $('aiModel').value = cfg.model
+  if ($('aiAutoApply') && typeof cfg.autoApply === 'boolean') $('aiAutoApply').checked = cfg.autoApply
+  if ($('aiTemp') && Number.isFinite(cfg.temperature)) $('aiTemp').value = String(cfg.temperature)
+  if ($('aiSystemPrompt') && typeof cfg.systemPrompt === 'string') $('aiSystemPrompt').value = cfg.systemPrompt
+  updateAiBadge(cfg)
+  if ((cfg.apiKey || /localhost|127\.0\.0\.1/i.test(cfg.baseUrl || '')) && $('aiSettingsCard')) {
+    $('aiSettingsCard').hidden = true
+  }
+}
+
+function appendSafeMarkdown(container, text) {
+  const parts = String(text || '').split(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g)
+  for (let i = 0; i < parts.length; i += 3) {
+    const prose = parts[i]
+    if (prose) {
+      for (const line of prose.split(/\n{2,}/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        const p = document.createElement('p')
+        p.textContent = trimmed
+        p.style.whiteSpace = 'pre-wrap'
+        container.append(p)
+      }
+    }
+    if (i + 2 < parts.length) {
+      const lang = parts[i + 1] || 'code'
+      const codeText = parts[i + 2].replace(/\n$/, '')
+      const wrap = document.createElement('div')
+      wrap.className = 'ai-code-wrap'
+      const bar = document.createElement('div')
+      bar.className = 'ai-code-bar'
+      const lbl = document.createElement('span')
+      lbl.textContent = lang
+      const copyBtn = button('Copy', async () => {
+        try { await navigator.clipboard.writeText(codeText); toast('Copied code block', 'ok') } catch {}
+      })
+      copyBtn.className = 'mini-btn'
+      bar.append(lbl, copyBtn)
+      const pre = document.createElement('pre')
+      pre.textContent = codeText
+      wrap.append(bar, pre)
+      container.append(wrap)
+    }
+  }
+}
+
+function renderAiMessages() {
+  const wrap = $('aiMessages')
+  const empty = $('aiEmpty')
+  if (!wrap) return
+  if (empty) empty.hidden = aiHistory.length > 0
+  wrap.replaceChildren(...aiHistory.map(m => {
+    const card = document.createElement('div')
+    card.className = 'ai-msg ' + (m.isError ? 'error' : m.role)
+    const role = document.createElement('div')
+    role.className = 'ai-msg-role'
+    role.textContent = m.isError ? 'Error' : (m.role === 'user' ? 'You' : `NEON Agent${m.model ? ' · ' + m.model : ''}`)
+    card.append(role)
+
+    if (Array.isArray(m.toolEvents) && m.toolEvents.length) {
+      const det = document.createElement('details')
+      det.className = 'ai-tools'
+      const sum = document.createElement('summary')
+      sum.textContent = `Used ${m.toolEvents.length} IDE tool call(s)`
+      det.append(sum)
+      for (const ev of m.toolEvents) {
+        const row = document.createElement('div')
+        row.className = 'ai-tool-row ' + (ev.ok ? 'ok' : 'fail')
+        const nm = document.createElement('strong')
+        nm.textContent = ev.name
+        const detTxt = document.createElement('span')
+        detTxt.textContent = `${ev.ok ? 'OK' : 'ERR'} · ${ev.preview || ev.args || ''}`
+        row.append(nm, detTxt)
+        det.append(row)
+      }
+      card.append(det)
+    }
+
+    const body = document.createElement('div')
+    body.className = 'ai-msg-body'
+    appendSafeMarkdown(body, m.content || (m.role === 'assistant' ? '(done)' : ''))
+    card.append(body)
+
+    if (Array.isArray(m.touchedFiles) && m.touchedFiles.length) {
+      const row = document.createElement('div')
+      row.className = 'ai-touched'
+      const lbl = document.createElement('span')
+      lbl.textContent = 'Modified:'
+      row.append(lbl)
+      for (const f of m.touchedFiles) {
+        const b = button(`${f.action}: ${f.path}`, async () => {
+          await open(f.path)
+          switchPane('code')
+        })
+        b.className = 'ins-chip'
+        row.append(b)
+      }
+      card.append(row)
+    }
+    return card
+  }))
+  wrap.parentElement?.scrollTo({ top: wrap.parentElement.scrollHeight, behavior: 'smooth' })
+}
+
+async function fetchAiModels() {
+  const cfg = saveAiConfig(true)
+  status('Fetching OpenAI-compatible models…')
+  const res = JSON.parse(await invoke('ai_agent_models', {
+    baseUrl: cfg.baseUrl,
+    apiKey: cfg.apiKey,
+  }))
+  const list = $('aiModelList')
+  const models = Array.isArray(res.models) ? res.models : []
+  if (list) {
+    list.replaceChildren(...models.map(id => {
+      const opt = document.createElement('option')
+      opt.value = id
+      return opt
+    }))
+  }
+  if (models.length && !$('aiModel').value.trim()) $('aiModel').value = models[0]
+  saveAiConfig(true)
+  toast(`Loaded ${models.length} model(s) from ${res.base_url}`, 'ok')
+  status(`Loaded ${models.length} model(s)`)
+}
+
+async function sendAiPrompt(overrideText = '') {
+  if (aiBusy) return
+  const input = $('aiPrompt')
+  const text = (overrideText || input?.value || '').trim()
+  if (!text) return
+  const cfg = saveAiConfig(true)
+  if (!cfg.model) {
+    if ($('aiSettingsCard')) $('aiSettingsCard').hidden = false
+    toast('Set a model name in API Settings first', 'warn')
+    return
+  }
+  if (input && !overrideText) input.value = ''
+  aiHistory.push({ role: 'user', content: text })
+  renderAiMessages()
+
+  aiBusy = true
+  if ($('aiSendBtn')) $('aiSendBtn').disabled = true
+  if ($('aiWorking')) { $('aiWorking').hidden = false; $('aiWorking').textContent = `Working with ${cfg.model}…` }
+  try {
+    const wire = aiHistory
+      .filter(m => !m.isError && (m.role === 'user' || m.role === 'assistant'))
+      .map(m => ({ role: m.role, content: m.content }))
+    const res = JSON.parse(await invoke('ai_agent_chat', {
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      systemPrompt: cfg.systemPrompt,
+      messagesJson: JSON.stringify(wire),
+      temperature: cfg.temperature,
+      autoApply: cfg.autoApply,
+    }))
+    aiHistory.push({
+      role: 'assistant',
+      content: res.reply || '',
+      toolEvents: res.tool_events || [],
+      touchedFiles: res.touched_files || [],
+      model: res.model || cfg.model,
+    })
+    renderAiMessages()
+    if (Array.isArray(res.touched_files) && res.touched_files.length) {
+      await refreshProject()
+      for (const f of res.touched_files) {
+        if (!f.path) continue
+        try {
+          const content = await invoke('open_file', { path: f.path })
+          if (f.path.endsWith('.scene.json')) {
+            syncSceneTab(f.path, content)
+          } else if (tabs.has(f.path)) {
+            const t = tabs.get(f.path)
+            t.original = content
+            t.text = content
+            if (active === t) { editor.value = content; highlight() }
+          }
+        } catch {}
+      }
+      toast(`AI Agent updated ${res.touched_files.length} file(s)`, 'ok')
+    }
+    status(`AI Agent finished in ${res.rounds || 1} round(s)`)
+  } catch (err) {
+    aiHistory.push({ role: 'assistant', content: String(err?.message || err), isError: true })
+    renderAiMessages()
+    toast('AI Agent request failed — check Base URL / API key / model', 'err')
+  } finally {
+    aiBusy = false
+    if ($('aiSendBtn')) $('aiSendBtn').disabled = false
+    if ($('aiWorking')) $('aiWorking').hidden = true
+  }
+}
+
+$('aiSettingsToggleBtn')?.addEventListener('click', () => {
+  const card = $('aiSettingsCard')
+  if (card) card.hidden = !card.hidden
+})
+$('aiSaveCfgBtn')?.addEventListener('click', () => saveAiConfig(false))
+$('aiFetchModelsBtn')?.addEventListener('click', run(fetchAiModels))
+$('aiKeyRevealBtn')?.addEventListener('click', () => {
+  const inp = $('aiApiKey')
+  if (!inp) return
+  const show = inp.type === 'password'
+  inp.type = show ? 'text' : 'password'
+  $('aiKeyRevealBtn').textContent = show ? 'Hide' : 'Show'
+})
+$('aiKeyClearBtn')?.addEventListener('click', () => {
+  if ($('aiApiKey')) $('aiApiKey').value = ''
+  saveAiConfig(true)
+  toast('API key cleared from local storage', 'ok')
+})
+for (const btn of document.querySelectorAll('#aiProviderPresets button[data-url]')) {
+  btn.addEventListener('click', () => {
+    if ($('aiBaseUrl')) $('aiBaseUrl').value = btn.dataset.url || ''
+    if ($('aiModel')) $('aiModel').value = btn.dataset.model || ''
+    saveAiConfig(true)
+    toast(`Preset applied: ${btn.textContent}`, 'ok')
+  })
+}
+for (const btn of document.querySelectorAll('.ai-starters button[data-prompt]')) {
+  btn.addEventListener('click', () => sendAiPrompt(btn.dataset.prompt || ''))
+}
+$('aiClearBtn')?.addEventListener('click', () => {
+  aiHistory = []
+  renderAiMessages()
+  status('AI chat cleared')
+})
+$('aiSendBtn')?.addEventListener('click', () => sendAiPrompt())
+$('aiPrompt')?.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    sendAiPrompt()
+  }
+})
 
 run(boot)()
