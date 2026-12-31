@@ -92,6 +92,41 @@ struct Pickup {
 
 enum class GamePhase { Playing, Paused, Won, Lost };
 
+// Open-world streaming for the Night Run city. The generated blocks are
+// grouped into square XZ chunks; only chunks near the player are "resident"
+// (their buildings are handed to the renderer), the rest stay unloaded
+// behind them. The full building list and the A* navigation grid always
+// cover the whole city (cheap POD data), so police routing and collisions
+// never change - only the rendered/GPU-resident set streams, which is what
+// keeps an 8 GB laptop smooth. Same rules as the engine WorldStreamer:
+// hysteresis (load at load_radius, unload beyond the larger unload_radius)
+// plus a per-update activation budget, nearest chunk first.
+struct CityStreamConfig {
+    f32 chunk_size = 44.0f;      // one city block per chunk (matches CELL_SIZE)
+    f32 load_radius = 88.0f;     // chunk centre within this distance loads
+    f32 unload_radius = 132.0f;  // chunk centre beyond this unloads (> load)
+    u32 max_loads_per_update = 2; // activation budget per simulation step
+    CityStreamConfig clamped() const {
+        CityStreamConfig c = *this;
+        if (!(c.chunk_size > 0.0f)) c.chunk_size = 44.0f;
+        if (c.load_radius < 0.0f) c.load_radius = 0.0f;
+        if (!(c.unload_radius > c.load_radius)) c.unload_radius = c.load_radius * 1.5f + 1.0f;
+        if (c.max_loads_per_update == 0) c.max_loads_per_update = 1;
+        return c;
+    }
+};
+
+struct CityStreamStats {
+    usize total_chunks = 0;
+    usize resident_chunks = 0;
+    usize pending_chunks = 0;
+    usize resident_buildings = 0;
+    usize total_buildings = 0;
+    u64 loads_total = 0;
+    u64 unloads_total = 0;
+    u64 revision = 0; // bumped whenever residency changes (renderer rebuilds then)
+};
+
 struct HudSnapshot {
     GamePhase phase = GamePhase::Playing;
     f32 speed_kmh = 0.0f;
@@ -119,6 +154,11 @@ public:
     void step(f32 dt, const InputState& input);
 
     const std::vector<Building>& buildings() const { return buildings_; }
+    // Buildings in resident chunks only - what the renderer should draw.
+    const std::vector<Building>& active_buildings() const { return active_buildings_; }
+    const CityStreamConfig& stream_config() const { return stream_config_; }
+    const CityStreamStats& stream_stats() const { return stream_stats_; }
+    void set_stream_config(const CityStreamConfig& config);
     const std::vector<Vehicle>& vehicles() const { return vehicles_; }
     const std::vector<Checkpoint>& checkpoints() const { return checkpoints_; }
     const std::vector<Pickup>& pickups() const { return pickups_; }
@@ -149,6 +189,18 @@ public:
 
 private:
     std::vector<Building> buildings_;
+    // Chunked view of buildings_ for streaming: buildings grouped by the
+    // chunk containing their centre, plus the resident subset.
+    struct CityChunk {
+        i32 x = 0, z = 0;
+        std::vector<const Building*> members;
+        bool resident = false;
+    };
+    std::vector<CityChunk> city_chunks_;
+    std::vector<Building> active_buildings_;
+    CityStreamConfig stream_config_;
+    CityStreamStats stream_stats_;
+    bool stream_dirty_ = true;
     std::vector<Vehicle> vehicles_;
     std::vector<Checkpoint> checkpoints_;
     std::vector<Pickup> pickups_;
@@ -172,6 +224,10 @@ private:
 
     void build_city();
     void build_navigation();
+    void build_streaming_chunks();
+    void update_streaming();
+    void rebuild_active_buildings();
+    math::Vec3 player_focus() const;
     void spawn_traffic();
     void spawn_police();
     void update_player_vehicle(f32 dt, const InputState& input);

@@ -1630,6 +1630,7 @@ function switchPane(id) {
   if (id === 'plugins') run(initPluginsPane)()
   if (id === 'shadergraph') run(initShaderGraphPane)()
   if (id === 'speech') run(initSpeechPane)()
+  if (id === 'streaming') run(initStreamingPane)()
   inspector()
   renderF3()
 }
@@ -3077,6 +3078,7 @@ const commandCatalog = [
   ['Pane: Plugins — Native C++ Plugin DLLs', '', () => switchPane('plugins')],
   ['Pane: Shader Graphs — Visual Material Node Editor', '', () => switchPane('shadergraph')],
   ['Pane: Speech Creator — ElevenLabs Voices for Dialogue', '', () => switchPane('speech')],
+  ['Pane: Open-World Streaming — Chunked Levels', '', () => switchPane('streaming')],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],

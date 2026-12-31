@@ -55,6 +55,17 @@ public:
                      LoadedAssets& assets, std::string* error);
     bool build_city(const GlContext& gl, const std::vector<Building>& buildings,
                     std::string* error);
+    // Streamed city: ground/roads/lamps are baked once (build_city);
+    // buildings/windows/accents live in separate meshes rebuilt only when
+    // the game's stream revision changes (see Game::stream_stats).
+    bool build_streamed_buildings(const GlContext& gl,
+                                  const std::vector<Building>& buildings,
+                                  u64 revision, std::string* error);
+    // Rebuilds the streamed meshes iff `revision` differs from the last one
+    // built. Returns true when a rebuild happened.
+    bool refresh_streamed_city(const GlContext& gl, const Game& game,
+                               std::string* error);
+    u64 built_stream_revision() const { return built_stream_revision_; }
 
     void render(const GlContext& gl, const Game& game, const LoadedAssets& assets,
                 const HudSnapshot& hud, float time_seconds);
@@ -77,6 +88,9 @@ private:
     unsigned hud_vbo_ = 0;
     GpuMesh city_lit_;
     GpuMesh city_emissive_;
+    GpuMesh streamed_lit_;
+    GpuMesh streamed_emissive_;
+    u64 built_stream_revision_ = 0;
     GpuMesh marker_mesh_;
     std::vector<float> hud_vertices_;
 
@@ -86,6 +100,7 @@ private:
                      const render::GlbTexture* emissive_tex = nullptr);
     void draw_mesh(const GlContext& gl, const GpuMesh& mesh) const;
     void draw_model(const GlContext& gl, const GpuModel& model) const;
+    void destroy_mesh(const GlContext& gl, GpuMesh& mesh);
     void setup_uniforms(const GlContext& gl, const math::Mat4& model,
                         const math::Mat4& view, const math::Mat4& proj,
                         const math::Mat4& light_vp, const math::Vec3& cam_pos,

@@ -90,3 +90,50 @@ TEST_CASE("Night Run wanted level dispatches police who pursue player", "[game]"
         SUCCEED("wanted level not triggered in roaming path");
     }
 }
+TEST_CASE("Night Run city streams chunks around the player", "[game]") {
+    game::Game g;
+    const auto& stats0 = g.stream_stats();
+    REQUIRE(stats0.total_chunks > 10);
+    REQUIRE(stats0.total_buildings == g.buildings().size());
+    // Only nearby chunks are resident at the player start - the far city is
+    // not loaded, which is the whole point of streaming on 8 GB laptops.
+    REQUIRE(stats0.resident_chunks > 0);
+    REQUIRE(stats0.resident_chunks < stats0.total_chunks);
+    REQUIRE(g.active_buildings().size() == stats0.resident_buildings);
+    REQUIRE(g.active_buildings().size() < g.buildings().size());
+    REQUIRE(stats0.revision > 0);
+
+    // The activation budget spreads the initial fill-in over several steps:
+    // after enough steps every wanted chunk near the start is resident.
+    game::InputState idle;
+    for (int i = 0; i < 30; ++i) g.step(1.0f / 60.0f, idle);
+    const auto stats1 = g.stream_stats(); // copy: stream_stats() returns a live ref
+    REQUIRE(stats1.pending_chunks == 0);
+    REQUIRE(stats1.resident_chunks >= stats0.resident_chunks);
+
+    // Drive the player far north along the central avenue (a road corridor):
+    // chunks behind unload, chunks ahead load (nearest-first, budgeted),
+    // and revision bumps for the renderer.
+    const u64 rev_before = g.stream_stats().revision;
+    const u64 unloads_before = g.stream_stats().unloads_total;
+    const f32 z_before = g.vehicles()[0].position.z;
+    game::InputState drive;
+    drive.forward = true;
+    drive.boost_or_sprint = true;
+    for (int i = 0; i < 900; ++i) g.step(1.0f / 60.0f, drive);
+    REQUIRE(g.vehicles()[0].position.z > z_before + 80.0f);
+    const auto stats2 = g.stream_stats(); // copy (see above)
+    REQUIRE(stats2.revision > rev_before);
+    REQUIRE(stats2.unloads_total > unloads_before);
+    REQUIRE(stats2.loads_total > stats1.loads_total);
+    REQUIRE(stats2.resident_buildings > 0);
+    REQUIRE(stats2.resident_buildings < stats2.total_buildings);
+    REQUIRE(g.active_buildings().size() == stats2.resident_buildings);
+
+    // Config clamp keeps the hysteresis invariant (unload > load).
+    game::CityStreamConfig bad;
+    bad.load_radius = 100.0f;
+    bad.unload_radius = 50.0f;
+    const auto fixed = bad.clamped();
+    REQUIRE(fixed.unload_radius > fixed.load_radius);
+}

@@ -40,6 +40,7 @@ math::Vec3 right_from_yaw(f32 yaw) { return math::Vec3(std::cos(yaw), 0.0f, -std
 Game::Game() {
     build_city();
     build_navigation();
+    build_streaming_chunks();
     reset();
 }
 
@@ -77,6 +78,106 @@ void Game::build_city() {
             }
         }
     }
+}
+
+void Game::build_streaming_chunks() {
+    // Group buildings by the chunk containing their centre. Chunk coords use
+    // floor division so negative world space lands in negative chunks.
+    city_chunks_.clear();
+    const f32 size = stream_config_.chunk_size;
+    for (const auto& b : buildings_) {
+        const i32 cx = static_cast<i32>(std::floor(b.center.x / size));
+        const i32 cz = static_cast<i32>(std::floor(b.center.z / size));
+        CityChunk* found = nullptr;
+        for (auto& c : city_chunks_) {
+            if (c.x == cx && c.z == cz) { found = &c; break; }
+        }
+        if (!found) {
+            city_chunks_.push_back(CityChunk{cx, cz, {}, false});
+            found = &city_chunks_.back();
+        }
+        found->members.push_back(&b);
+    }
+    stream_stats_ = CityStreamStats{};
+    stream_stats_.total_chunks = city_chunks_.size();
+    stream_stats_.total_buildings = buildings_.size();
+    stream_dirty_ = true;
+    rebuild_active_buildings();
+}
+
+void Game::set_stream_config(const CityStreamConfig& config) {
+    const CityStreamConfig next = config.clamped();
+    const bool size_changed = next.chunk_size != stream_config_.chunk_size;
+    stream_config_ = next;
+    if (size_changed) {
+        build_streaming_chunks();
+    } else {
+        stream_dirty_ = true;
+    }
+}
+
+math::Vec3 Game::player_focus() const {
+    if (runner_.active) return runner_.position;
+    if (!vehicles_.empty()) return vehicles_[0].position;
+    return math::Vec3(0, 0, 0);
+}
+
+void Game::rebuild_active_buildings() {
+    active_buildings_.clear();
+    usize resident = 0;
+    for (const auto& c : city_chunks_) {
+        if (!c.resident) continue;
+        resident++;
+        for (const Building* b : c.members) active_buildings_.push_back(*b);
+    }
+    stream_stats_.resident_chunks = resident;
+    stream_stats_.resident_buildings = active_buildings_.size();
+    if (stream_dirty_) {
+        stream_stats_.revision++;
+        stream_dirty_ = false;
+    }
+}
+
+void Game::update_streaming() {
+    if (city_chunks_.empty()) return;
+    const math::Vec3 focus = player_focus();
+    const f32 size = stream_config_.chunk_size;
+    const auto centre_dist = [&](const CityChunk& c) {
+        const f32 dx = (c.x + 0.5f) * size - focus.x;
+        const f32 dz = (c.z + 0.5f) * size - focus.z;
+        return std::sqrt(dx * dx + dz * dz);
+    };
+    // 1) Unload chunks beyond the unload radius (farthest first). Hysteresis:
+    //    unload_radius is strictly larger than load_radius, so border
+    //    oscillation cannot thrash residency.
+    std::vector<CityChunk*> to_unload;
+    for (auto& c : city_chunks_)
+        if (c.resident && centre_dist(c) > stream_config_.unload_radius) to_unload.push_back(&c);
+    std::sort(to_unload.begin(), to_unload.end(),
+              [&](const CityChunk* a, const CityChunk* b) { return centre_dist(*a) > centre_dist(*b); });
+    for (CityChunk* c : to_unload) {
+        c->resident = false;
+        stream_stats_.unloads_total++;
+        stream_dirty_ = true;
+    }
+    // 2) Activate wanted chunks nearest-first within the per-update budget;
+    //    the rest stay pending and fill in over the next steps.
+    std::vector<CityChunk*> wanted;
+    for (auto& c : city_chunks_)
+        if (!c.resident && centre_dist(c) <= stream_config_.load_radius) wanted.push_back(&c);
+    std::sort(wanted.begin(), wanted.end(),
+              [&](const CityChunk* a, const CityChunk* b) { return centre_dist(*a) < centre_dist(*b); });
+    usize budget = stream_config_.max_loads_per_update;
+    usize pending = 0;
+    for (CityChunk* c : wanted) {
+        if (budget == 0) { pending++; continue; }
+        c->resident = true;
+        budget--;
+        stream_stats_.loads_total++;
+        stream_dirty_ = true;
+    }
+    stream_stats_.pending_chunks = pending;
+    if (stream_dirty_) rebuild_active_buildings();
 }
 
 void Game::build_navigation() {
@@ -178,6 +279,12 @@ void Game::reset() {
     camera_position = math::Vec3(0, 5, -34);
     camera_target = math::Vec3(0, 1, -22);
     set_message("NEON NIGHT RUN - REACH ALL 8 CHECKPOINTS", 4.5f);
+    // Stream the city around the player start (budgeted, so this also
+    // exercises the nearest-first fill-in over the first steps).
+    for (auto& c : city_chunks_) c.resident = false;
+    stream_dirty_ = true;
+    update_streaming();
+    rebuild_active_buildings();
 }
 
 void Game::set_message(const std::string& text, f32 seconds) {
@@ -262,6 +369,7 @@ void Game::step(f32 dt, const InputState& input) {
     update_ai(dt);
     update_collisions(dt);
     update_objectives(dt);
+    update_streaming();
     update_camera(dt, input);
 
     if (time_remaining_ <= 0.0f && phase_ == GamePhase::Playing) {

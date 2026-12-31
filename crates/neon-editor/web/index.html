@@ -11,6 +11,7 @@
   <script defer src="plugins.js"></script>
   <script defer src="shadergraph.js"></script>
   <script defer src="speech.js"></script>
+  <script defer src="streaming.js"></script>
 </head>
 <body>
   <header>
@@ -172,6 +173,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 10v4h4l5 4V6l-5 4H4z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg>
         <span>Speech</span>
       </button>
+      <button data-pane="streaming" title="Open-World Streaming — chunked levels around the player (assets/world/)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
+        <span>Streaming</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -250,6 +255,7 @@
           <button data-pane="plugins">Plugins</button>
           <button data-pane="shadergraph">Shader Graphs</button>
           <button data-pane="speech">Speech</button>
+          <button data-pane="streaming">Streaming</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1596,6 +1602,66 @@
                 <audio id="spPreviewAudio" controls hidden></audio>
                 <h5>Saved speech (assets/audio/voice/)</h5>
                 <div id="spSavedList" class="gs-preview">No speech files listed yet.</div>
+              </section>
+            </div>
+          </div>
+        </article>
+        <article id="streaming" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Open-World Streaming — Chunked Levels</h3>
+                <p>Split a huge map into square chunks that load around the player and unload behind them, so the world feels endless while only nearby areas stay in memory — smooth on 8 GB laptops. Splitting writes native chunk scene files plus <code>assets/world/world.json</code>; the engine's <code>WorldStreamer</code> streams them at runtime and the native export ships them beside the exe like any other game file.</p>
+              </div>
+              <span id="stBadge" class="pt-badge warning">No world yet</span>
+            </div>
+            <div class="glass-grid">
+              <section class="glass-card">
+                <h4>Streaming settings</h4>
+                <label>Chunk size (metres)
+                  <input id="stChunkSize" type="number" min="4" step="1" value="64" />
+                </label>
+                <label>Load radius (metres)
+                  <input id="stLoadRadius" type="number" min="0" step="1" value="96" />
+                </label>
+                <label>Unload radius (metres, must exceed load radius)
+                  <input id="stUnloadRadius" type="number" min="0" step="1" value="144" />
+                </label>
+                <label>Max chunk loads per update
+                  <input id="stBudget" type="number" min="1" step="1" value="2" />
+                </label>
+                <label>Max resident entities (0 = unlimited)
+                  <input id="stMaxEntities" type="number" min="0" step="100" value="20000" />
+                </label>
+                <label>Max resident chunks (0 = unlimited)
+                  <input id="stMaxChunks" type="number" min="0" step="1" value="0" />
+                </label>
+                <div class="gs-row">
+                  <button id="stSaveBtn" class="mini-btn">Save settings to manifest</button>
+                  <button id="stRefreshBtn" class="mini-btn">Refresh preview</button>
+                </div>
+                <p class="gs-note">Hysteresis rule: a chunk loads within the load radius but only unloads beyond the larger unload radius, so walking across a border never thrashes. The per-update budget loads nearest chunks first, so teleports and fast vehicles never hitch.</p>
+              </section>
+              <section class="glass-card">
+                <h4>Split a big scene into chunks</h4>
+                <label>Scene to split (project path, blank = open scene)
+                  <input id="stScenePath" type="text" placeholder="assets/level.scene.json" />
+                </label>
+                <div class="gs-row">
+                  <button id="stSplitBtn" class="mini-btn primary">Split scene into chunks</button>
+                </div>
+                <p class="gs-note">Each entity joins the chunk containing its position; entities without a transform are skipped and reported. Writes <code>chunk_X_Z.scene.json</code> files + <code>world.json</code> under <code>assets/world/</code>. The original scene is left untouched.</p>
+                <h4>Residency preview</h4>
+                <div class="gs-row">
+                  <label>Player X
+                    <input id="stPlayerX" type="number" step="1" value="0" />
+                  </label>
+                  <label>Player Z
+                    <input id="stPlayerZ" type="number" step="1" value="0" />
+                  </label>
+                </div>
+                <div id="stChunkList" class="gs-preview">No streaming world yet.</div>
+                <div id="stStatus" class="gs-preview">Split a scene to create a streaming world, then preview which chunks stay loaded around the player.</div>
               </section>
             </div>
           </div>

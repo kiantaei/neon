@@ -310,6 +310,12 @@ int run_capture(const std::string& out_path, int frames, int width, int height,
         gl.destroy(); DestroyWindow(hwnd);
         return 1;
     }
+    if (!renderer.build_streamed_buildings(gl, game_sim.active_buildings(),
+                                           game_sim.stream_stats().revision, &error)) {
+        std::cerr << "Streamed city build error: " << error << '\n';
+        gl.destroy(); DestroyWindow(hwnd);
+        return 1;
+    }
     if (showcase) {
         game_sim.setup_showcase_scene();
     } else {
@@ -384,6 +390,8 @@ int run_playable(const std::string& asset_dir) {
     }
     game::Game game_sim;
     if (!renderer.build_city(gl, game_sim.buildings(), &error)) return 1;
+    if (!renderer.build_streamed_buildings(gl, game_sim.active_buildings(),
+                                           game_sim.stream_stats().revision, &error)) return 1;
 
     using Clock = std::chrono::steady_clock;
     auto prev = Clock::now();
@@ -424,6 +432,7 @@ int run_playable(const std::string& asset_dir) {
         }
 
         renderer.resize(ws.width, ws.height);
+        renderer.refresh_streamed_city(gl, game_sim, &error); // rebuild only when residency changed
         renderer.render(gl, game_sim, assets, game_sim.hud(), elapsed_total);
         SwapBuffers(gl.hdc);
         Sleep(1);

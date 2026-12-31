@@ -438,6 +438,9 @@ void GlRenderer::shutdown() {
     shadow_fbo_ = shadow_tex_ = fullscreen_vao_ = hud_vao_ = hud_vbo_ = 0;
     city_lit_ = GpuMesh{};
     city_emissive_ = GpuMesh{};
+    streamed_lit_ = GpuMesh{};
+    streamed_emissive_ = GpuMesh{};
+    built_stream_revision_ = 0;
     marker_mesh_ = GpuMesh{};
 }
 
@@ -555,6 +558,7 @@ bool GlRenderer::load_assets(const GlContext& gl, const std::string& asset_dir,
 
 bool GlRenderer::build_city(const GlContext& gl, const std::vector<Building>& buildings,
                             std::string* error) {
+    (void)buildings; // buildings stream via build_streamed_buildings()
     CityBuilder cb;
     cb.quad(cb.lit, {-200, -0.06f, 200}, {200, -0.06f, 200}, {200, -0.06f, -200}, {-200, -0.06f, -200},
             math::Vec3(0.055f, 0.06f, 0.075f));
@@ -582,6 +586,31 @@ bool GlRenderer::build_city(const GlContext& gl, const std::vector<Building>& bu
                    math::Vec3(0.95f, 0.80f, 0.55f) * 0.9f);
         }
     }
+    // Central plaza monument (always drawn).
+    cb.box(cb.lit, {-22.0f, 0.6f, -22.0f}, {5.0f, 0.6f, 5.0f}, math::Vec3(0.18f, 0.20f, 0.26f));
+    cb.box(cb.emissive, {-22.0f, 1.22f, -22.0f}, {5.1f, 0.04f, 5.1f}, math::Vec3(0.2f, 0.9f, 1.0f) * 0.5f);
+
+    const render::Material white{math::Vec3(1, 1, 1), 0.85f, 0.05f, math::Vec3(0, 0, 0)};
+    const render::Material glow{math::Vec3(1, 1, 1), 0.4f, 0.0f, math::Vec3(0.2f, 0.4f, 0.6f)};
+    destroy_mesh(gl, city_lit_);
+    destroy_mesh(gl, city_emissive_);
+    return upload_mesh(gl, cb.lit, white, city_lit_, error) &&
+           upload_mesh(gl, cb.emissive, glow, city_emissive_, error);
+}
+
+void GlRenderer::destroy_mesh(const GlContext& gl, GpuMesh& mesh) {
+    if (mesh.vao) gl.DeleteVertexArrays(1, &mesh.vao);
+    if (mesh.vbo) gl.DeleteBuffers(1, &mesh.vbo);
+    if (mesh.ebo) gl.DeleteBuffers(1, &mesh.ebo);
+    if (mesh.texture) ::glDeleteTextures(1, &mesh.texture);
+    if (mesh.emissive_texture) ::glDeleteTextures(1, &mesh.emissive_texture);
+    mesh = GpuMesh{};
+}
+
+bool GlRenderer::build_streamed_buildings(const GlContext& gl,
+                                          const std::vector<Building>& buildings,
+                                          u64 revision, std::string* error) {
+    CityBuilder cb;
 
     const std::array<math::Vec3, 4> neon_colors = {{
         {0.12f, 0.85f, 1.0f}, {1.0f, 0.35f, 0.65f}, {0.95f, 0.72f, 0.25f}, {0.45f, 0.95f, 0.55f}
@@ -616,13 +645,26 @@ bool GlRenderer::build_city(const GlContext& gl, const std::vector<Building>& bu
             }
         }
     }
-    cb.box(cb.lit, {-22.0f, 0.6f, -22.0f}, {5.0f, 0.6f, 5.0f}, math::Vec3(0.18f, 0.20f, 0.26f));
-    cb.box(cb.emissive, {-22.0f, 1.22f, -22.0f}, {5.1f, 0.04f, 5.1f}, math::Vec3(0.2f, 0.9f, 1.0f) * 0.5f);
-
     const render::Material white{math::Vec3(1, 1, 1), 0.85f, 0.05f, math::Vec3(0, 0, 0)};
     const render::Material glow{math::Vec3(1, 1, 1), 0.4f, 0.0f, math::Vec3(0.2f, 0.4f, 0.6f)};
-    return upload_mesh(gl, cb.lit, white, city_lit_, error) &&
-           upload_mesh(gl, cb.emissive, glow, city_emissive_, error);
+    // Free the previous resident set first: on an 8 GB laptop the streamed
+    // meshes must never double-resident during a rebuild.
+    destroy_mesh(gl, streamed_lit_);
+    destroy_mesh(gl, streamed_emissive_);
+    bool ok = true;
+    if (!cb.lit.vertices.empty())
+        ok = upload_mesh(gl, cb.lit, white, streamed_lit_, error);
+    if (ok && !cb.emissive.vertices.empty())
+        ok = upload_mesh(gl, cb.emissive, glow, streamed_emissive_, error);
+    if (ok) built_stream_revision_ = revision;
+    return ok;
+}
+
+bool GlRenderer::refresh_streamed_city(const GlContext& gl, const Game& game,
+                                       std::string* error) {
+    const u64 revision = game.stream_stats().revision;
+    if (revision == built_stream_revision_) return false;
+    return build_streamed_buildings(gl, game.active_buildings(), revision, error);
 }
 
 void GlRenderer::build_marker(const GlContext& gl) {
@@ -775,6 +817,7 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
     };
     gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uModel"), 1, GL_FALSE, math::Mat4::identity().m);
     draw_mesh(gl, city_lit_);
+    draw_mesh(gl, streamed_lit_); // resident streamed buildings cast shadows
     for (const auto& item : items) draw_depth_model(item.mat, *item.model);
     for (const auto& g : glows) {
         gl.UniformMatrix4fv(gl.shaders.uniform(gl, depth_program_, "uModel"), 1, GL_FALSE, g.mat.m);
@@ -822,6 +865,7 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
     gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uRoughness"), 0.85f);
     gl.Uniform1f(gl.shaders.uniform(gl, world_program_, "uMetallic"), 0.05f);
     draw_mesh(gl, city_lit_);
+    draw_mesh(gl, streamed_lit_); // resident streamed buildings
 
     gl.Uniform1i(gl.shaders.uniform(gl, world_program_, "uUseVertexColor"), 0);
     for (const auto& item : items) {
@@ -869,6 +913,7 @@ void GlRenderer::render(const GlContext& gl, const Game& game, const LoadedAsset
     gl.Uniform3f(gl.shaders.uniform(gl, world_program_, "uEmissive"), 0.0f, 0.0f, 0.0f);
     ::glDisable(GL_CULL_FACE);
     draw_mesh(gl, city_emissive_);
+    draw_mesh(gl, streamed_emissive_); // resident windows/accents
     ::glEnable(GL_CULL_FACE);
 
     // Glowing markers / sirens.

@@ -453,6 +453,46 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         omni_ok,
         "Gradio Voice Design payload order, setup commands, CPU/GPU warning, queue stream audio URL".to_string(),
     ));
+    // Open-world streaming -----------------------------------------------
+    let stream_ok = {
+        let mut m = neon_core::streaming::WorldManifest::empty();
+        m.chunks.push(neon_core::streaming::WorldChunk {
+            coord: neon_core::streaming::ChunkCoord::new(0, 0),
+            scene: "assets/world/chunk_0_0.scene.json".into(),
+            name: String::new(),
+            placements: Vec::new(),
+            entity_count: 3,
+        });
+        m.chunks.push(neon_core::streaming::WorldChunk {
+            coord: neon_core::streaming::ChunkCoord::new(5, 5),
+            scene: "assets/world/chunk_5_5.scene.json".into(),
+            name: String::new(),
+            placements: Vec::new(),
+            entity_count: 3,
+        });
+        let text = m.to_json().to_string();
+        let parsed = neon_core::streaming::WorldManifest::parse_str(&text).unwrap_or_else(|_| {
+            neon_core::streaming::WorldManifest::empty()
+        });
+        let bad = neon_core::streaming::StreamingConfig {
+            load_radius: 100.0,
+            unload_radius: 50.0,
+            ..Default::default()
+        }
+        .clamped();
+        let preview = neon_core::streaming::preview_update(&parsed, &[], 0.0, 0.0);
+        parsed.chunks.len() == 2
+            && bad.unload_radius > bad.load_radius
+            && preview.loaded_now.contains(&neon_core::streaming::ChunkCoord::new(0, 0))
+            && neon_core::streaming::chunk_at(&parsed.config, -1.0, -1.0)
+                == neon_core::streaming::ChunkCoord::new(-1, -1)
+            && neon_core::streaming::default_manifest_path() == "assets/world/world.json"
+    };
+    checks.push(Check::new(
+        "open-world streaming manifest + residency preview",
+        stream_ok,
+        "neon.world round-trip, hysteresis clamp, nearest-first load budget, negative chunk math".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

@@ -686,6 +686,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("saves", "Save slots data (saves/)", &["saves"]),
     ("plugins", "Plugin DLLs (plugins/) + logic/plugins.json", &["plugins", "logic/plugins.json"]),
     ("shaders", "Visual Shader Graphs (logic/shaders/)", &["logic/shaders"]),
+    ("streaming", "Open-world streaming chunks (assets/world/)", &["assets/world"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -712,6 +713,13 @@ fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
     // including only "shaders" still ships them.
     if rel.starts_with("logic/shaders/") {
         return include.iter().any(|x| x == "shaders");
+    }
+    // Streamed world chunks live under assets/ but are owned by their own
+    // system: excluding "streaming" drops the chunk files + manifest even
+    // when "scenes"/"assets" are included, and including only "streaming"
+    // still ships them.
+    if rel.starts_with("assets/world/") {
+        return include.iter().any(|x| x == "streaming");
     }
     for (id, _label, paths) in EXPORT_SYSTEMS {
         if include.iter().any(|x| x == id) {

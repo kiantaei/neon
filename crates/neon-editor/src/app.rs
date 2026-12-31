@@ -21,6 +21,7 @@ use neon_core::{
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     shadergraph::{EvalContext, ShaderGraph},
     speech,
+    streaming,
     tools::{self, HotReloadTracker, TriggerGraph},
     tracker::TrackerConfig,
     viewport::{self, Camera, Vec3},
@@ -3590,7 +3591,10 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             speech_generate,
             speech_list,
             speech_local_status,
-            speech_local_generate
+            speech_local_generate,
+            streaming_status,
+            streaming_save_manifest,
+            streaming_split
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -4807,6 +4811,238 @@ fn speech_local_generate(
         ("bytes", Json::number(bytes as f64)),
         ("chars", Json::number(prompt.chars().count() as f64)),
         ("demo_status", Json::from(demo_status)),
+    ])
+    .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Open-world streaming pane: manifest preview + split a big scene into
+// chunk files that load around the player (see neon_core::streaming).
+// ---------------------------------------------------------------------------
+fn streaming_load_manifest(ws: &Workspace) -> Result<streaming::WorldManifest, String> {
+    let rel = clean_relative_path(&format!(
+        "{}/{}",
+        streaming::WORLD_DIR,
+        streaming::MANIFEST_NAME
+    ))?;
+    let path = ws.project.root().join(&rel);
+    if !path.is_file() {
+        return Ok(streaming::WorldManifest::empty());
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    streaming::WorldManifest::parse_str(&text)
+}
+
+#[tauri::command]
+fn streaming_status(
+    state: Editor,
+    player_x: f64,
+    player_z: f64,
+    config_json: Option<String>,
+) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    let mut manifest = streaming_load_manifest(&ws)?;
+    // Pane-local tunables (from the IDE pane, kept in localStorage there)
+    // override the manifest values for the preview when provided.
+    if let Some(raw) = config_json.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(value) = Json::parse(raw) {
+            manifest.config = streaming::StreamingConfig::from_json(&value);
+        }
+    }
+    let wanted = streaming::wanted_chunks(&manifest, player_x, player_z);
+    let preview = streaming::preview_update(&manifest, &[], player_x, player_z);
+    let chunk_json = |coord: &streaming::ChunkCoord| {
+        Json::obj([
+            ("x", Json::number(coord.x as f64)),
+            ("z", Json::number(coord.z as f64)),
+        ])
+    };
+    let chunks: Vec<Json> = manifest
+        .chunks
+        .iter()
+        .map(|c| {
+            let mut obj = Json::obj([
+                ("x", Json::number(c.coord.x as f64)),
+                ("z", Json::number(c.coord.z as f64)),
+                ("scene", Json::from(c.scene.as_str())),
+                ("name", Json::from(c.name.as_str())),
+                (
+                    "placements",
+                    Json::number(c.placements.len() as f64),
+                ),
+                (
+                    "distance",
+                    Json::number(streaming::distance_to_chunk(
+                        &manifest.config,
+                        c.coord,
+                        player_x,
+                        player_z,
+                    )),
+                ),
+                (
+                    "wanted",
+                    Json::from(wanted.contains(&c.coord)),
+                ),
+            ]);
+            obj.set("load_now", Json::from(preview.loaded_now.contains(&c.coord)));
+            obj.set("pending", Json::from(preview.pending.contains(&c.coord)));
+            obj
+        })
+        .collect();
+    Ok(Json::obj([
+        ("manifest", Json::from(format!("{}/{}", streaming::WORLD_DIR, streaming::MANIFEST_NAME))),
+        ("chunk_count", Json::number(manifest.chunks.len() as f64)),
+        ("config", manifest.config.to_json()),
+        ("wanted_count", Json::number(wanted.len() as f64)),
+        (
+            "load_now",
+            Json::Array(preview.loaded_now.iter().map(chunk_json).collect()),
+        ),
+        (
+            "pending",
+            Json::Array(preview.pending.iter().map(chunk_json).collect()),
+        ),
+        ("chunks", Json::Array(chunks)),
+        ("player_chunk", {
+            let c = streaming::chunk_at(&manifest.config, player_x, player_z);
+            Json::obj([
+                ("x", Json::number(c.x as f64)),
+                ("z", Json::number(c.z as f64)),
+            ])
+        }),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn streaming_save_manifest(state: Editor, config_json: String) -> Result<String, String> {
+    let value = Json::parse(&config_json).map_err(|e| format!("invalid streaming config: {e}"))?;
+    let config = streaming::StreamingConfig::from_json(&value);
+    let ws = state.lock().unwrap();
+    let mut manifest = streaming_load_manifest(&ws)?;
+    manifest.config = config;
+    let dir_rel = clean_relative_path(streaming::WORLD_DIR)?;
+    let dir = ws.project.root().join(&dir_rel);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(streaming::MANIFEST_NAME);
+    ensure_confined_parent(&ws.project, &path)?;
+    fs::write(&path, format!("{}\n", manifest.to_json().to_pretty_string()))
+        .map_err(|e| e.to_string())?;
+    Ok(Json::obj([
+        ("manifest", Json::from(format!("{}/{}", streaming::WORLD_DIR, streaming::MANIFEST_NAME))),
+        ("chunk_count", Json::number(manifest.chunks.len() as f64)),
+        ("config", manifest.config.to_json()),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn streaming_split(
+    state: Editor,
+    scene_path: String,
+    config_json: Option<String>,
+) -> Result<String, String> {
+    let rel = clean_relative_path(&scene_path)?;
+    let ws = state.lock().unwrap();
+    let scene_file = ws.project.root().join(&rel);
+    let scene = Scene::load(&scene_file)?;
+    let config = match config_json.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let value = Json::parse(raw).map_err(|e| format!("invalid streaming config: {e}"))?;
+            streaming::StreamingConfig::from_json(&value)
+        }
+        None => streaming::StreamingConfig::default(),
+    };
+
+    // Assign every entity with a transform to its chunk; entities without
+    // one are skipped and reported (same rule as the engine splitter).
+    let (assignment, skipped) = streaming::assign_to_chunks(
+        &config,
+        scene
+            .entities
+            .iter()
+            .map(|e| {
+                if e.has_transform {
+                    Some((
+                        e.transform.position[0] as f64,
+                        e.transform.position[2] as f64,
+                    ))
+                } else {
+                    None
+                }
+            }),
+    );
+    if assignment.is_empty() {
+        return Err(
+            "No entities with transforms to place into chunks. Add transforms to your scene entities, then split again."
+                .to_string(),
+        );
+    }
+
+    let dir_rel = clean_relative_path(streaming::WORLD_DIR)?;
+    let dir = ws.project.root().join(&dir_rel);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    ensure_confined_parent(&ws.project, &dir.join(streaming::MANIFEST_NAME))?;
+
+    let mut manifest_chunks: Vec<streaming::WorldChunk> = Vec::new();
+    let mut placed = 0usize;
+    for (coord, indices) in &assignment {
+        let mut chunk_scene = Scene::new(format!("chunk_{}_{}", coord.x, coord.z));
+        chunk_scene.extra = scene.extra.clone();
+        for &i in indices {
+            chunk_scene.entities.push(scene.entities[i].clone());
+        }
+        placed += indices.len();
+        let file_name = streaming::chunk_scene_filename(*coord);
+        let file_path = dir.join(&file_name);
+        chunk_scene
+            .save_atomic(&file_path)
+            .map_err(|e| format!("could not write {file_name}: {e}"))?;
+        manifest_chunks.push(streaming::WorldChunk {
+            coord: *coord,
+            scene: format!("{}/{}", streaming::WORLD_DIR, file_name),
+            name: format!("chunk_{}_{}", coord.x, coord.z),
+            placements: Vec::new(),
+            entity_count: indices.len(),
+        });
+    }
+    manifest_chunks.sort_by_key(|c| c.coord);
+
+    let manifest = streaming::WorldManifest {
+        config: config.clone(),
+        chunks: manifest_chunks,
+    };
+    let manifest_path = dir.join(streaming::MANIFEST_NAME);
+    fs::write(
+        &manifest_path,
+        format!("{}\n", manifest.to_json().to_pretty_string()),
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(Json::obj([
+        ("chunks_written", Json::number(manifest.chunks.len() as f64)),
+        ("entities_placed", Json::number(placed as f64)),
+        ("entities_skipped", Json::number(skipped as f64)),
+        ("manifest", Json::from(format!("{}/{}", streaming::WORLD_DIR, streaming::MANIFEST_NAME))),
+        ("config", config.to_json()),
+        (
+            "chunks",
+            Json::Array(
+                manifest
+                    .chunks
+                    .iter()
+                    .map(|c| {
+                        Json::obj([
+                            ("x", Json::number(c.coord.x as f64)),
+                            ("z", Json::number(c.coord.z as f64)),
+                            ("scene", Json::from(c.scene.as_str())),
+                            ("entities", Json::number(c.entity_count as f64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ])
     .to_compact_string())
 }
