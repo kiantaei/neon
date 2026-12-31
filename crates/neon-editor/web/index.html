@@ -768,6 +768,20 @@
                     <datalist id="aiModelList"></datalist>
                     <button type="button" id="aiFetchModelsBtn" class="mini-btn">Fetch Models</button>
                   </div>
+                  <select id="aiModelSelect" class="ai-model-select" aria-label="Pick a fetched model">
+                    <option value="">— Pick from fetched models —</option>
+                  </select>
+                  <small class="ai-hint">Type any model id above, or fetch the provider list and pick here. Your choice is saved automatically.</small>
+                </label>
+                <label class="npc-field">
+                  <span>Effort / Thinking <small>(default uses your Temperature)</small></span>
+                  <div class="ai-effort-row" id="aiEffortRow" role="radiogroup" aria-label="Agent effort preset">
+                    <button type="button" class="ins-chip active" data-effort="" title="Provider default — uses the Temperature below">Default</button>
+                    <button type="button" class="ins-chip" data-effort="low" title="Fast & cheap: fewer tool rounds, low temperature">Low</button>
+                    <button type="button" class="ins-chip" data-effort="medium" title="Balanced: standard rounds and reasoning">Medium</button>
+                    <button type="button" class="ins-chip" data-effort="high" title="Deep work: more tool rounds; sends reasoning_effort to reasoning models (o-series, GPT-5…)">High</button>
+                  </div>
+                  <small class="ai-hint" id="aiEffortHint">Default = provider behavior. Low/Medium/High also enable subagent delegation depth.</small>
                 </label>
               </div>
               <div class="ai-cfg-foot">

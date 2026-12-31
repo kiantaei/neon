@@ -2589,6 +2589,36 @@ fn execute_agent_tool(
     args: &Json,
     auto_apply: bool,
 ) -> (bool, String, Option<(String, String)>) {
+    execute_agent_tool_ctx(ws, name, args, auto_apply, None)
+}
+
+/// Shared context for one agent run (also used by subagents).
+#[derive(Clone)]
+struct AgentCtx {
+    base_url: String,
+    api_key: String,
+    model: String,
+    effort: String,
+    depth: usize,
+}
+
+fn refresh_scene_after_write(ws: &mut Workspace, rel: &str, content: &str) {
+    if rel.ends_with(".scene.json") {
+        if let Ok(sc) = Scene::parse(content) {
+            ws.scene = Some(sc);
+            ws.scene_cache = None;
+        }
+    }
+    ws.preview_cache = None;
+}
+
+fn execute_agent_tool_ctx(
+    ws: &mut Workspace,
+    name: &str,
+    args: &Json,
+    auto_apply: bool,
+    ctx: Option<&AgentCtx>,
+) -> (bool, String, Option<(String, String)>) {
     let root = ws.project.root().to_path_buf();
     let rel_str = |k: &str| args.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
     match name {
@@ -2618,8 +2648,13 @@ fn execute_agent_tool(
             };
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
-            let start = args.get("start_line").and_then(Json::as_usize).unwrap_or(1).max(1);
-            let end = args.get("end_line").and_then(Json::as_usize).unwrap_or(total.min(start + 250)).min(total);
+            let mut start = args.get("start_line").and_then(Json::as_usize).unwrap_or(1).max(1);
+            let mut end = args.get("end_line").and_then(Json::as_usize).unwrap_or(total.min(start + 250)).min(total);
+            let ctx_lines = args.get("context_lines").and_then(Json::as_usize).unwrap_or(0).min(50);
+            if ctx_lines > 0 {
+                start = start.saturating_sub(ctx_lines).max(1);
+                end = (end + ctx_lines).min(total);
+            }
             let slice = if start <= end && start <= total {
                 lines[start - 1..end]
                     .iter()
@@ -2640,7 +2675,40 @@ fn execute_agent_tool(
                 Json::obj([
                     ("path", rel.into()),
                     ("total_lines", (total as f64).into()),
+                    ("start_line", (start as f64).into()),
+                    ("end_line", (end as f64).into()),
                     ("content", capped.into()),
+                ])
+                .to_compact_string(),
+                None,
+            )
+        }
+        "outline_file" => {
+            let rel = rel_str("path");
+            let path = match ai_agent::resolve_safe_path(&root, &rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e, None),
+            };
+            let text = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => return (false, format!("could not read '{rel}': {e}"), None),
+            };
+            let total = text.lines().count();
+            let items = ai_agent::outline_source(&text, 200);
+            let outline = Json::Array(
+                items
+                    .into_iter()
+                    .map(|(line, decl)| {
+                        Json::obj([("line", (line as f64).into()), ("declaration", decl.into())])
+                    })
+                    .collect(),
+            );
+            (
+                true,
+                Json::obj([
+                    ("path", rel.into()),
+                    ("total_lines", (total as f64).into()),
+                    ("outline", outline),
                 ])
                 .to_compact_string(),
                 None,
@@ -2724,6 +2792,134 @@ fn execute_agent_tool(
                 Some((rel, "edit".to_string())),
             )
         }
+        "bulk_edit" => {
+            let rel = rel_str("path");
+            let path = match ai_agent::resolve_safe_path(&root, &rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e, None),
+            };
+            let edits: Vec<(String, String)> = args
+                .get("edits")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| {
+                            let old = e.get("old_text").and_then(Json::as_str).unwrap_or("");
+                            if old.is_empty() {
+                                return None;
+                            }
+                            Some((
+                                old.to_string(),
+                                e.get("new_text").and_then(Json::as_str).unwrap_or("").to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if edits.is_empty() {
+                return (false, "edits must contain at least one {old_text, new_text}".to_string(), None);
+            }
+            let cur = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => return (false, format!("could not read '{rel}': {e}"), None),
+            };
+            // Validate every anchor against the original text first (atomic batch).
+            for (i, (old, _)) in edits.iter().enumerate() {
+                let count = cur.matches(old.as_str()).count();
+                if count == 0 {
+                    return (false, format!("edit #{i} old_text not found in '{rel}'"), None);
+                }
+                if count > 1 {
+                    return (
+                        false,
+                        format!("edit #{i} old_text matched {count} places in '{rel}'; add more context"),
+                        None,
+                    );
+                }
+            }
+            if !auto_apply {
+                return (
+                    true,
+                    format!("PREVIEW ONLY (auto-apply is off): would apply {} edits to '{rel}'.", edits.len()),
+                    None,
+                );
+            }
+            let mut updated = cur.clone();
+            for (old, new) in &edits {
+                updated = updated.replacen(old.as_str(), new.as_str(), 1);
+            }
+            if let Err(e) = fs::write(&path, &updated) {
+                return (false, format!("failed writing '{rel}': {e}"), None);
+            }
+            refresh_scene_after_write(ws, &rel, &updated);
+            (
+                true,
+                Json::obj([
+                    ("status", "bulk_edited".into()),
+                    ("path", rel.clone().into()),
+                    ("edits_applied", (edits.len() as f64).into()),
+                ])
+                .to_compact_string(),
+                Some((rel, "bulk_edit".to_string())),
+            )
+        }
+        "bulk_replace" => {
+            let old_text = args.get("old_text").and_then(Json::as_str).unwrap_or("").to_string();
+            let new_text = args.get("new_text").and_then(Json::as_str).unwrap_or("").to_string();
+            if old_text.is_empty() {
+                return (false, "old_text must not be empty".to_string(), None);
+            }
+            let glob = rel_str("path_glob");
+            let dry_run = args.get("dry_run").and_then(Json::as_bool).unwrap_or(false) || !auto_apply;
+            let mut files = Vec::new();
+            collect_project_files(&root, &root, &mut files, 600);
+            let mut changed: Vec<Json> = Vec::new();
+            let mut first_touched: Option<(String, String)> = None;
+            let mut write_failed = false;
+            for rel in files {
+                if !glob.is_empty() && !ai_agent::glob_matches(&glob, &rel) {
+                    continue;
+                }
+                let full = root.join(&rel);
+                let Ok(meta) = fs::metadata(&full) else { continue };
+                if meta.len() > 512_000 {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&full) else { continue };
+                let count = text.matches(old_text.as_str()).count();
+                if count == 0 {
+                    continue;
+                }
+                changed.push(Json::obj([
+                    ("path", rel.clone().into()),
+                    ("replacements", (count as f64).into()),
+                ]));
+                if first_touched.is_none() {
+                    first_touched = Some((rel.clone(), "bulk_replace".to_string()));
+                }
+                if !dry_run {
+                    let updated = text.replace(old_text.as_str(), new_text.as_str());
+                    if fs::write(&full, &updated).is_err() {
+                        write_failed = true;
+                    } else if rel.ends_with(".scene.json") {
+                        refresh_scene_after_write(ws, &rel, &updated);
+                    }
+                }
+            }
+            if write_failed {
+                return (false, "bulk_replace: some files failed to write".to_string(), None);
+            }
+            (
+                true,
+                Json::obj([
+                    ("status", if dry_run { "dry_run".into() } else { "replaced".into() }),
+                    ("old_text", old_text.into()),
+                    ("files", Json::Array(changed)),
+                ])
+                .to_compact_string(),
+                first_touched,
+            )
+        }
         "search_files" => {
             let q = rel_str("query").to_ascii_lowercase();
             if q.is_empty() {
@@ -2756,6 +2952,48 @@ fn execute_agent_tool(
                 }
             }
             (true, Json::obj([("hits", Json::Array(hits))]).to_compact_string(), None)
+        }
+        "spawn_subagent" => {
+            let task = rel_str("task");
+            if task.is_empty() {
+                return (false, "task must not be empty".to_string(), None);
+            }
+            let Some(parent) = ctx else {
+                return (false, "spawn_subagent requires an active agent run".to_string(), None);
+            };
+            if parent.depth >= 2 {
+                return (false, "subagent depth limit reached (max 2)".to_string(), None);
+            }
+            let sub_effort = {
+                let e = rel_str("effort");
+                if e.is_empty() { parent.effort.clone() } else { e }
+            };
+            let sub_ctx = AgentCtx {
+                base_url: parent.base_url.clone(),
+                api_key: parent.api_key.clone(),
+                model: parent.model.clone(),
+                effort: sub_effort,
+                depth: parent.depth + 1,
+            };
+            let root_clone = root.clone();
+            let summary = run_agent_loop(ws, &sub_ctx, &task, auto_apply, &root_clone);
+            match summary {
+                Ok((text, touched)) => {
+                    let touched_path = touched.first().cloned();
+                    (
+                        true,
+                        Json::obj([
+                            ("status", "subagent_done".into()),
+                            ("depth", (sub_ctx.depth as f64).into()),
+                            ("summary", text.into()),
+                            ("touched_files", Json::Array(touched.into_iter().map(Json::from).collect())),
+                        ])
+                        .to_compact_string(),
+                        touched_path.map(|p| (p, "subagent".to_string())),
+                    )
+                }
+                Err(e) => (false, format!("subagent failed: {e}"), None),
+            }
         }
         "create_npc" => {
             if !auto_apply {
@@ -2908,6 +3146,99 @@ fn execute_agent_tool(
     }
 }
 
+/// Runs one complete agent loop for a single task (used by subagents).
+/// `ws` is already locked by the caller; HTTP calls happen with the lock held
+/// only around tool execution in the top-level chat command — here the caller
+/// passes its locked workspace, so tool calls reuse the same lock.
+fn run_agent_loop(
+    ws: &mut Workspace,
+    ctx: &AgentCtx,
+    task: &str,
+    auto_apply: bool,
+    root: &std::path::Path,
+) -> Result<(String, Vec<String>), String> {
+    let url = format!("{}/chat/completions", ai_agent::normalize_base_url(&ctx.base_url));
+    let preset = ai_agent::Effort::parse(&ctx.effort);
+    let temp = preset.temperature(0.2);
+    let scene_path = resolve_scene_rel(root);
+    let proj_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "game".to_string());
+    let sys = format!(
+        "{}\nYou are a subagent (depth {}). Work autonomously with your tools, then reply with a concise summary of what you found or changed. Do not ask the user questions.",
+        ai_agent::default_system_prompt(&proj_name, &scene_path),
+        ctx.depth
+    );
+    let mut api_messages: Vec<Json> = vec![
+        Json::obj([("role", "system".into()), ("content", sys.into())]),
+        Json::obj([("role", "user".into()), ("content", task.to_string().into())]),
+    ];
+    let mut touched: Vec<String> = Vec::new();
+    let mut final_text = String::new();
+    for _round in 0..preset.max_rounds() {
+        let req_body = ai_agent::build_chat_request_effort(&ctx.model, &api_messages, temp, true, &ctx.effort)
+            .to_compact_string();
+        let raw = curl_http_json(&url, &ctx.api_key, Some(&req_body), 90)?;
+        let reply = ai_agent::parse_chat_response(&raw)?;
+        if reply.tool_calls.is_empty() {
+            final_text = reply.content;
+            break;
+        }
+        let assistant_tool_calls = Json::Array(
+            reply
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    Json::obj([
+                        ("id", tc.id.clone().into()),
+                        ("type", "function".into()),
+                        (
+                            "function",
+                            Json::obj([
+                                ("name", tc.name.clone().into()),
+                                ("arguments", tc.arguments_raw.clone().into()),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+        api_messages.push(Json::obj([
+            ("role", "assistant".into()),
+            (
+                "content",
+                if reply.content.is_empty() { Json::Null } else { reply.content.clone().into() },
+            ),
+            ("tool_calls", assistant_tool_calls),
+        ]));
+        for tc in &reply.tool_calls {
+            let args = tc.parsed_args();
+            let (ok, result_text, touched_one) =
+                execute_agent_tool_ctx(ws, &tc.name, &args, auto_apply, Some(ctx));
+            if let Some((path, _action)) = touched_one {
+                if !touched.contains(&path) {
+                    touched.push(path);
+                }
+            }
+            api_messages.push(Json::obj([
+                ("role", "tool".into()),
+                ("tool_call_id", tc.id.clone().into()),
+                ("content", result_text.into()),
+            ]));
+            let _ = ok;
+        }
+        final_text = reply.content;
+    }
+    if final_text.trim().is_empty() {
+        final_text = format!(
+            "Subagent finished. Touched files: {}",
+            if touched.is_empty() { "(none)".to_string() } else { touched.join(", ") }
+        );
+    }
+    Ok((final_text, touched))
+}
+
 #[tauri::command]
 fn ai_agent_models(base_url: String, api_key: String) -> Result<String, String> {
     let url = format!("{}/models", ai_agent::normalize_base_url(&base_url));
@@ -2930,6 +3261,7 @@ fn ai_agent_chat(
     messages_json: String,
     temperature: Option<f32>,
     auto_apply: Option<bool>,
+    effort: Option<String>,
 ) -> Result<String, String> {
     let model = model.trim().to_string();
     if model.is_empty() {
@@ -2938,6 +3270,15 @@ fn ai_agent_chat(
     let url = format!("{}/chat/completions", ai_agent::normalize_base_url(&base_url));
     let apply_edits = auto_apply.unwrap_or(true);
     let temp = temperature.unwrap_or(0.2);
+    let effort_str = effort.unwrap_or_default();
+    let preset = ai_agent::Effort::parse(&effort_str);
+    let agent_ctx = AgentCtx {
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+        model: model.clone(),
+        effort: effort_str.clone(),
+        depth: 0,
+    };
 
     let parsed_history = Json::parse(&messages_json)
         .map_err(|e| format!("invalid messages_json: {e}"))?;
@@ -2979,9 +3320,9 @@ fn ai_agent_chat(
     let mut final_reason = "stop".to_string();
     let mut rounds = 0usize;
 
-    for round in 0..8 {
+    for round in 0..preset.max_rounds() {
         rounds = round + 1;
-        let req_body = ai_agent::build_chat_request(&model, &api_messages, temp, true).to_compact_string();
+        let req_body = ai_agent::build_chat_request_effort(&model, &api_messages, temp, true, &effort_str).to_compact_string();
         let raw = curl_http_json(&url, &api_key, Some(&req_body), 90)?;
         let reply = ai_agent::parse_chat_response(&raw)?;
         if !reply.model.is_empty() {
@@ -3022,7 +3363,7 @@ fn ai_agent_chat(
             let args = tc.parsed_args();
             let (ok, result_text, touched) = {
                 let mut ws = state.lock().unwrap();
-                execute_agent_tool(&mut ws, &tc.name, &args, apply_edits)
+                execute_agent_tool_ctx(&mut ws, &tc.name, &args, apply_edits, Some(&agent_ctx))
             };
             let preview: String = result_text.chars().take(280).collect();
             tool_events.push(Json::obj([

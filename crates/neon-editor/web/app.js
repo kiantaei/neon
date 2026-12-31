@@ -3985,12 +3985,41 @@ function saveAiConfig(silent = false) {
     model: ($('aiModel')?.value || '').trim() || 'gpt-4o-mini',
     autoApply: $('aiAutoApply') ? !!$('aiAutoApply').checked : true,
     temperature: Math.max(0, Math.min(2, Number($('aiTemp')?.value ?? 0.2))),
+    effort: aiEffort,
     systemPrompt: $('aiSystemPrompt')?.value || '',
   }
   localStorage.setItem(AI_CFG_KEY, JSON.stringify(cfg))
   updateAiBadge(cfg)
   if (!silent) toast('AI Agent settings saved locally', 'ok')
   return cfg
+}
+
+let aiEffort = ''
+function setAiEffort(effort, silentSave = true) {
+  aiEffort = ['low', 'medium', 'high'].includes(String(effort || '').toLowerCase()) ? String(effort).toLowerCase() : ''
+  for (const btn of document.querySelectorAll('#aiEffortRow button[data-effort]')) {
+    btn.classList.toggle('active', (btn.dataset.effort || '') === aiEffort)
+  }
+  const hint = $('aiEffortHint')
+  if (hint) {
+    hint.textContent = aiEffort === 'low'
+      ? 'Low: fast answers, 4 tool rounds, temp 0.1.'
+      : aiEffort === 'medium'
+        ? 'Medium: balanced, 8 tool rounds.'
+        : aiEffort === 'high'
+          ? 'High: deep work, 14 tool rounds, reasoning_effort sent to o-series/GPT-5 style models.'
+          : 'Default = provider behavior. Low/Medium/High also enable subagent delegation depth.'
+  }
+  if (!silentSave) saveAiConfig(true)
+}
+function syncAiModelSelect(model) {
+  const sel = $('aiModelSelect')
+  if (!sel) return
+  const value = model || $('aiModel')?.value?.trim() || ''
+  if (value && ![...sel.options].some(o => o.value === value)) {
+    sel.append(new Option(value, value))
+  }
+  sel.value = value
 }
 
 function updateAiBadge(cfg = loadAiConfig()) {
@@ -4014,6 +4043,8 @@ function initAiPane() {
   if ($('aiAutoApply') && typeof cfg.autoApply === 'boolean') $('aiAutoApply').checked = cfg.autoApply
   if ($('aiTemp') && Number.isFinite(cfg.temperature)) $('aiTemp').value = String(cfg.temperature)
   if ($('aiSystemPrompt') && typeof cfg.systemPrompt === 'string') $('aiSystemPrompt').value = cfg.systemPrompt
+  setAiEffort(cfg.effort || '', true)
+  syncAiModelSelect(cfg.model || '')
   updateAiBadge(cfg)
   if ((cfg.apiKey || /localhost|127\.0\.0\.1/i.test(cfg.baseUrl || '')) && $('aiSettingsCard')) {
     $('aiSettingsCard').hidden = true
@@ -4079,7 +4110,7 @@ function renderAiMessages() {
         const row = document.createElement('div')
         row.className = 'ai-tool-row ' + (ev.ok ? 'ok' : 'fail')
         const nm = document.createElement('strong')
-        nm.textContent = ev.name
+        nm.textContent = ev.name === 'spawn_subagent' ? '🤖 subagent' : ev.name
         const detTxt = document.createElement('span')
         detTxt.textContent = `${ev.ok ? 'OK' : 'ERR'} · ${ev.preview || ev.args || ''}`
         row.append(nm, detTxt)
@@ -4130,7 +4161,14 @@ async function fetchAiModels() {
       return opt
     }))
   }
+  const sel = $('aiModelSelect')
+  if (sel) {
+    sel.replaceChildren(new Option(models.length ? '— Pick a model —' : 'No models returned', ''))
+    for (const id of models) sel.append(new Option(id, id))
+    sel.value = $('aiModel')?.value?.trim() || ''
+  }
   if (models.length && !$('aiModel').value.trim()) $('aiModel').value = models[0]
+  syncAiModelSelect($('aiModel')?.value || '')
   saveAiConfig(true)
   toast(`Loaded ${models.length} model(s) from ${res.base_url}`, 'ok')
   status(`Loaded ${models.length} model(s)`)
@@ -4166,6 +4204,7 @@ async function sendAiPrompt(overrideText = '') {
       messagesJson: JSON.stringify(wire),
       temperature: cfg.temperature,
       autoApply: cfg.autoApply,
+      effort: cfg.effort || null,
     }))
     aiHistory.push({
       role: 'assistant',
@@ -4211,6 +4250,24 @@ $('aiSettingsToggleBtn')?.addEventListener('click', () => {
 })
 $('aiSaveCfgBtn')?.addEventListener('click', () => saveAiConfig(false))
 $('aiFetchModelsBtn')?.addEventListener('click', run(fetchAiModels))
+for (const btn of document.querySelectorAll('#aiEffortRow button[data-effort]')) {
+  btn.addEventListener('click', () => {
+    setAiEffort(btn.dataset.effort || '', false)
+    toast(`AI effort: ${aiEffort || 'default'}`, 'ok')
+  })
+}
+$('aiModelSelect')?.addEventListener('change', e => {
+  const value = e.target.value
+  if (!value) return
+  if ($('aiModel')) $('aiModel').value = value
+  saveAiConfig(true)
+  updateAiBadge(loadAiConfig())
+  toast(`Model selected: ${value}`, 'ok')
+})
+$('aiModel')?.addEventListener('change', () => {
+  syncAiModelSelect($('aiModel')?.value?.trim() || '')
+  saveAiConfig(true)
+})
 $('aiKeyRevealBtn')?.addEventListener('click', () => {
   const inp = $('aiApiKey')
   if (!inp) return

@@ -2390,6 +2390,10 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
 .ai-key-row { display: flex; gap: 5px; align-items: center }
 .ai-key-row input { flex: 1; min-width: 0 }
 .ai-cfg-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.ai-model-select { width: 100%; margin-top: 5px; height: 28px; font: 12px var(--font-mono) }
+.ai-hint { font-size: 10.5px; color: var(--muted); line-height: 1.35 }
+.ai-effort-row { display: flex; gap: 5px; flex-wrap: wrap; align-items: center }
+.ai-effort-row .ins-chip.active { background: var(--accent); color: #fff; border-color: transparent }
 .ai-sys-prompt {
   width: 100%;
   font: 12px/1.4 var(--font-mono);

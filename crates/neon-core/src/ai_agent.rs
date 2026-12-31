@@ -108,10 +108,11 @@ pub fn default_system_prompt(project_name: &str, scene_path: &str) -> String {
          You can directly inspect, create, and edit game files (C++, headers, GLSL shaders, \
          .scene.json levels, .triggers.json logic graphs, NPC configs, and assets) using your tools.\n\
          Workflow:\n\
-         1. Inspect relevant files first with list_files / read_file / search_files before editing.\n\
-         2. Make clean, minimal, working edits with edit_file or write_file.\n\
+         1. Inspect relevant files first with list_files / read_file / search_files / outline_file before editing. Use read_file with line ranges for big files instead of reading everything at once.\n\
+         2. Make clean, minimal, working edits: edit_file for one precise change, bulk_edit for several anchored changes in one file, bulk_replace for the same rename/replace across many files, and write_file only for new files or full rewrites.\n\
          3. For NPCs, playtesting, profiling, or 8 GB / iGPU tuning, use create_npc, run_playtest, get_profiler, and run_auto_tuner.\n\
-         4. Summarize exactly which files you created or changed and any next step the user can click or test.\n\
+         4. For large or parallel work (inspect many files, fix several systems), delegate a focused subtask with spawn_subagent: give it a self-contained task and it returns a summary you can act on.\n\
+         5. Summarize exactly which files you created or changed and any next step the user can click or test.\n\
          Keep responses concise, practical, and grounded in tool output."
     )
 }
@@ -157,7 +158,7 @@ pub fn tool_definitions() -> Json {
         ),
         fn_tool(
             "read_file",
-            "Read text contents of a project file with optional 1-indexed line range.",
+            "Read text contents of a project file with optional 1-indexed line range. For large files, request start_line/end_line windows instead of the whole file.",
             Json::obj([
                 (
                     "path",
@@ -174,6 +175,24 @@ pub fn tool_definitions() -> Json {
                     "end_line",
                     Json::obj([("type", "integer".into()), ("description", "Optional end line (1-based).".into())]),
                 ),
+                (
+                    "context_lines",
+                    Json::obj([("type", "integer".into()), ("description", "Optional: also include this many lines around the range (default 0).".into())]),
+                ),
+            ]),
+            &["path"],
+        ),
+        fn_tool(
+            "outline_file",
+            "List declarations (functions, classes, structs, enums) in a source file with line numbers, without reading the whole file. Great for navigating big C++/Rust/JS files.",
+            Json::obj([
+                (
+                    "path",
+                    Json::obj([
+                        ("type", "string".into()),
+                        ("description", "Relative path inside project.".into()),
+                    ]),
+                ),
             ]),
             &["path"],
         ),
@@ -188,13 +207,58 @@ pub fn tool_definitions() -> Json {
         ),
         fn_tool(
             "edit_file",
-            "Replace an exact unique substring inside an existing project file.",
+            "Replace one exact anchored substring in an existing file. If old_text is not unique, include surrounding context lines until it matches exactly once.",
             Json::obj([
                 ("path", Json::obj([("type", "string".into()), ("description", "Relative path inside project.".into())])),
                 ("old_text", Json::obj([("type", "string".into()), ("description", "Exact existing text to replace.".into())])),
                 ("new_text", Json::obj([("type", "string".into()), ("description", "Replacement text.".into())])),
             ]),
             &["path", "old_text", "new_text"],
+        ),
+        fn_tool(
+            "bulk_edit",
+            "Apply several anchored replacements to ONE file in a single call. Each edit must match exactly once; all edits are validated before any write, so a bad anchor aborts the whole batch.",
+            Json::obj([
+                ("path", Json::obj([("type", "string".into()), ("description", "Relative path inside project.".into())])),
+                (
+                    "edits",
+                    Json::obj([
+                        (
+                            "type",
+                            "array".into(),
+                        ),
+                        (
+                            "description",
+                            "Array of {old_text, new_text} objects.".into(),
+                        ),
+                        (
+                            "items",
+                            Json::obj([
+                                ("type", "object".into()),
+                                (
+                                    "properties",
+                                    Json::obj([
+                                        ("old_text", Json::obj([("type", "string".into())])),
+                                        ("new_text", Json::obj([("type", "string".into())])),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+            &["path", "edits"],
+        ),
+        fn_tool(
+            "bulk_replace",
+            "Replace every occurrence of old_text with new_text across matching project files (optional glob filter like *.cpp or src/*). Returns per-file counts.",
+            Json::obj([
+                ("old_text", Json::obj([("type", "string".into()), ("description", "Exact text to replace everywhere.".into())])),
+                ("new_text", Json::obj([("type", "string".into()), ("description", "Replacement text.".into())])),
+                ("path_glob", Json::obj([("type", "string".into()), ("description", "Optional glob like *.cpp, src/*, engine/**.".into())])),
+                ("dry_run", Json::obj([("type", "boolean".into()), ("description", "If true, only report matches without writing.".into())])),
+            ]),
+            &["old_text", "new_text"],
         ),
         fn_tool(
             "search_files",
@@ -204,6 +268,15 @@ pub fn tool_definitions() -> Json {
                 Json::obj([("type", "string".into()), ("description", "Search text.".into())]),
             )]),
             &["query"],
+        ),
+        fn_tool(
+            "spawn_subagent",
+            "Delegate a focused subtask to a subagent that runs its own tool loop (read/search/edit/playtest) and returns a summary. Use for parallel inspection or a well-scoped fix while you keep coordinating.",
+            Json::obj([
+                ("task", Json::obj([("type", "string".into()), ("description", "Self-contained task description with goals, relevant paths, and expected output.".into())])),
+                ("effort", Json::obj([("type", "string".into()), ("description", "Optional effort preset: low, medium, high (default medium).".into())])),
+            ]),
+            &["task"],
         ),
         fn_tool(
             "create_npc",
@@ -288,16 +361,219 @@ pub fn build_chat_request(
     temperature: f32,
     use_tools: bool,
 ) -> Json {
+    build_chat_request_effort(model, messages, temperature, use_tools, "")
+}
+
+/// Effort preset ("", "low", "medium", "high") controlling reasoning depth and tool rounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Effort::Low,
+            "medium" | "med" | "normal" => Effort::Medium,
+            "high" => Effort::High,
+            _ => Effort::Default,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Effort::Default => "default",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+
+    /// Max tool rounds for the agent loop.
+    pub fn max_rounds(&self) -> usize {
+        match self {
+            Effort::Default | Effort::Medium => 8,
+            Effort::Low => 4,
+            Effort::High => 14,
+        }
+    }
+
+    /// Temperature used when the user picks an effort preset explicitly.
+    pub fn temperature(&self, fallback: f32) -> f32 {
+        match self {
+            Effort::Low => 0.1,
+            Effort::High => 0.4,
+            _ => fallback,
+        }
+    }
+
+    /// `reasoning_effort` value sent to reasoning-capable providers (empty = omit).
+    pub fn reasoning_effort(&self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Default => "",
+        }
+    }
+}
+
+/// Builds a chat request with an effort preset applied.
+///
+/// Reasoning models (OpenAI o-series/gpt-5, OpenRouter reasoning models) accept
+/// `reasoning_effort`; non-reasoning providers ignore unknown fields or reject
+/// them, so we only send it for model ids that look reasoning-capable.
+pub fn build_chat_request_effort(
+    model: &str,
+    messages: &[Json],
+    temperature: f32,
+    use_tools: bool,
+    effort: &str,
+) -> Json {
+    let preset = Effort::parse(effort);
     let mut body = Json::obj([
         ("model", model.trim().into()),
         ("messages", Json::Array(messages.to_vec())),
-        ("temperature", Json::number(temperature.clamp(0.0, 2.0) as f64)),
+        (
+            "temperature",
+            Json::number(preset.temperature(temperature).clamp(0.0, 2.0) as f64),
+        ),
     ]);
+    if !preset.reasoning_effort().is_empty() && model_looks_reasoning(model) {
+        body.set("reasoning_effort", preset.reasoning_effort().into());
+    }
     if use_tools {
         body.set("tools", tool_definitions());
         body.set("tool_choice", "auto".into());
     }
     body
+}
+
+/// Heuristic: does this model id accept `reasoning_effort`?
+pub fn model_looks_reasoning(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let short = m.rsplit('/').next().unwrap_or(&m);
+    short.starts_with("o1")
+        || short.starts_with("o3")
+        || short.starts_with("o4")
+        || short.starts_with("gpt-5")
+        || short.contains("reason")
+        || short.contains("thinking")
+        || short.contains("deep-research")
+        || short.contains("qwq")
+}
+
+/// Lists declaration lines (functions/classes/structs/enums) in a source text.
+/// Returns `(line_number_1_based, trimmed_line)` pairs, capped for safety.
+pub fn outline_source(text: &str, max_items: usize) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        if is_declaration_line(line) {
+            out.push((i + 1, line.chars().take(160).collect()));
+            if out.len() >= max_items.max(1) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_declaration_line(line: &str) -> bool {
+    // C++ / C / JS / TS / Python declarations.
+    for kw in [
+        "class ",
+        "struct ",
+        "enum ",
+        "namespace ",
+        "template<",
+        "typedef ",
+        "using ",
+        "def ",
+        "function ",
+        "pub fn ",
+        "fn ",
+        "impl ",
+        "trait ",
+    ] {
+        if line.starts_with(kw) {
+            return true;
+        }
+    }
+    // Rust: `pub async fn`, `async fn`, `pub(crate) fn`.
+    if line.contains(" fn ") && (line.starts_with("pub ") || line.starts_with("async ")) {
+        return true;
+    }
+    // Method/function definitions: `name(args) {` or `name(args) const {` with a
+    // plausible identifier before the parenthesis (skips control flow keywords).
+    if let Some(open) = line.find('(') {
+        let head = line[..open].trim_end();
+        if let Some(name) = head.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':').next() {
+            if !name.is_empty()
+                && !matches!(
+                    name,
+                    "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof"
+                )
+                && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                let tail = &line[open..];
+                if tail.contains(')') && (tail.contains('{') || tail.trim_end().ends_with(';') == false) {
+                    // Heuristic: definition-like lines end with `{` or `)`/`const {`.
+                    let t = tail.trim_end();
+                    if t.ends_with('{') || t.ends_with("const {") || t.ends_with("noexcept {") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Minimal glob matcher supporting `*` and `**` over forward-slash paths.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let p = path.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return true;
+    }
+    glob_match_here(pat.as_bytes(), p.as_bytes())
+}
+
+fn glob_match_here(pat: &[u8], text: &[u8]) -> bool {
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    if pat.starts_with(b"**/") {
+        // `**/` matches zero or more leading segments.
+        if glob_match_here(&pat[3..], text) {
+            return true;
+        }
+        return !text.is_empty() && glob_match_here(pat, &text[1..]);
+    }
+    if pat.starts_with(b"**") {
+        // Trailing or embedded `**` matches any run of characters, including `/`.
+        if glob_match_here(&pat[2..], text) {
+            return true;
+        }
+        return !text.is_empty() && glob_match_here(pat, &text[1..]);
+    }
+    if pat[0] == b'*' {
+        if glob_match_here(&pat[1..], text) {
+            return true;
+        }
+        return !text.is_empty() && text[0] != b'/' && glob_match_here(pat, &text[1..]);
+    }
+    if text.is_empty() || pat[0] != text[0] {
+        return false;
+    }
+    glob_match_here(&pat[1..], &text[1..])
 }
 
 /// Extracts a clean sorted list of model IDs from `GET {base_url}/models`.
@@ -543,5 +819,63 @@ mod tests {
         assert!(cfg.contains("Authorization: Bearer sk-test-123"));
         assert!(cfg.contains("request = \"POST\""));
         assert!(cfg.contains("data-binary = \"@/tmp/body.json\""));
+    }
+
+    #[test]
+    fn effort_presets_map_to_rounds_and_temperature() {
+        assert_eq!(Effort::parse("").label(), "default");
+        assert_eq!(Effort::parse("LOW").max_rounds(), 4);
+        assert_eq!(Effort::parse("medium").max_rounds(), 8);
+        assert_eq!(Effort::parse("high").max_rounds(), 14);
+        assert_eq!(Effort::parse("high").reasoning_effort(), "high");
+        assert_eq!(Effort::parse("low").temperature(0.2), 0.1);
+        assert_eq!(Effort::parse("").temperature(0.2), 0.2);
+        assert!(model_looks_reasoning("o3-mini"));
+        assert!(model_looks_reasoning("openai/gpt-5"));
+        assert!(!model_looks_reasoning("gpt-4o-mini"));
+        assert!(!model_looks_reasoning("qwen2.5-coder:7b"));
+        let body = build_chat_request_effort("o3-mini", &[Json::object()], 0.2, false, "high");
+        assert_eq!(body.get("reasoning_effort").and_then(Json::as_str), Some("high"));
+        let plain = build_chat_request_effort("gpt-4o-mini", &[Json::object()], 0.2, false, "high");
+        assert!(plain.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn outlines_declarations_with_line_numbers() {
+        let src = "class Foo {\npublic:\n    void bar(int x) {\n    }\n};\nfn main() {\n}\n";
+        let outline = outline_source(src, 50);
+        assert!(outline.iter().any(|(n, s)| *n == 1 && s.contains("class Foo")));
+        assert!(outline.iter().any(|(_, s)| s.contains("bar(int x)")));
+        assert!(outline.iter().any(|(n, s)| *n == 6 && s.contains("fn main")));
+    }
+
+    #[test]
+    fn glob_matching_supports_stars() {
+        assert!(glob_matches("*.cpp", "main.cpp"));
+        assert!(!glob_matches("*.cpp", "src/main.cpp"));
+        assert!(glob_matches("src/*", "src/main.cpp"));
+        assert!(glob_matches("src/**", "src/deep/main.cpp"));
+        assert!(glob_matches("**/*.rs", "crates/core/src/lib.rs"));
+        assert!(glob_matches("", "anything.txt"));
+        assert!(!glob_matches("*.h", "main.cpp"));
+    }
+
+    #[test]
+    fn tool_definitions_include_subagent_and_bulk_editors() {
+        let tools = tool_definitions();
+        let names: Vec<String> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Json::as_str)
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        for expected in ["spawn_subagent", "bulk_edit", "bulk_replace", "outline_file"] {
+            assert!(names.iter().any(|n| n == expected), "missing tool {expected}");
+        }
     }
 }
