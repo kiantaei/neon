@@ -20,6 +20,7 @@ use neon_core::{
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     shadergraph::{EvalContext, ShaderGraph},
+    speech,
     tools::{self, HotReloadTracker, TriggerGraph},
     tracker::TrackerConfig,
     viewport::{self, Camera, Vec3},
@@ -3584,6 +3585,10 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             shadergraph_compile,
             shadergraph_preview,
             shadergraph_list
+            ,
+            speech_voices,
+            speech_generate,
+            speech_list
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -4258,6 +4263,291 @@ fn shadergraph_list(state: Editor) -> Result<String, String> {
     let count = files.len();
     Ok(Json::obj([
         ("folder", "logic/shaders".into()),
+        ("count", Json::number(count as f64)),
+        ("files", Json::Array(files)),
+    ])
+    .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Speech Creator pane: ElevenLabs text-to-speech. The user's ElevenLabs API
+// key is entered in the pane and passed in per call (kept only in the IDE's
+// local storage, like the AI agent key); it is never written into the
+// project or the exported game. Generated audio is saved as a native MP3 in
+// the project (default assets/audio/voice/<stem>.mp3) so the Dialogue
+// editor can attach it to lines and the native export ships it as media.
+// ---------------------------------------------------------------------------
+
+fn speech_check_key(api_key: &str) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(
+            "Paste your ElevenLabs API key in the Speech Creator pane first (it stays only in this IDE)."
+                .to_string(),
+        );
+    }
+    Ok(key.to_string())
+}
+
+/// Runs curl with a config read from stdin. `extra_cfg` carries the request
+/// lines (headers, method, body file, output file). Returns stdout.
+fn run_curl_config(extra_cfg: &str, timeout_secs: u32) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let cfg = format!(
+        "max-time = {}\nconnect-timeout = 15\nsilent\nshow-error\nlocation\n{extra_cfg}",
+        timeout_secs.clamp(5, 300)
+    );
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut child = Command::new(curl_bin)
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {curl_bin} (is curl installed?): {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .map_err(|e| format!("failed to pass request config to curl: {e}"))?;
+    }
+    let output = child.wait_with_output().map_err(|e| format!("curl failed: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("ElevenLabs request failed (exit {})", output.status)
+        } else {
+            format!("ElevenLabs request failed: {err}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn curl_cfg_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "")
+        .replace('\r', "")
+}
+
+/// Fetches the user's ElevenLabs voice library (`GET /v1/voices`) so the
+/// pane can offer their own voices alongside the built-in presets.
+#[tauri::command]
+fn speech_voices(api_key: String, base_url: Option<String>) -> Result<String, String> {
+    let key = speech_check_key(&api_key)?;
+    let base = base_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| speech::ELEVENLABS_BASE_URL.to_string());
+    let url = speech::voices_url(&base);
+    let cfg = format!(
+        "url = \"{}\"\nheader = \"xi-api-key: {}\"\nrequest = \"GET\"\n",
+        curl_cfg_escape(&url),
+        curl_cfg_escape(&key)
+    );
+    let raw = run_curl_config(&cfg, 25)?;
+    let voices = speech::parse_voices_response(&raw);
+    if voices.is_empty() && !raw.contains("voice_id") {
+        let detail: String = raw.chars().take(300).collect();
+        if !detail.trim().is_empty() {
+            return Err(format!("ElevenLabs voices request failed: {detail}"));
+        }
+    }
+    Ok(Json::obj([
+        (
+            "voices",
+            Json::Array(
+                voices
+                    .iter()
+                    .map(|v| {
+                        Json::obj([
+                            ("id", v.id.clone().into()),
+                            ("name", v.name.clone().into()),
+                            ("category", v.category.clone().into()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("count", Json::number(voices.len() as f64)),
+    ])
+    .to_compact_string())
+}
+
+/// Generates speech for one prompt line with ElevenLabs TTS and saves the
+/// MP3 into the project (default `assets/audio/voice/<stem>.mp3`, or a
+/// custom project-relative `out_path`). Returns the saved project-relative
+/// path so the Dialogue editor can attach it to a line.
+#[tauri::command]
+fn speech_generate(
+    state: Editor,
+    api_key: String,
+    base_url: Option<String>,
+    voice_id: String,
+    model_id: Option<String>,
+    text: String,
+    settings_json: Option<String>,
+    file_name: Option<String>,
+    out_path: Option<String>,
+) -> Result<String, String> {
+    let key = speech_check_key(&api_key)?;
+    let voice = voice_id.trim();
+    if voice.is_empty() {
+        return Err("Choose a voice (or paste a voice id from your ElevenLabs library).".to_string());
+    }
+    let prompt = text.trim();
+    if prompt.is_empty() {
+        return Err("Write the line of dialogue to speak first.".to_string());
+    }
+    let settings = match &settings_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = Json::parse(raw).map_err(|e| format!("invalid voice settings: {e}"))?;
+            let num = |k: &str, d: f32| {
+                parsed
+                    .get(k)
+                    .and_then(Json::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(d)
+            };
+            speech::VoiceSettings {
+                stability: num("stability", 0.5),
+                similarity_boost: num("similarity_boost", 0.75),
+                style: num("style", 0.0),
+                use_speaker_boost: parsed
+                    .get("use_speaker_boost")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true),
+                speed: num("speed", 1.0),
+            }
+            .clamped()
+        }
+        _ => speech::VoiceSettings::default(),
+    };
+    let base = base_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| speech::ELEVENLABS_BASE_URL.to_string());
+    let url = speech::tts_url(&base, voice);
+    let model = model_id.unwrap_or_default();
+    let body = speech::build_tts_request(prompt, &model, &settings).to_compact_string();
+
+    let rel = match out_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => {
+            let clean = clean_relative_path(&p)?;
+            if !clean.to_string_lossy().to_ascii_lowercase().ends_with(".mp3") {
+                return Err("Speech output path must end in .mp3".to_string());
+            }
+            clean
+        }
+        None => {
+            let stem = match file_name.filter(|s| !s.trim().is_empty()) {
+                Some(n) => speech::audio_file_stem(&n),
+                None => speech::audio_file_stem(prompt),
+            };
+            PathBuf::from(format!("assets/audio/voice/{stem}.mp3"))
+        }
+    };
+
+    let (dest, rel_string) = {
+        let ws = state.lock().unwrap();
+        let dest = ws.project.root().join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let canonical_parent = dest
+            .parent()
+            .ok_or("Invalid speech output path")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        if !canonical_parent.starts_with(ws.project.root()) {
+            return Err("Speech output path escapes the project folder".into());
+        }
+        (dest, rel.to_string_lossy().replace('\\', "/"))
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_body = std::env::temp_dir().join(format!(
+        "neon_speech_{}_{}.json",
+        std::process::id(),
+        stamp
+    ));
+    fs::write(&tmp_body, &body).map_err(|e| format!("failed to write temp request body: {e}"))?;
+    let cfg = format!(
+        "url = \"{}\"\nheader = \"Content-Type: application/json\"\nheader = \"xi-api-key: {}\"\nrequest = \"POST\"\ndata-binary = \"@{}\"\noutput = \"{}\"\nwrite-out = \"%{{http_code}}\"\n",
+        curl_cfg_escape(&url),
+        curl_cfg_escape(&key),
+        curl_cfg_escape(&tmp_body.to_string_lossy()),
+        curl_cfg_escape(&dest.to_string_lossy())
+    );
+    let outcome = run_curl_config(&cfg, 180);
+    let _ = fs::remove_file(&tmp_body);
+    let stdout = outcome?;
+    let code = stdout.trim().to_string();
+    if code != "200" {
+        let detail = fs::read_to_string(&dest).unwrap_or_default();
+        let detail: String = detail.chars().take(400).collect();
+        let _ = fs::remove_file(&dest);
+        return Err(format!(
+            "ElevenLabs returned HTTP {code}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+
+    let bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    if bytes == 0 {
+        return Err("ElevenLabs returned no audio data".to_string());
+    }
+    Ok(Json::obj([
+        ("path", rel_string.clone().into()),
+        ("voice_id", voice.to_string().into()),
+        ("model_id", Json::from(model.trim())),
+        ("bytes", Json::number(bytes as f64)),
+        ("chars", Json::number(prompt.chars().count() as f64)),
+    ])
+    .to_compact_string())
+}
+
+/// Lists generated speech files in the project (mp3/wav/ogg/flac/m4a) so the
+/// pane can show what already exists.
+#[tauri::command]
+fn speech_list(state: Editor) -> Result<String, String> {
+    const AUDIO_EXTS: &[&str] = &["mp3", "wav", "ogg", "flac", "m4a"];
+    let ws = state.lock().unwrap();
+    let mut files: Vec<Json> = Vec::new();
+    for entry in ws.project.tree() {
+        if entry.is_dir {
+            continue;
+        }
+        let ext = entry
+            .path
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !AUDIO_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let size = fs::metadata(ws.project.root().join(&entry.relative))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        files.push(Json::obj([
+            ("path", entry.relative.clone().into()),
+            ("bytes", Json::number(size as f64)),
+        ]));
+    }
+    files.sort_by(|a, b| {
+        let an = a.get("path").and_then(Json::as_str).unwrap_or("");
+        let bn = b.get("path").and_then(Json::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+    let count = files.len();
+    Ok(Json::obj([
+        ("folder", "assets/audio/voice".into()),
         ("count", Json::number(count as f64)),
         ("files", Json::Array(files)),
     ])

@@ -1629,6 +1629,7 @@ function switchPane(id) {
   if (id === 'gameplay') run(initGameplayPane)()
   if (id === 'plugins') run(initPluginsPane)()
   if (id === 'shadergraph') run(initShaderGraphPane)()
+  if (id === 'speech') run(initSpeechPane)()
   inspector()
   renderF3()
 }
@@ -3075,6 +3076,7 @@ const commandCatalog = [
   ['Pane: Game Systems — Combat, Inventory, Music, Destructibles, Achievements & Saves', 'Ctrl+Shift+G', () => switchPane('gameplay')],
   ['Pane: Plugins — Native C++ Plugin DLLs', '', () => switchPane('plugins')],
   ['Pane: Shader Graphs — Visual Material Node Editor', '', () => switchPane('shadergraph')],
+  ['Pane: Speech Creator — ElevenLabs Voices for Dialogue', '', () => switchPane('speech')],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],

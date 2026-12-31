@@ -153,3 +153,4 @@ cargo run --bin neon-editor -- --smoke-test
 cargo run --bin neon-mcp -- --selftest
 ```
    - `logic/shaders/` (your visual shader graphs, compiled by the native renderer at load), when the **Visual Shader Graphs** system is ticked in the export chooser — see [Visual Shader Graphs](SHADER_GRAPH.md)
+   - `assets/audio/voice/` (ElevenLabs speech MP3s generated in the Speech Creator pane — your API key never ships, only the audio files), with the **Media** system ticked — see [Speech Creator](SPEECH.md)

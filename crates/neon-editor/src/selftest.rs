@@ -387,6 +387,48 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         shadergraph_ok,
         "water/lava presets validate and compile to clamped native PBR".to_string(),
     ));
+    let speech_ok = {
+        let req = neon_core::speech::build_tts_request(
+            "  Halt! Who goes there?  ",
+            "",
+            &neon_core::speech::VoiceSettings {
+                stability: 9.0,
+                similarity_boost: 0.75,
+                style: 0.0,
+                use_speaker_boost: true,
+                speed: 99.0,
+            },
+        );
+        let voices = neon_core::speech::parse_voices_response(
+            r#"{"voices":[{"voice_id":"v1","name":"Guard","category":"cloned"}]}"#,
+        );
+        req.get("text").and_then(Json::as_str) == Some("Halt! Who goes there?")
+            && req.get("model_id").and_then(Json::as_str)
+                == Some("eleven_multilingual_v2")
+            && req
+                .get("voice_settings")
+                .and_then(|v| v.get("stability"))
+                .and_then(Json::as_f64)
+                == Some(1.0)
+            && req
+                .get("voice_settings")
+                .and_then(|v| v.get("speed"))
+                .and_then(Json::as_f64)
+                == Some(2.0)
+            && voices.len() == 1
+            && voices[0].name == "Guard"
+            && neon_core::speech::audio_file_stem("Guard: Halt!") == "guard-halt"
+            && neon_core::speech::tts_url(
+                "https://api.elevenlabs.io/v1/",
+                neon_core::speech::DEFAULT_VOICE_ID,
+            )
+            .ends_with("/text-to-speech/21m00Tcm4TlvDq8ikWAM")
+    };
+    checks.push(Check::new(
+        "speech creator (ElevenLabs)",
+        speech_ok,
+        "TTS request builds with clamped settings, voices parse, file stems slugify".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

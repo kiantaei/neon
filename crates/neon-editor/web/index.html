@@ -10,6 +10,7 @@
   <script defer src="gameplay.js"></script>
   <script defer src="plugins.js"></script>
   <script defer src="shadergraph.js"></script>
+  <script defer src="speech.js"></script>
 </head>
 <body>
   <header>
@@ -167,6 +168,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="6" r="2.2"/><circle cx="5" cy="18" r="2.2"/><circle cx="19" cy="12" r="2.2"/><path d="M7.2 6h6a2 2 0 012 2v2.8M7.2 18h6a2 2 0 002-2v-1.8"/></svg>
         <span>Shaders</span>
       </button>
+      <button data-pane="speech" title="Speech Creator — ElevenLabs voices (assets/audio/voice/)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 10v4h4l5 4V6l-5 4H4z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg>
+        <span>Speech</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -244,6 +249,7 @@
           <button data-pane="gameplay">Game Systems</button>
           <button data-pane="plugins">Plugins</button>
           <button data-pane="shadergraph">Shader Graphs</button>
+          <button data-pane="speech">Speech</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1443,6 +1449,83 @@
               <h5>Saved graphs (logic/shaders/)</h5>
               <div id="sgSavedList" class="gs-preview">No saved graphs listed yet.</div>
             </section>
+          </div>
+        </article>
+        <article id="speech" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Speech Creator — ElevenLabs Voices</h3>
+                <p>Generate spoken dialogue with ElevenLabs text-to-speech. Paste <strong>your own ElevenLabs API key</strong> right here — it is stored only in this IDE (like the AI Agent key), never written into your project, and never baked into the exported game. Each generated line saves as a native MP3 in <code>assets/audio/voice/</code>, ready to attach in the Dialogue editor, and ships in the native export like any other media.</p>
+              </div>
+              <span id="spBadge" class="pt-badge warning">Paste API key</span>
+            </div>
+            <div class="glass-grid">
+              <section class="glass-card">
+                <h4>ElevenLabs API key</h4>
+                <label>API key (kept only in this IDE)
+                  <input id="spApiKey" type="password" autocomplete="off" placeholder="sk_… paste your ElevenLabs API key" />
+                </label>
+                <label>Base URL
+                  <input id="spBaseUrl" type="text" value="https://api.elevenlabs.io/v1" />
+                </label>
+                <div class="gs-row">
+                  <button id="spSaveKey" class="mini-btn">Save key locally</button>
+                  <button id="spLoadVoicesBtn" class="mini-btn">Load my voices</button>
+                </div>
+                <p class="gs-note">Get a key at elevenlabs.io → Profile → API Keys. The key is sent only to ElevenLabs when you generate speech; it never enters project files or exports.</p>
+                <h4>Voice</h4>
+                <label>Voice preset
+                  <select id="spVoicePreset"></select>
+                </label>
+                <label id="spCustomWrap">Custom voice id
+                  <input id="spVoiceCustom" type="text" placeholder="Paste a voice id from your ElevenLabs library" />
+                </label>
+                <label>Model
+                  <select id="spModel"></select>
+                </label>
+                <h4>Voice settings</h4>
+                <label>Stability (0–1, higher = steadier)
+                  <input id="spStability" type="number" step="0.05" min="0" max="1" value="0.5" />
+                </label>
+                <label>Similarity boost (0–1)
+                  <input id="spSimilarity" type="number" step="0.05" min="0" max="1" value="0.75" />
+                </label>
+                <label>Style exaggeration (0–1)
+                  <input id="spStyle" type="number" step="0.05" min="0" max="1" value="0" />
+                </label>
+                <label>Speed (0.5–2.0)
+                  <input id="spSpeed" type="number" step="0.05" min="0.5" max="2" value="1" />
+                </label>
+                <label class="gs-check"><input id="spBoost" type="checkbox" checked /> Speaker boost</label>
+              </section>
+              <section class="glass-card">
+                <h4>Line to speak (prompt)</h4>
+                <label>Dialogue text
+                  <textarea id="spText" rows="4" placeholder="Halt! Who goes there? State your business, traveler…"></textarea>
+                </label>
+                <div class="gs-row">
+                  <button class="mini-btn" data-prompt="Halt! Who goes there? State your business, traveler.">Guard</button>
+                  <button class="mini-btn" data-prompt="Welcome to the village. The quest board is by the well — the innkeeper pays well for rat tails.">Quest giver</button>
+                  <button class="mini-btn" data-prompt="You dare challenge me? Then draw your sword, and let the mountain witness your end!">Boss</button>
+                  <button class="mini-btn" data-prompt="Psst. I sell maps to the old dungeon — for the right price, of course.">Merchant</button>
+                </div>
+                <label>File name (optional — defaults from the line text)
+                  <input id="spFileName" type="text" placeholder="assets/audio/voice/guard-halt-who-goes-there.mp3" />
+                </label>
+                <label>Output path (optional override, must end in .mp3)
+                  <input id="spOutPath" type="text" placeholder="assets/audio/voice/my-line.mp3" />
+                </label>
+                <div class="gs-row">
+                  <button id="spGenerateBtn" class="mini-btn primary">Generate speech</button>
+                  <button id="spRefreshBtn" class="mini-btn">Refresh saved speech</button>
+                </div>
+                <div id="spStatus" class="gs-preview">Paste your ElevenLabs API key, pick a voice, write a line, and generate.</div>
+                <audio id="spPreviewAudio" controls hidden></audio>
+                <h5>Saved speech (assets/audio/voice/)</h5>
+                <div id="spSavedList" class="gs-preview">No speech files listed yet.</div>
+              </section>
+            </div>
           </div>
         </article>
       </div>
