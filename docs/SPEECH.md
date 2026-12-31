@@ -1,4 +1,4 @@
-# Speech Creator — ElevenLabs Voices Tutorial
+# Speech Creator — ElevenLabs & Local OmniVoice Tutorial
 
 Give your NPCs, bosses, and cutscenes real spoken voices without recording
 anything. Open the **Speech** pane in the IDE (activity bar **Speech** icon,
@@ -80,3 +80,71 @@ ever plays the audio files.
 - **Nothing happens on Generate** — the editor needs `curl` installed (it
   ships with Windows 10+ and macOS; on Linux install the `curl` package).
   The status line shows the exact error if the call fails.
+
+## Local OmniVoice — free voices on your own PC (no API key)
+
+Besides ElevenLabs, the Speech pane can generate with **OmniVoice running
+locally on your own machine** — a free, open-source text-to-speech model
+(600+ languages) that you install and start yourself. Click **Local
+OmniVoice (your PC)** at the top of the pane.
+
+> **It's danger for your CPU / GPU**
+
+Local generation runs a full AI speech model on your own hardware. It can
+use a lot of CPU/GPU, heat up your laptop, and be slow on weaker machines —
+the pane shows this warning first and waits for you to click **I understand
+— continue** before the local controls unlock. (The acknowledgement is
+remembered, so you only confirm once.)
+
+### Set it up yourself
+
+In a terminal (PowerShell/Terminal on Windows, Terminal on macOS/Linux):
+
+```bash
+pip install omnivoice
+```
+
+```bash
+omnivoice-demo --share
+```
+
+Step 1 installs the OmniVoice package (plus PyTorch, which it depends on —
+the first install is large and can take a while). Step 2 loads the model
+and starts the demo; leave that window open while you generate. The demo
+prints a local address — by default `http://127.0.0.1:7860` — and, because
+of `--share`, also a public `https://….gradio.live` link. Paste either one
+into **Demo address** in the pane and click **Check connection**. The local
+address is safer: the public link exposes your demo to anyone who has it.
+
+### Generate locally
+
+1. Click **Local OmniVoice (your PC)** and acknowledge the CPU/GPU warning.
+2. Confirm **Check connection** says *Local demo connected*.
+3. Design a voice with the **Voice Design** dropdowns (Gender, Age, Pitch,
+   Style, English accent, Chinese dialect — or leave them on *Auto*), or
+   leave everything on Auto for a random voice.
+4. Tune **inference steps** (lower = faster, 32 is the quality default),
+   **guidance scale**, **speed** (or a fixed **duration**), and the
+   denoise/preprocess/postprocess checkboxes.
+5. Write the line (inline tags like `[laughter]` work) and click
+   **Generate speech (Local OmniVoice)**.
+
+The IDE talks to your demo over its local queue API and saves the result as
+a native WAV in `assets/audio/voice/<line>.wav` — same folder as ElevenLabs
+lines, so it appears in the Dialogue editor's Sound dropdown and ships in
+the native export. The model itself only ever runs in your own demo
+process; nothing about OmniVoice is inside the IDE or the exported game.
+
+### Local troubleshooting
+
+- **"Could not reach the local OmniVoice demo…"** — the demo isn't running
+  (or crashed). Re-run `omnivoice-demo --share`, wait for *Model loaded*,
+  and check the address again. First start downloads the model and can take
+  several minutes on CPU.
+- **Generation is very slow** — expected on CPU-only machines: it's danger
+  for your CPU / GPU. Lower **inference steps** (e.g. 16) for faster drafts,
+  or use a GPU if you have one. Keep lines short while drafting.
+- **"no Voice Design endpoint"** — the address points at something else.
+  Use the address printed by `omnivoice-demo` itself.
+- **Fan noise / heat** — stop the demo with Ctrl+C in its window when
+  you're done generating; the model keeps using GPU memory while it runs.

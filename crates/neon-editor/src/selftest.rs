@@ -429,6 +429,30 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         speech_ok,
         "TTS request builds with clamped settings, voices parse, file stems slugify".to_string(),
     ));
+    let omni_data = neon_core::speech::build_omni_design_data(
+        "Halt! Who goes there?",
+        "",
+        &neon_core::speech::OmniVoiceSettings::default(),
+        &["Female / 女"],
+    );
+    let omni_ok = neon_core::speech::OMNIVOICE_WARNING == "It's danger for your CPU / GPU"
+        && neon_core::speech::OMNIVOICE_INSTALL_CMD == "pip install omnivoice"
+        && neon_core::speech::OMNIVOICE_LAUNCH_CMD == "omnivoice-demo --share"
+        && omni_data.len() == 9 + neon_core::speech::OMNIVOICE_DESIGN_CATEGORIES.len()
+        && omni_data[0].as_str() == Some("Halt! Who goes there?")
+        && omni_data[1].as_str() == Some("Auto")
+        && omni_data[9].as_str() == Some("Female / 女")
+        && neon_core::speech::parse_omni_queue_stream(
+            "data: {\"msg\":\"complete\",\"output\":{\"data\":[{\"path\":\"/tmp/a.wav\"},\"Done.\"]}}\n",
+            "http://127.0.0.1:7860",
+        )
+        .map(|v| v.map(|(u, _)| u) == Some("http://127.0.0.1:7860/file=/tmp/a.wav".to_string()))
+        .unwrap_or(false);
+    checks.push(Check::new(
+        "speech creator (local OmniVoice)",
+        omni_ok,
+        "Gradio Voice Design payload order, setup commands, CPU/GPU warning, queue stream audio URL".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

@@ -3588,7 +3588,9 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             ,
             speech_voices,
             speech_generate,
-            speech_list
+            speech_list,
+            speech_local_status,
+            speech_local_generate
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -4315,9 +4317,9 @@ fn run_curl_config(extra_cfg: &str, timeout_secs: u32) -> Result<String, String>
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("ElevenLabs request failed (exit {})", output.status)
+            format!("HTTP request failed (exit {})", output.status)
         } else {
-            format!("ElevenLabs request failed: {err}")
+            format!("HTTP request failed: {err}")
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -4550,6 +4552,261 @@ fn speech_list(state: Editor) -> Result<String, String> {
         ("folder", "assets/audio/voice".into()),
         ("count", Json::number(count as f64)),
         ("files", Json::Array(files)),
+    ])
+    .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Speech Creator pane — local OmniVoice provider. The user installs and runs
+// the demo themselves on their own machine:
+//   1. `pip install omnivoice`
+//   2. `omnivoice-demo --share`
+// The IDE drives that local Gradio demo over its queue API (Voice Design
+// tab) and saves the generated WAV into the project exactly like ElevenLabs
+// audio, so dialogue attachment and the native export work unchanged. The
+// model runs only in the user's own demo process — never inside the IDE or
+// the exported game.
+// ---------------------------------------------------------------------------
+
+fn omni_unreachable_hint(base_url: &str) -> String {
+    format!(
+        "Could not reach the local OmniVoice demo at {base_url}. Start it yourself with:\n1) {}\n2) {}\nthen click Check connection again. (Default demo address: {})",
+        speech::OMNIVOICE_INSTALL_CMD,
+        speech::OMNIVOICE_LAUNCH_CMD,
+        speech::OMNIVOICE_DEFAULT_URL
+    )
+}
+
+/// Checks that the user's local OmniVoice demo is reachable and reports
+/// which Gradio endpoints it exposes (the Voice Design handler index is
+/// discovered from `/gradio_api/info`, never hard-coded).
+#[tauri::command]
+fn speech_local_status(base_url: Option<String>) -> Result<String, String> {
+    let base = speech::omni_base_url(&base_url.unwrap_or_default());
+    let url = speech::omni_info_url(&base);
+    let cfg = format!("url = \"{}\"\nrequest = \"GET\"\n", curl_cfg_escape(&url));
+    let raw = run_curl_config(&cfg, 25).map_err(|_| omni_unreachable_hint(&base))?;
+    let endpoints = speech::parse_omni_info(&raw);
+    let design_fn = speech::find_omni_design_endpoint(&endpoints);
+    Ok(Json::obj([
+        ("ok", Json::Bool(design_fn.is_some())),
+        ("base_url", Json::from(base.clone())),
+        (
+            "design_fn_index",
+            design_fn.map(|i| Json::number(i as f64)).unwrap_or(Json::Null),
+        ),
+        ("endpoint_count", Json::number(endpoints.len() as f64)),
+        (
+            "warning",
+            Json::from(speech::OMNIVOICE_WARNING.to_string()),
+        ),
+        ("install_cmd", Json::from(speech::OMNIVOICE_INSTALL_CMD.to_string())),
+        ("launch_cmd", Json::from(speech::OMNIVOICE_LAUNCH_CMD.to_string())),
+    ])
+    .to_compact_string())
+}
+
+/// Generates one line with the user's local OmniVoice demo (Voice Design)
+/// and saves the WAV into the project (default `assets/audio/voice/
+/// <stem>.wav`, or a custom project-relative `out_path` ending in `.wav`).
+/// Returns the saved project-relative path for the Dialogue editor.
+#[tauri::command]
+fn speech_local_generate(
+    state: Editor,
+    base_url: Option<String>,
+    text: String,
+    language: Option<String>,
+    settings_json: Option<String>,
+    attrs_json: Option<String>,
+    file_name: Option<String>,
+    out_path: Option<String>,
+) -> Result<String, String> {
+    let prompt = text.trim();
+    if prompt.is_empty() {
+        return Err("Write the line of dialogue to speak first.".to_string());
+    }
+    let base = speech::omni_base_url(&base_url.unwrap_or_default());
+    let settings = match &settings_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = Json::parse(raw).map_err(|e| format!("invalid OmniVoice settings: {e}"))?;
+            let num = |k: &str, d: f64| {
+                parsed
+                    .get(k)
+                    .and_then(Json::as_f64)
+                    .unwrap_or(d)
+            };
+            let flag = |k: &str, d: bool| {
+                parsed.get(k).and_then(Json::as_bool).unwrap_or(d)
+            };
+            speech::OmniVoiceSettings {
+                num_step: num("num_step", 32.0),
+                guidance_scale: num("guidance_scale", 2.0),
+                denoise: flag("denoise", true),
+                speed: num("speed", 1.0),
+                duration: num("duration", 0.0),
+                preprocess_prompt: flag("preprocess_prompt", true),
+                postprocess_output: flag("postprocess_output", true),
+            }
+            .clamped()
+        }
+        _ => speech::OmniVoiceSettings::default(),
+    };
+    let mut attrs: Vec<String> = Vec::new();
+    if let Some(raw) = &attrs_json {
+        if !raw.trim().is_empty() {
+            let parsed = Json::parse(raw).map_err(|e| format!("invalid voice attributes: {e}"))?;
+            if let Some(items) = parsed.as_array() {
+                attrs = items
+                    .iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect();
+            }
+        }
+    }
+    let attr_refs: Vec<&str> = attrs.iter().map(|s| s.as_str()).collect();
+
+    // Resolve the output path inside the project (same confinement rule as
+    // the ElevenLabs path) before spending time generating on the demo.
+    let rel = match out_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => {
+            let clean = clean_relative_path(&p)?;
+            if !clean.to_string_lossy().to_ascii_lowercase().ends_with(".wav") {
+                return Err("Local OmniVoice output path must end in .wav".to_string());
+            }
+            clean
+        }
+        None => {
+            let stem = match file_name.filter(|s| !s.trim().is_empty()) {
+                Some(n) => speech::audio_file_stem(&n),
+                None => speech::audio_file_stem(prompt),
+            };
+            PathBuf::from(format!("assets/audio/voice/{stem}.wav"))
+        }
+    };
+    let (dest, rel_string) = {
+        let ws = state.lock().unwrap();
+        let dest = ws.project.root().join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let canonical_parent = dest
+            .parent()
+            .ok_or("Invalid speech output path")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        if !canonical_parent.starts_with(ws.project.root()) {
+            return Err("Speech output path escapes the project folder".into());
+        }
+        (dest, rel.to_string_lossy().replace('\\', "/"))
+    };
+
+    // 1) Discover the Voice Design endpoint on the running demo.
+    let info_url = speech::omni_info_url(&base);
+    let info_cfg = format!("url = \"{}\"\nrequest = \"GET\"\n", curl_cfg_escape(&info_url));
+    let info_raw = run_curl_config(&info_cfg, 25).map_err(|_| omni_unreachable_hint(&base))?;
+    let endpoints = speech::parse_omni_info(&info_raw);
+    let fn_index = speech::find_omni_design_endpoint(&endpoints).ok_or_else(|| {
+        format!(
+            "The demo at {base} is reachable but has no Voice Design endpoint. Make sure it is the OmniVoice demo ({}), then try again.",
+            speech::OMNIVOICE_LAUNCH_CMD
+        )
+    })?;
+
+    // 2) Enqueue the job.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let session_hash = format!("neon_{}_{}", std::process::id(), stamp);
+    let data = speech::build_omni_design_data(
+        prompt,
+        &language.unwrap_or_default(),
+        &settings,
+        &attr_refs,
+    );
+    let body = speech::build_omni_join_body(fn_index, data, &session_hash).to_compact_string();
+    let tmp_body = std::env::temp_dir().join(format!(
+        "neon_omni_{}_{}.json",
+        std::process::id(),
+        stamp
+    ));
+    fs::write(&tmp_body, &body)
+        .map_err(|e| format!("failed to write temp request body: {e}"))?;
+    let join_url = speech::omni_queue_join_url(&base);
+    let join_cfg = format!(
+        "url = \"{}\"\nheader = \"Content-Type: application/json\"\nrequest = \"POST\"\ndata-binary = \"@{}\"\n",
+        curl_cfg_escape(&join_url),
+        curl_cfg_escape(&tmp_body.to_string_lossy())
+    );
+    let join_outcome = run_curl_config(&join_cfg, 60);
+    let _ = fs::remove_file(&tmp_body);
+    let join_raw = join_outcome.map_err(|e| format!("OmniVoice queue join failed: {e}"))?;
+    let event_id = speech::parse_omni_event_id(&join_raw).ok_or_else(|| {
+        let detail: String = join_raw.chars().take(300).collect();
+        format!("OmniVoice demo refused the job: {detail}")
+    })?;
+
+    // 3) Wait for the result on the SSE stream (written to a temp file so a
+    //    slow CPU/GPU generation is not cut off by an output-size limit).
+    let tmp_stream = std::env::temp_dir().join(format!(
+        "neon_omni_stream_{}_{}.sse",
+        std::process::id(),
+        stamp
+    ));
+    let data_url = speech::omni_queue_data_url(&base, &session_hash);
+    let stream_cfg = format!(
+        "url = \"{}\"\nrequest = \"GET\"\nheader = \"Accept: text/event-stream\"\noutput = \"{}\"\n",
+        curl_cfg_escape(&data_url),
+        curl_cfg_escape(&tmp_stream.to_string_lossy())
+    );
+    let stream_outcome = run_curl_config(&stream_cfg, 300);
+    let stream_text = match stream_outcome {
+        Ok(_) => fs::read_to_string(&tmp_stream).unwrap_or_default(),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_stream);
+            return Err(format!(
+                "Waiting for the local OmniVoice demo failed ({e}). Is the demo window still open?"
+            ));
+        }
+    };
+    let _ = fs::remove_file(&tmp_stream);
+    let (audio_url, demo_status) =
+        match speech::parse_omni_queue_stream(&stream_text, &base) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return Err(format!(
+                    "The local OmniVoice demo did not finish in time (event {event_id}). Generating locally can be slow — try fewer inference steps, then generate again."
+                ))
+            }
+            Err(msg) => return Err(format!("Local OmniVoice generation failed: {msg}")),
+        };
+
+    // 4) Download the generated WAV straight into the project file.
+    let dl_cfg = format!(
+        "url = \"{}\"\nrequest = \"GET\"\noutput = \"{}\"\nwrite-out = \"%{{http_code}}\"\n",
+        curl_cfg_escape(&audio_url),
+        curl_cfg_escape(&dest.to_string_lossy())
+    );
+    let dl_outcome = run_curl_config(&dl_cfg, 120);
+    let stdout = dl_outcome.map_err(|e| format!("Downloading generated speech failed: {e}"))?;
+    let code = stdout.trim().to_string();
+    if code != "200" {
+        let _ = fs::remove_file(&dest);
+        return Err(format!(
+            "Downloading the generated audio returned HTTP {code}"
+        ));
+    }
+    let bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    if bytes == 0 {
+        let _ = fs::remove_file(&dest);
+        return Err("The local OmniVoice demo returned no audio data".to_string());
+    }
+    Ok(Json::obj([
+        ("path", rel_string.into()),
+        ("provider", Json::from("local-omnivoice")),
+        ("bytes", Json::number(bytes as f64)),
+        ("chars", Json::number(prompt.chars().count() as f64)),
+        ("demo_status", Json::from(demo_status)),
     ])
     .to_compact_string())
 }
