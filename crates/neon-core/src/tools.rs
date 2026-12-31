@@ -54,7 +54,9 @@ impl AssetKind {
         match ext.as_str() {
             "glsl" | "vert" | "frag" | "comp" | "geom" | "hlsl" | "wgsl" => Some(AssetKind::Shader),
             "png" | "jpg" | "jpeg" | "tga" | "bmp" | "hdr" | "webp" => Some(AssetKind::Texture),
-            "lua" | "luau" => Some(AssetKind::Script),
+            // Fully native: no Lua/JS/Python script languages in the engine.
+            // Script assets are Neon data only (.triggers.json / .script.json
+            // / .neonscript, handled above).
             _ => None,
         }
     }
@@ -549,6 +551,22 @@ mod tests {
         let spawned = spawn_prefab_into_scene(&mut scene, &tree, 24, 20.0);
         assert_eq!(spawned, 24);
         assert_eq!(scene.entities.len(), 24);
+    }
+
+    #[test]
+    fn native_boundary_no_web_or_script_assets() {
+        // Fully native: HTML/CSS/JS/WASM (and Lua/Python script languages)
+        // are never engine assets. They exist only in the IDE editor UI.
+        for web in [
+            "index.html", "page.htm", "style.css", "app.js", "mod.mjs", "game.wasm",
+            "theme.scss", "a.ts", "a.tsx", "a.lua", "a.luau", "a.py",
+        ] {
+            assert_eq!(AssetKind::classify(Path::new(web)), None, "{web} must not classify as an engine asset");
+        }
+        // The user's own native textures/models/data classify normally.
+        assert_eq!(AssetKind::classify(Path::new("textures/hero.png")), Some(AssetKind::Texture));
+        assert_eq!(AssetKind::classify(Path::new("level.scene.json")), Some(AssetKind::Scene));
+        assert_eq!(AssetKind::classify(Path::new("logic/main.triggers.json")), Some(AssetKind::Script));
     }
 
     #[test]

@@ -1023,6 +1023,24 @@ mod tests {
         assert!(export_file_allowed("assets/level.scene.json"));
         assert!(export_file_allowed("media/intro.mp4"));
         assert!(!export_file_allowed("web/index.html"));
+        // The user's OWN native files always ship: textures, sounds, videos.
+        for own in [
+            "assets/textures/hero.png", "assets/textures/wall.jpg", "assets/textures/sky.hdr",
+            "assets/models/hero.glb", "assets/models/house.obj", "assets/models/house.mtl",
+            "assets/sounds/sword.mp3", "assets/sounds/coin.wav", "assets/sounds/theme.ogg",
+            "assets/sounds/voice_line.mp3", "media/intro.mp4", "media/ending.mov",
+            "logic/combat.json", "logic/dialogue/main.dialogue.json", "assets/lang/language.json",
+            "game.neon.json", "level.neon.json", "saves/slot1.json",
+        ] {
+            assert!(export_file_allowed(own), "{own} must ship in the native export");
+        }
+        // Every web type is refused by the allowlist itself.
+        for web in [
+            "index.html", "page.htm", "style.css", "app.js", "mod.mjs", "bundle.cjs",
+            "game.wasm", "theme.scss", "x.less", "a.ts", "a.tsx", "a.jsx", "a.php", "a.map",
+        ] {
+            assert!(!export_file_allowed(web), "{web} must never ship");
+        }
         // Excluding director drops only the language packs.
         let no_director: Vec<String> = all.iter().filter(|s| *s != "director").cloned().collect();
         assert!(!export_allows("assets/lang/language.json", Some(&no_director)));

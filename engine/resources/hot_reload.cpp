@@ -64,8 +64,9 @@ AssetKind classify_asset_path(const std::string& path) {
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".tga" ||
         ext == ".bmp" || ext == ".hdr" || ext == ".dds" || ext == ".webp")
         return AssetKind::Texture;
-    if (ext == ".lua" || ext == ".luau" || ext == ".py")
-        return AssetKind::Script;
+    // Fully native: script assets are Neon data only (.triggers.json /
+    // .script.json / .neonscript, handled above). No Lua/Python/JS/web
+    // script languages exist in the engine runtime.
     return AssetKind::Other;
 }
 

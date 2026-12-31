@@ -2,6 +2,8 @@
 
 The desktop editor uses Tauri 2 with a Rust backend and bundled HTML, CSS and JavaScript. Install the [desktop prerequisites](https://v2.tauri.app/start/prerequisites/) before building. The frontend needs no separate Node build.
 
+**Native boundary:** those HTML/CSS/JavaScript files exist *only* inside the IDE editor UI (`crates/neon-editor/web`). The engine runtime, the exported game, and the DLL package are fully native — a built `.exe`, `neon_render.dll` and runtime DLLs, plus your own textures, sounds, videos, scenes and game data. No web files ever ship in a game export, and the engine has no Lua/JavaScript/Python scripting — game logic is C/C++, the visual trigger graph, and Neon JSON data.
+
 ## Running it
 
 ```bash
