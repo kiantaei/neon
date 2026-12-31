@@ -658,6 +658,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("assets", "Models & textures (assets/)", &["assets"]),
     ("media", "Media: MP4 cutscene videos, MP3/WAV music, sounds & speech", &["assets", "media", "videos", "audio", "sounds", "cutscenes"]),
     ("saves", "Save slots data (saves/)", &["saves"]),
+    ("plugins", "Plugin DLLs (plugins/) + logic/plugins.json", &["plugins", "logic/plugins.json"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -861,6 +862,34 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         include_str!("native/standalone.cpp"),
     )
     .map_err(|e| e.to_string())?;
+    // Plugin DLL loader: the exported game loads native plugin libraries
+    // from its plugins/ folder at startup (see docs/PLUGINS.md).
+    fs::create_dir_all(build.0.join("plugins")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(build.0.join("sdk/include")).map_err(|e| e.to_string())?;
+    fs::write(build.0.join("plugins/plugin.h"), include_str!("../../../engine/plugins/plugin.h"))
+        .map_err(|e| e.to_string())?;
+    fs::write(build.0.join("plugins/plugin.cpp"), include_str!("../../../engine/plugins/plugin.cpp"))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        build.0.join("sdk/include/neon_plugin.h"),
+        include_str!("../../../sdk/include/neon_plugin.h"),
+    )
+    .map_err(|e| e.to_string())?;
+    // The loader includes engine headers (core/types.h, serialization/json.h).
+    fs::create_dir_all(build.0.join("core")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(build.0.join("serialization")).map_err(|e| e.to_string())?;
+    fs::write(build.0.join("core/types.h"), include_str!("../../../engine/core/types.h"))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        build.0.join("serialization/json.h"),
+        include_str!("../../../engine/serialization/json.h"),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        build.0.join("serialization/json.cpp"),
+        include_str!("../../../engine/serialization/json.cpp"),
+    )
+    .map_err(|e| e.to_string())?;
 
     let cmake = cmake();
     let mut log = String::new();
@@ -941,6 +970,46 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
     // never shipped.
     let (content_copied, media_copied) = copy_full_project_content_counted(project, dest_dir, include);
     let assets_copied = content_copied;
+    // Plugin DLLs ship inside the plugins/ folder beside the exe (when the
+    // Plugins system is included). copy_full_project_content_counted already
+    // preserves plugins/*.dll paths; this also catches libraries sitting in
+    // the project plugins/ folder that the tree walk may have skipped, and
+    // records them for the report. Logic/plugins.json enables them.
+    let plugins_included = match include {
+        None => true,
+        Some(list) if list.is_empty() => true,
+        Some(list) => list.iter().any(|x| x == "plugins"),
+    };
+    let mut plugin_names: Vec<String> = Vec::new();
+    if plugins_included {
+        let plugins_dir = project.root().join("plugins");
+        if let Ok(entries) = fs::read_dir(&plugins_dir) {
+            let dest_plugins = dest_dir.join("plugins");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || !neon_core::plugins::is_plugin_library_file(&path.to_string_lossy()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let dst = dest_plugins.join(&name);
+                if !dst.is_file() {
+                    if fs::create_dir_all(&dest_plugins).is_ok() && fs::copy(&path, &dst).is_ok() {
+                        // counted below via the folder scan
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(dest_dir.join("plugins")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if neon_core::plugins::is_plugin_library_file(&name) {
+                    plugin_names.push(name);
+                }
+            }
+        }
+        plugin_names.sort();
+    }
+    let plugins_copied = plugin_names.len();
     // A short native-game README so the folder is self-explaining. Never
     // overwrite a player's own README that shipped from the project.
     let readme = dest_dir.join("README.txt");
@@ -966,6 +1035,8 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         ("assets_copied", Json::number(assets_copied as f64)),
         ("files_copied", Json::number(content_copied as f64)),
         ("media_copied", Json::number(media_copied as f64)),
+        ("plugins_copied", Json::number(plugins_copied as f64)),
+        ("plugins", Json::Array(plugin_names.into_iter().map(Json::from).collect())),
         ("web_files_removed", Json::number(web_removed as f64)),
         ("native_only", Json::Bool(true)),
         ("full_export", Json::Bool(true)),
@@ -984,7 +1055,7 @@ mod tests {
     #[test]
     fn export_filter_honors_system_choices() {
         let all = vec!["scenes".to_string(), "logic".to_string(), "director".to_string(),
-                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "media".to_string(), "saves".to_string()];
+                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "media".to_string(), "saves".to_string(), "plugins".to_string()];
         // Everything included: gameplay + scenes ship.
         assert!(export_allows("logic/combat.json", Some(&all)));
         assert!(export_allows("assets/level.scene.json", Some(&all)));
@@ -1051,9 +1122,20 @@ mod tests {
         assert!(export_allows("assets/sounds/hello.mp3", Some(&[])));
         // Unowned game-data files pass (e.g. a top-level README).
         assert!(export_allows("README.md", Some(&no_gameplay)));
-        // The catalog JSON the chooser renders has all eight systems.
+        // Plugins ship with the Plugins system: the DLLs in plugins/ plus
+        // logic/plugins.json. Excluding it drops both; including it ships both.
+        assert!(export_allows("plugins/double_jump.dll", Some(&all)));
+        assert!(export_allows("logic/plugins.json", Some(&all)));
+        assert!(export_file_allowed("plugins/double_jump.dll"));
+        assert!(export_file_allowed("logic/plugins.json"));
+        let no_plugins: Vec<String> = all.iter().filter(|s| *s != "plugins").cloned().collect();
+        assert!(!export_allows("plugins/double_jump.dll", Some(&no_plugins)));
+        assert!(!export_allows("logic/plugins.json", Some(&no_plugins)));
+        assert!(export_allows("plugins/double_jump.dll", None));
+        assert!(export_allows("plugins/double_jump.dll", Some(&[])));
+        // The catalog JSON the chooser renders has all nine systems.
         let catalog = export_systems_json();
-        assert_eq!(catalog.as_array().map(|a| a.len()), Some(8));
+        assert_eq!(catalog.as_array().map(|a| a.len()), Some(9));
     }
 
     #[test]
@@ -1124,6 +1206,11 @@ mod tests {
         fs::write(root.join("logic/dialogue/main.dialogue.json"), r#"{"format":"neon.dialogue.v1","id":"main","nodes":[]}"#).unwrap();
         fs::write(root.join("assets/level.scene.json"), r#"{"entities":[]}"#).unwrap();
         fs::write(root.join("assets/sounds/coin.wav"), b"RIFF").unwrap();
+        // Plugin fixtures: a built plugin library + its enable list. The DLL
+        // must land in the export's plugins/ folder (not the export root).
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::write(root.join("plugins/double_jump.dll"), b"stub-plugin").unwrap();
+        fs::write(root.join("logic/plugins.json"), r#"{"format":"neon.plugins.v1","id":"plugins","plugins":[{"id":"double_jump","name":"Double Jump","file":"double_jump.dll","category":"gameplay","enabled":true,"description":"","author":"NEON examples","version":"1.0.0"}],"load_order":[]}"#).unwrap();
         // Media fixtures: an MP4 cutscene video + MP3 speech line must ship,
         // and web files must NOT (native exe export, not an HTML page).
         fs::create_dir_all(root.join("media")).unwrap();
@@ -1156,6 +1243,10 @@ mod tests {
         assert!(dist.join("logic/dialogue/main.dialogue.json").is_file(), "dialogue must be exported");
         assert!(dist.join("assets/level.scene.json").is_file(), "scenes must be exported");
         assert!(dist.join("assets/sounds/coin.wav").is_file(), "sounds must be exported");
+        assert!(dist.join("plugins/double_jump.dll").is_file(), "plugin DLLs must export into plugins/");
+        assert!(dist.join("logic/plugins.json").is_file(), "plugins.json must be exported");
+        let plugins_copied = report.get("plugins_copied").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!(plugins_copied >= 1.0, "plugin count should be reported, got {plugins_copied}");
         // Native exe + DLLs + media files — and NO web/HTML files.
         assert!(dist.join("media/intro.mp4").is_file(), "MP4 cutscene videos must be exported");
         assert!(dist.join("assets/sounds/hello.mp3").is_file(), "MP3 speech/sounds must be exported");

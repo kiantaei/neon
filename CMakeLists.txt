@@ -48,6 +48,7 @@ add_library(neon_engine STATIC
     ${NEON_ENGINE_SOURCES}
     "${CMAKE_SOURCE_DIR}/third_party/stb/stb_image.cpp")
 target_include_directories(neon_engine PUBLIC "${CMAKE_SOURCE_DIR}/engine")
+target_include_directories(neon_engine PUBLIC "${CMAKE_SOURCE_DIR}/sdk/include")
 target_include_directories(neon_engine PRIVATE "${CMAKE_SOURCE_DIR}/third_party/stb")
 target_compile_features(neon_engine PUBLIC cxx_std_20)
 find_package(Vulkan QUIET)

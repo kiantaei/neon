@@ -6,8 +6,8 @@ if(NOT DEFINED NEON_EXE_NAME)
 endif()
 
 file(GLOB sources "src/*.c" "src/*.cpp" "src/*.cc" "src/*.cxx")
-add_executable(${NEON_EXE_NAME} standalone.cpp ${sources})
-target_include_directories(${NEON_EXE_NAME} PRIVATE src)
+add_executable(${NEON_EXE_NAME} standalone.cpp plugins/plugin.cpp serialization/json.cpp ${sources})
+target_include_directories(${NEON_EXE_NAME} PRIVATE . src sdk/include)
 
 set_target_properties(${NEON_EXE_NAME} PROPERTIES
     C_STANDARD 17 C_STANDARD_REQUIRED ON

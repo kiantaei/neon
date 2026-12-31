@@ -15,6 +15,7 @@ use neon_core::{
     music::MusicConfig,
     npc::{self, NpcAppearance, NpcSpec},
     playtest,
+    plugins::PluginsConfig,
     progression::ProgressionConfig,
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
@@ -3572,7 +3573,11 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             progression_load,
             progression_save,
             progression_evaluate,
-            progression_slot_browser
+            progression_slot_browser,
+            plugins_load,
+            plugins_save,
+            plugins_simulate,
+            plugins_scan
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -4038,4 +4043,73 @@ fn progression_slot_browser(json_text: String, profile_id: String) -> Result<Str
     let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
     let c = ProgressionConfig::from_json(&parsed)?;
     Ok(c.slot_browser(&profile_id).to_compact_string())
+}
+// ---------------------------------------------------------------------------
+// Plugins pane: native C++ plugin DLLs (plugins/ folder + logic/plugins.json)
+// ---------------------------------------------------------------------------
+#[tauri::command]
+fn plugins_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(PluginsConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/plugins.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = PluginsConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(PluginsConfig::preset("examples").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn plugins_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = PluginsConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Plugins")
+}
+#[tauri::command]
+fn plugins_simulate(json_text: String, frame_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = PluginsConfig::from_json(&parsed)?;
+    let frame = Json::parse(&frame_json).map_err(|e| e.to_string())?;
+    Ok(c.simulate(&frame).to_compact_string())
+}
+/// Lists the plugin libraries actually present in the project's plugins/
+/// folder (name + size), so the pane can show which configured entries have
+/// a built DLL and which are still missing.
+#[tauri::command]
+fn plugins_scan(state: Editor) -> Result<String, String> {
+    let ws = state.lock().unwrap();
+    let dir = ws.project.root().join("plugins");
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !neon_core::plugins::is_plugin_library_file(&name) {
+                continue;
+            }
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            files.push(Json::obj([
+                ("file", name.clone().into()),
+                ("size", Json::number(size as f64)),
+                ("path", format!("plugins/{name}").into()),
+            ]));
+        }
+    }
+    files.sort_by(|a, b| {
+        let an = a.get("file").and_then(Json::as_str).unwrap_or("");
+        let bn = b.get("file").and_then(Json::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+    let count = files.len();
+    Ok(Json::obj([
+        ("folder", "plugins".into()),
+        ("count", Json::number(count as f64)),
+        ("files", Json::Array(files)),
+    ])
+    .to_compact_string())
 }

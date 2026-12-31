@@ -13,6 +13,8 @@
 // In the real exported game, F3 ONLY toggles the FPS counter.
 // =============================================================================
 #include "neon_game.h"
+#include "neon_plugin.h"
+#include "plugins/plugin.h"
 
 #include <algorithm>
 #include <chrono>
@@ -333,6 +335,9 @@ struct GameState {
     int lives = 3, jumps_left = 2, score = 0, combo = 1, ticks = 0;
     float elapsed = 0, grace = 0, jump_buf = 0, combo_timer = 0, invuln = 0;
     int status = 0; // 0=running, 1=won, 2=timeout, 3=lost
+    // Native plugin DLLs loaded from plugins/ beside the exe.
+    neon::plugins::PluginManager plugins;
+    neon::plugins::PluginLoadReport plugin_report;
 
     void emit_burst(const V3& o, float r, float g, float b, int count, float spd) {
         uint64_t st = seed ^ (uint64_t(ticks) * 997ULL + particles.size());
@@ -490,6 +495,22 @@ struct GameState {
         NeonFrame nf{pos.x, pos.y, pos.z, elapsed, fwd, str, grounded ? 1 : 0, jump_edge ? 1 : 0,
                      taken_count, speed, jump, gravity, pickup_radius, pickup_value};
         neon_tick(&nf);
+        // Native C++ plugin DLLs (plugins/ folder, enabled in
+        // logic/plugins.json) adjust the outputs after your game code.
+        // The loader clamps after every plugin tick.
+        {
+            NeonPluginFrame pf{};
+            pf.x = nf.x; pf.y = nf.y; pf.z = nf.z;
+            pf.elapsed = nf.elapsed; pf.dt = dt;
+            pf.forward = nf.forward; pf.strafe = nf.strafe;
+            pf.grounded = nf.grounded; pf.jump_pressed = nf.jump_pressed;
+            pf.sprint = sprint ? 1 : 0; pf.pickups = nf.pickups;
+            pf.speed = nf.speed; pf.jump = nf.jump; pf.gravity = nf.gravity;
+            pf.pickup_radius = nf.pickup_radius; pf.points_per_pickup = nf.points_per_pickup;
+            plugins.tick(pf);
+            nf.speed = pf.speed; nf.jump = pf.jump; nf.gravity = pf.gravity;
+            nf.pickup_radius = pf.pickup_radius; nf.points_per_pickup = pf.points_per_pickup;
+        }
         float eff_speed = std::clamp(nf.speed, 0.5f, 35.0f);
         float eff_jump = std::clamp(nf.jump, 1.0f, 30.0f);
         float eff_grav = std::clamp(nf.gravity, 0.0f, 100.0f);
@@ -902,6 +923,22 @@ int main(int argc, char** argv) {
     }
     GameState game;
     game.load_from_dir(exe_dir);
+    // Load native plugin DLLs from plugins/ beside the exe; which ones tick
+    // is decided by logic/plugins.json (missing config = all enabled).
+    {
+        auto base_u8 = exe_dir.u8string();
+        std::string base_dir(reinterpret_cast<const char*>(base_u8.data()), base_u8.size());
+        std::string plugins_json = read_file(exe_dir / "logic" / "plugins.json");
+        auto enabled_ids = neon::plugins::enabled_plugin_ids(plugins_json);
+        game.plugin_report = game.plugins.load_from_dir(
+            (exe_dir / "plugins").string(), enabled_ids, base_dir);
+        for (const auto& warning : game.plugin_report.warnings) {
+            std::cout << "[neon] " << warning << "\n";
+        }
+        for (const auto& error : game.plugin_report.errors) {
+            std::cout << "[neon] plugin error: " << error << "\n";
+        }
+    }
     FrameHost host;
     const bool using_shared = host.shared.load(exe_dir);
 
@@ -922,7 +959,18 @@ int main(int argc, char** argv) {
                       << "\", \"title\": \"" << game.title
                       << "\", \"seed\": " << game.seed
                       << ", \"ticks\": " << game.ticks
-                      << ", \"varied_pixels\": " << varied << "}\n";
+                      << ", \"varied_pixels\": " << varied
+                      << ", \"plugins\": " << game.plugin_report.enabled_count()
+                      << ", \"plugin_ids\": [";
+            bool first_id = true;
+            for (const auto& plugin : game.plugin_report.plugins) {
+                if (!plugin.loaded || !plugin.enabled) continue;
+                if (!first_id) std::cout << ", ";
+                first_id = false;
+                std::cout << "\"" << plugin.id << "\"";
+            }
+            std::cout << "]}\n";
+            game.plugins.shutdown();
             return ok ? 0 : 1;
         }
     }
@@ -1013,6 +1061,7 @@ int main(int argc, char** argv) {
         }
     }
     audio_fx().shutdown();
+    game.plugins.shutdown();
     g_gpu.shutdown();
     timeEndPeriod(1);
     return 0;

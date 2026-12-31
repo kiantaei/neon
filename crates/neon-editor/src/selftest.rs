@@ -22,6 +22,7 @@ use neon_core::language::LanguageSystem;
 use neon_core::mcp::McpServer;
 use neon_core::music::MusicConfig;
 use neon_core::progression::ProgressionConfig;
+use neon_core::plugins::PluginsConfig;
 use neon_core::project::Project;
 use neon_core::scene::{Scene, Transform};
 use neon_core::tracker::TrackerConfig;
@@ -340,6 +341,27 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         "achievements & save slots",
         progression_ok,
         "flags unlock achievements and slots list thumbnails".to_string(),
+    ));
+    let plugins_ok = {
+        let c = PluginsConfig::preset("examples");
+        let frame = Json::obj([
+            ("speed", 6.0.into()),
+            ("jump", 8.2.into()),
+            ("gravity", 22.0.into()),
+            ("grounded", 0.0.into()),
+            ("jump_pressed", 1.0.into()),
+            ("pickups", 3.0.into()),
+        ]);
+        let out = c.simulate(&frame);
+        c.enabled_ids().len() == 2
+            && !c.has_errors()
+            && out.get("speed").and_then(Json::as_f64) == Some(9.0)
+            && out.get("jump").and_then(Json::as_f64).map(|v| (v - 9.84).abs() < 1e-6) == Some(true)
+    };
+    checks.push(Check::new(
+        "plugin DLLs",
+        plugins_ok,
+        "example plugins enable, simulate a tick and clamp outputs".to_string(),
     ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();

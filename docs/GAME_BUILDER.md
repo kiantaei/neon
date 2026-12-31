@@ -118,6 +118,7 @@ Click **Export** in the IDE top toolbar (or inside **Game & Level Builder** / **
    - **`neon_render.dll`** — shared NEON PBR renderer loaded dynamically by the `.exe`, guaranteeing the exported game renders with the **exact same** BVH ray-traced shadows, glossy reflections, smooth spheres, `.model.json` hero, HDR bloom, fBM clouds, ACES tonemapping, FXAA, and particle sparks as the IDE Studio
    - Any additional runtime `.dll` files found alongside the build output (`TARGET_RUNTIME_DLLS`) or inside the project root, `bin/`, and `lib/`
    - `game.neon.json`, `level.neon.json`, and the full `assets/` directory
+   - `plugins/` (your built plugin DLLs) plus `logic/plugins.json`, when the **Plugin DLLs** system is ticked in the export chooser — see [Plugin DLLs](PLUGINS.md)
 6. Build diagnostics appear in the **Problems** panel and **Output Log**, followed by a summary of the copied `.exe`, DLL count, and asset count.
 
 ### Standalone Game Controls

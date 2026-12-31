@@ -1627,6 +1627,7 @@ function switchPane(id) {
   if (id === 'ai') initAiPane()
   if (id === 'director') run(initDirectorPane)()
   if (id === 'gameplay') run(initGameplayPane)()
+  if (id === 'plugins') run(initPluginsPane)()
   inspector()
   renderF3()
 }
@@ -2949,7 +2950,8 @@ const actions = {
       }
       const incl = Array.isArray(result.systems_included) ? ` Systems: ${result.systems_included.join(', ')}.` : ''
       const media = result.media_copied ? `, +${result.media_copied} media files (MP4 videos, MP3/WAV sounds & speech)` : ''
-      const summary = `Exported native game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds${media}; no HTML/web files) → ${result.folder}.${incl}`
+      const plugins = result.plugins_copied ? `, +${result.plugins_copied} plugin DLLs (plugins/)` : ''
+      const summary = `Exported native game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds${media}${plugins}; no HTML/web files) → ${result.folder}.${incl}`
       appendLog([summary])
       status(summary)
       toast('Export complete', 'ok')
@@ -3069,6 +3071,7 @@ const commandCatalog = [
   ['Pane: AI Game Coding Agent (OpenAI-Compatible)', 'Ctrl+9', () => switchPane('ai')],
   ['Pane: Director — Cutscenes, Weather, Worldgen, Tracker, Languages & Controls', 'Ctrl+0', () => switchPane('director')],
   ['Pane: Game Systems — Combat, Inventory, Music, Destructibles, Achievements & Saves', 'Ctrl+Shift+G', () => switchPane('gameplay')],
+  ['Pane: Plugins — Native C++ Plugin DLLs', '', () => switchPane('plugins')],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],

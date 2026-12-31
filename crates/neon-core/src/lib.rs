@@ -31,6 +31,7 @@ pub mod model;
 pub mod music;
 pub mod npc;
 pub mod playtest;
+pub mod plugins;
 pub mod process;
 pub mod progression;
 mod raytrace;

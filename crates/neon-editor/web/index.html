@@ -8,6 +8,7 @@
   <script defer src="app.js"></script>
   <script defer src="director.js"></script>
   <script defer src="gameplay.js"></script>
+  <script defer src="plugins.js"></script>
 </head>
 <body>
   <header>
@@ -157,6 +158,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18M7.5 5v14M16.5 5v14M7.5 9l-1.8 2 1.8 2M16.5 9l1.8 2-1.8 2"/></svg>
         <span>Director</span>
       </button>
+      <button data-pane="plugins" title="Plugins — Native C++ Plugin DLLs (plugins/ folder)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3"/><rect x="8" y="8" width="8" height="8" rx="1.5"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
+        <span>Plugins</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -232,6 +237,7 @@
           <button data-pane="playtest">Playtest</button>
           <button data-pane="director">Director</button>
           <button data-pane="gameplay">Game Systems</button>
+          <button data-pane="plugins">Plugins</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1326,6 +1332,58 @@
               </div>
               <div id="gsProgSlots" class="gs-slots"></div>
               <div id="gsProgIssues" class="gs-issues"></div>
+            </section>
+          </div>
+        </article>
+
+        <article id="plugins" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Plugins — Native C++ DLLs</h3>
+                <p>Load your own custom DLL plugins for new gameplay systems, physics effects, or tools. Build them against the Neon plugin SDK (<code>sdk/include/neon_plugin.h</code>), drop the built library in <code>plugins/</code>, and tick a checkbox here. Your game logic stays native C++, and plugins export right alongside the exe and DLLs. Full tutorial: <code>docs/PLUGINS.md</code>.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <span id="plStatus" class="count-badge">Ready</span>
+              </div>
+            </div>
+            <section class="glass-card gs-card">
+              <div class="gs-card-head">
+                <h4>🧩 Enabled plugins (logic/plugins.json)</h4>
+                <div class="gs-row">
+                  <button id="plPreset" class="ins-chip">Load example preset</button>
+                  <button id="plScan" class="ins-chip">Scan plugins/ folder</button>
+                  <button id="plSave" class="ins-chip accent-outline">Save plugins.json</button>
+                </div>
+              </div>
+              <div id="plList"></div>
+              <h5>Add a plugin</h5>
+              <div class="gs-grid">
+                <label>Plugin id (e.g. double_jump)<input id="plNewId" type="text"></label>
+                <label>DLL file name (e.g. double_jump.dll)<input id="plNewFile" type="text"></label>
+                <label>Display name<input id="plNewName" type="text"></label>
+                <label>Category<select id="plNewCat"><option value="gameplay">gameplay</option><option value="physics">physics</option><option value="tool">tool</option><option value="audio">audio</option><option value="other">other</option></select></label>
+              </div>
+              <div class="gs-row"><button id="plAdd" class="ins-chip">+ Add plugin</button></div>
+              <div id="plScanOut" class="gs-preview">Scan shows which plugin libraries are actually built in plugins/.</div>
+              <div id="plIssues" class="gs-issues"></div>
+            </section>
+            <section class="glass-card gs-card">
+              <div class="gs-card-head">
+                <h4>▶ Simulate a tick</h4>
+              </div>
+              <div class="gs-grid">
+                <label>Speed<input id="plSimSpeed" type="number" step="0.1" value="6"></label>
+                <label>Jump<input id="plSimJump" type="number" step="0.1" value="8.2"></label>
+                <label>Gravity<input id="plSimGravity" type="number" step="0.1" value="22"></label>
+                <label>Pickup radius<input id="plSimRadius" type="number" step="0.1" value="0.8"></label>
+                <label>Points per pickup<input id="plSimPoints" type="number" step="1" value="10"></label>
+                <label>Pickups collected<input id="plSimPickups" type="number" step="1" value="0"></label>
+                <label>Grounded (0/1)<input id="plSimGrounded" type="number" step="1" min="0" max="1" value="1"></label>
+                <label>Jump pressed (0/1)<input id="plSimJumpPressed" type="number" step="1" min="0" max="1" value="0"></label>
+              </div>
+              <div class="gs-row"><button id="plSimulate" class="ins-chip accent-outline">▶ Run one tick</button></div>
+              <div id="plSimOut" class="gs-preview">The example plugins (Double Jump, Speed Boost) are applied in tick order, then clamped to the same ranges the engine applies after every real plugin tick.</div>
             </section>
           </div>
         </article>

@@ -46,6 +46,8 @@ Press **F7** to save and build. The Problems panel shows compiler errors and war
 
 Press **F5** to build and play. The NEON Studio simulation uses the active model as the player. The game code runs in a separate process during play. Use only trusted source files. F5 pauses or resumes a session, and Esc stops it. Stop and press F5 again to rebuild after editing.
 
+## Plugin DLLs
+Open the **Plugins** pane to load your own native C++ plugin DLLs (`.dll` / `.so` / `.dylib`) for new gameplay systems, physics effects, or tools. Build a plugin against the single-header SDK in `sdk/include/neon_plugin.h`, put the built library in the project's `plugins/` folder, tick it in the pane (which writes `logic/plugins.json`), and it ticks after your `neon_tick` game code every frame. Plugins export right alongside the exe and DLLs, in the game's `plugins/` folder. The full step-by-step tutorial — hello-world build commands, the SDK frame fields, versioning, and troubleshooting — is in [Plugin DLLs](PLUGINS.md).
 ## Custom courses and physics
 
 Open [Sky Steps](../samples/SkySteps) as a project or copy its `level.neon.json` beside your game's `game.neon.json`. Without a course file, Play uses the original arena. The MCP game preview also reads this course when no model path is specified.
