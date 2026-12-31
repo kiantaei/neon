@@ -27,6 +27,7 @@ let sceneF3On = false, studioF3On = false, playFpsOn = false
 let sceneMeta = null, studioMeta = null
 let lastPlayStamp = performance.now(), playFps = 0
 let building = false, taskRunning = false, diagnostics = []
+let liveDiagnostics = [], syntaxTimer = 0, acTimer = 0, acItems = [], acIndex = 0, acRange = null
 let sidebarView = 'files', dockTab = 'problems', findCaseSensitive = false, searchCaseSensitive = false
 let paletteMode = 'cmds', paletteIndex = 0, paletteItems = []
 let wordWrap = false, showMinimap = true
@@ -867,7 +868,7 @@ function scroll() {
 function annotate() {
   const errRows = new Map()
   const warnRows = new Map()
-  for (const d of diagnostics) {
+  for (const d of [...diagnostics, ...liveDiagnostics]) {
     if (d.path !== active?.path) continue
     if (d.severity === 'error') errRows.set(d.line, d.message)
     else warnRows.set(d.line, d.message)
@@ -893,7 +894,7 @@ function highlight() {
   clearTimeout(highlightTimer)
   const version = ++highlightVersion
   const text = editor.value
-  $('syntax').textContent = text + '\n'
+  renderSyntaxPlain()
   annotate()
   scroll()
   if (!active || text.length > 300000) return
@@ -901,21 +902,92 @@ function highlight() {
   highlightTimer = setTimeout(run(async () => {
     const rows = await invoke('highlight', { path, text, light: info.light })
     if (version !== highlightVersion || active?.path !== path || editor.value !== text) return
-    const fragment = document.createDocumentFragment()
-    for (const row of rows) {
-      for (const [word, color] of row) {
-        const span = document.createElement('span')
-        span.style.color = '#' + color.toString(16).padStart(6, '0')
-        span.textContent = word
-        fragment.append(span)
-      }
-      fragment.append('\n')
-    }
-    $('syntax').replaceChildren(fragment)
+    renderSyntaxRows(rows)
     scroll()
     clearTimeout(minimapTimer)
     minimapTimer = setTimeout(() => renderMinimap(rows), 60)
   }), 85)
+}
+
+/* ---- Live C/C++ syntax diagnostics (red underlines) ---- */
+function diagSpansForLine(lineNum) {
+  const spans = []
+  for (const d of [...diagnostics, ...liveDiagnostics]) {
+    if (d.path !== active?.path || d.line !== lineNum) continue
+    const col = Math.max(1, d.column || 1)
+    const len = Math.max(1, d.length || 1)
+    spans.push({ start: col - 1, end: col - 1 + len, cls: d.severity === 'error' ? 'diag-err' : 'diag-warn', title: d.message })
+  }
+  return spans.sort((a, b) => a.start - b.start)
+}
+
+function renderSyntaxPlain() {
+  const lines = editor.value.split('\n')
+  const frag = document.createDocumentFragment()
+  lines.forEach((line, idx) => {
+    const spans = diagSpansForLine(idx + 1)
+    if (!spans.length) { frag.append(line); frag.append('\n'); return }
+    let pos = 0
+    for (const sp of spans) {
+      const s = Math.min(sp.start, line.length), e = Math.max(s, Math.min(sp.end, line.length))
+      if (s > pos) frag.append(line.slice(pos, s))
+      if (e > s) {
+        const el = document.createElement('span')
+        el.className = sp.cls; el.title = sp.title; el.textContent = line.slice(s, e)
+        frag.append(el); pos = e
+      }
+    }
+    if (pos < line.length) frag.append(line.slice(pos))
+    frag.append('\n')
+  })
+  $('syntax').replaceChildren(frag)
+}
+
+function renderSyntaxRows(rows) {
+  const frag = document.createDocumentFragment()
+  rows.forEach((row, rowIdx) => {
+    const spans = diagSpansForLine(rowIdx + 1)
+    if (!spans.length) {
+      for (const [word, color] of row) {
+        const span = document.createElement('span')
+        span.style.color = '#' + color.toString(16).padStart(6, '0')
+        span.textContent = word
+        frag.append(span)
+      }
+      frag.append('\n'); return
+    }
+    // Flatten this line's tokens into a character stream, then re-wrap
+    // the diagnostic ranges with red/amber squiggle spans.
+    let chars = [] // {ch, color}
+    for (const [word, color] of row) for (const ch of word) chars.push({ ch, color })
+    const lineLen = chars.length
+    let pos = 0
+    const emit = (from, to, cls) => {
+      if (to <= from) return
+      let buf = '', curColor = null
+      const flush = () => {
+        if (!buf) return
+        const span = document.createElement('span')
+        if (curColor != null) span.style.color = '#' + curColor.toString(16).padStart(6, '0')
+        if (cls) { span.className = cls; span.title = (spans.find(s => s.cls === cls)?.title || '') }
+        span.textContent = buf
+        frag.append(span); buf = ''
+      }
+      for (let i = from; i < to; i++) {
+        if (chars[i].color !== curColor) { flush(); curColor = chars[i].color }
+        buf += chars[i].ch
+      }
+      flush()
+    }
+    for (const sp of spans) {
+      const s = Math.min(sp.start, lineLen), e = Math.max(s, Math.min(sp.end, lineLen))
+      if (s > pos) emit(pos, s, null)
+      if (e > s) { emit(s, e, sp.cls); pos = e }
+    }
+    if (pos < lineLen) emit(pos, lineLen, null)
+    frag.append('\n')
+  })
+  $('syntax').replaceChildren(frag)
 }
 
 function updateCursor() {
@@ -1004,9 +1076,9 @@ async function formatActiveJson() {
 }
 
 editor.onscroll = () => {
-  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; scroll() })
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; scroll(); if (acPopupOpen()) acRender() })
 }
-for (const ev of ['selectionchange', 'keyup', 'click', 'mouseup']) editor.addEventListener(ev, updateCursor)
+for (const ev of ['selectionchange', 'keyup', 'click', 'mouseup']) editor.addEventListener(ev, ev2 => { updateCursor(); if (ev2.type === 'click' || ev2.type === 'mouseup') acClose() })
 editor.oninput = () => {
   if (!active) return
   if (diagnostics.some(d => d.path === active.path)) {
@@ -1018,6 +1090,8 @@ editor.oninput = () => {
   if (wasDirty !== (active.text !== active.original)) { tabBar(); files() }
   updateCursor()
   highlight()
+  scheduleSyntaxCheck()
+  scheduleAutocomplete()
 }
 
 const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" }
@@ -1032,6 +1106,12 @@ editor.onkeydown = event => {
   if (mod && event.shiftKey && k === 'd') { event.preventDefault(); duplicateLine(); return }
   if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     event.preventDefault(); moveLine(event.key === 'ArrowUp' ? -1 : 1); return
+  }
+  if (acPopupOpen() && !mod && !event.altKey) {
+    if (event.key === 'ArrowDown') { event.preventDefault(); acMove(1); return }
+    if (event.key === 'ArrowUp') { event.preventDefault(); acMove(-1); return }
+    if (event.key === 'Tab' || event.key === 'Enter') { event.preventDefault(); acAccept(); return }
+    if (event.key === 'Escape') { event.preventDefault(); acClose(); return }
   }
   if (event.key === 'Escape' && !$('findBar').hidden) { $('findClose').click(); return }
   if (editor.readOnly || mod) return
@@ -1102,6 +1182,327 @@ editor.onkeydown = event => {
     }
     editor.oninput()
   }
+}
+
+/* ============================================================
+   C/C++ Autocomplete + live syntax checker (IDE editor only)
+   ============================================================ */
+const isCppFile = path => !!path && /\.(cpp|cc|cxx|c|h|hpp|hh|hxx|inl)$/i.test(path)
+const AC_DIRECTIVES = [
+  ['#include', '#include <header>'], ['#include"', '#include "file.h"'],
+  ['#pragma once', ''], ['#define', '#define NAME value'], ['#undef', ''],
+  ['#if', '#if CONDITION'], ['#ifdef', '#ifdef NAME'], ['#ifndef', '#ifndef NAME'],
+  ['#elif', '#elif CONDITION'], ['#else', ''], ['#endif', ''], ['#error', '#error message'],
+  ['#warning', '#warning message'], ['#line', '#line number "file"'],
+]
+const AC_KEYWORDS = 'alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public reflexpr register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq'.split(' ')
+const AC_TYPES = 'size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t FILE string vector map unordered_map set unordered_set pair optional unique_ptr shared_ptr weak_ptr array span'.split(' ')
+const AC_STD = 'std::string std::vector std::map std::unordered_map std::set std::unordered_set std::pair std::optional std::unique_ptr std::shared_ptr std::array std::cout std::cerr std::cin std::endl std::move std::forward std::swap std::min std::max std::abs std::sqrt std::pow std::sin std::cos std::tan std::atan2 std::floor std::ceil std::round std::sort std::find std::count std::accumulate std::transform std::function std::thread std::mutex std::lock_guard std::chrono std::pow std::exp std::log std::log10 std::isfinite std::isnan'.split(' ')
+const AC_CFUNCS = 'printf fprintf sprintf snprintf scanf fscanf puts putchar fgets fopen fclose fread fwrite malloc calloc realloc free memcpy memmove memset memcmp strlen strcpy strncpy strcat strcmp strncmp strchr strstr atoi atof atol strtol strtod rand srand abs labs fabs sqrt pow sin cos tan asin acos atan atan2 exp log log10 ceil floor round fmod time clock exit abort assert qsort bsearch getenv system'.split(' ')
+const AC_HEADERS = [
+  ['<cstdio>', 'printf, FILE'], ['<cstdlib>', 'malloc, exit, rand'], ['<cstring>', 'memcpy, strlen'],
+  ['<cmath>', 'sqrt, sin, cos'], ['<cstdint>', 'uint32_t, int64_t'], ['<cstddef>', 'size_t, nullptr'],
+  ['<cassert>', 'assert'], ['<ctime>', 'time, clock'], ['<csignal>', 'signal'],
+  ['<iostream>', 'std::cout, std::cin'], ['<fstream>', 'std::ifstream'], ['<sstream>', 'std::stringstream'],
+  ['<string>', 'std::string'], ['<vector>', 'std::vector'], ['<array>', 'std::array'],
+  ['<algorithm>', 'std::sort, std::find'], ['<numeric>', 'std::accumulate'], ['<utility>', 'std::pair, std::move'],
+  ['<memory>', 'std::unique_ptr'], ['<optional>', 'std::optional'], ['<functional>', 'std::function'],
+  ['<map>', 'std::map'], ['<unordered_map>', 'std::unordered_map'], ['<set>', 'std::set'],
+  ['<unordered_set>', 'std::unordered_set'], ['<thread>', 'std::thread'], ['<mutex>', 'std::mutex'],
+  ['<chrono>', 'std::chrono'], ['<limits>', 'std::numeric_limits'], ['<stdexcept>', 'std::runtime_error'],
+  ['<cctype>', 'isalpha, tolower'], ['<climits>', 'INT_MAX'], ['<float.h>', 'FLT_MAX'],
+  ['<stdio.h>', 'printf, FILE'], ['<stdlib.h>', 'malloc, exit'], ['<string.h>', 'memcpy, strlen'],
+  ['<math.h>', 'sqrt, sin'], ['<stdint.h>', 'uint32_t'], ['<stdbool.h>', 'bool'],
+  ['<assert.h>', 'assert'], ['<time.h>', 'time'],
+]
+const AC_NEON = 'neon_tick NeonFrame pickup_value'.split(' ')
+const AC_SNIPPETS = [
+  ['for', 'for (int i = 0; i < count; ++i) {\n    \n}'],
+  ['if', 'if (condition) {\n    \n}'],
+  ['while', 'while (condition) {\n    \n}'],
+  ['function', 'void name() {\n    \n}'],
+  ['struct', 'struct Name {\n    \n};'],
+  ['class', 'class Name {\npublic:\n    \n};'],
+  ['main', 'int main() {\n    \n    return 0;\n}'],
+  ['include guard', '#ifndef NAME_H\n#define NAME_H\n\n#endif // NAME_H'],
+]
+
+function acPopupEl() { return $('acPopup') }
+function acPopupOpen() { const el = acPopupEl(); return !!el && !el.hidden && acItems.length > 0 }
+function acClose() {
+  const el = acPopupEl(); if (el) el.hidden = true
+  acItems = []; acIndex = 0; acRange = null
+}
+
+function acCandidates(prefix, mode) {
+  const out = [], seen = new Set()
+  const add = (text, kind, detail = '') => {
+    if (!text || seen.has(text)) return
+    seen.add(text); out.push({ text, kind, detail })
+  }
+  if (mode === 'directive') {
+    for (const [d, det] of AC_DIRECTIVES) add(d, 'directive', det)
+  } else if (mode === 'header') {
+    for (const [h, det] of AC_HEADERS) add(h, 'header', det)
+    // Local project headers, e.g. "neon_game.h"
+    for (const p of (info?.files || [])) {
+      const base = p.split('/').pop()
+      if (/\.(h|hpp|hh|hxx)$/i.test(base)) add('"' + base + '"', 'header', p)
+    }
+    if (active?.path?.startsWith('src/')) {
+      for (const t of tabs.values()) {
+        if (/^src\/[^/]+\.(h|hpp|hh|hxx)$/i.test(t.path)) add('"' + t.path.split('/').pop() + '"', 'header', t.path)
+      }
+    }
+  } else {
+    for (const k of AC_KEYWORDS) add(k, 'keyword')
+    for (const t of AC_TYPES) add(t, 'type')
+    for (const s of AC_STD) add(s, 'std')
+    for (const f of AC_CFUNCS) add(f, 'function')
+    for (const n of AC_NEON) add(n, 'Neon API')
+    for (const [name, body] of AC_SNIPPETS) add(name, 'snippet', body.split('\n')[0])
+    // Words already used in open files (identifiers, types, functions)
+    const wordRe = /[A-Za-z_][A-Za-z0-9_]*/g
+    const collect = text => { let m; while ((m = wordRe.exec(text))) { if (m[0].length >= 2) add(m[0], 'in file') } }
+    collect(editor.value)
+    for (const t of tabs.values()) if (t !== active && isCppFile(t.path)) collect(t.text || '')
+    const headerTab = tabs.get('src/neon_game.h')
+    if (headerTab) collect(headerTab.text || '')
+  }
+  const needle = prefix.toLowerCase()
+  const starts = out.filter(c => c.text.toLowerCase().startsWith(needle))
+  const rest = out.filter(c => !c.text.toLowerCase().startsWith(needle) && c.text.toLowerCase().includes(needle))
+  return [...starts, ...rest].slice(0, 12)
+}
+
+function acContext() {
+  if (!active || !isCppFile(active.path) || editor.readOnly) return null
+  const pos = editor.selectionStart
+  if (pos !== editor.selectionEnd) return null
+  const text = editor.value
+  const lineStart = text.lastIndexOf('\n', pos - 1) + 1
+  const before = text.slice(lineStart, pos)
+  // Inside #include <...> or #include "..." ?
+  const inc = before.match(/#\s*include\s*(<|")([A-Za-z0-9_.\-]*)$/)
+  if (inc) {
+    const start = pos - inc[2].length
+    return { mode: 'header', prefix: inc[2], start, end: pos, quote: inc[1] }
+  }
+  // Preprocessor directive word, e.g. "#incl"
+  const dir = before.match(/#([A-Za-z_]*)$/)
+  if (dir && /^\s*#/.test(before)) {
+    return { mode: 'directive', prefix: '#' + dir[1], start: lineStart + before.indexOf('#'), end: pos }
+  }
+  const word = before.match(/[A-Za-z_][A-Za-z0-9_]*$/)
+  if (word) return { mode: 'word', prefix: word[0], start: pos - word[0].length, end: pos }
+  return null
+}
+
+function acPosition() {
+  const pos = acRange ? acRange.start : editor.selectionStart
+  const before = editor.value.slice(0, pos)
+  const lines = before.split('\n')
+  const line = lines.length - 1
+  const colChars = lines.at(-1).replace(/\t/g, '    ').length
+  const cs = getComputedStyle(editor)
+  const charW = parseFloat(cs.fontSize) * 0.6 || 7.8
+  const lineH = 22
+  let x = 56 + 10 + colChars * charW - editor.scrollLeft
+  let y = 12 + (line + 1) * lineH - editor.scrollTop
+  const shell = editorShell.getBoundingClientRect()
+  const maxX = Math.max(8, shell.width - 92 - 348)
+  x = Math.max(64, Math.min(x, maxX))
+  if (y > shell.height - 290) y = Math.max(8, 12 + line * lineH - editor.scrollTop - 272)
+  return { x, y }
+}
+
+function acRender() {
+  const el = acPopupEl(); if (!el) return
+  el.replaceChildren()
+  acItems.forEach((item, i) => {
+    const row = document.createElement('div')
+    row.className = 'ac-item' + (i === acIndex ? ' selected' : '')
+    row.setAttribute('role', 'option')
+    const txt = document.createElement('span'); txt.className = 'ac-text'; txt.textContent = item.text
+    const kind = document.createElement('span'); kind.className = 'ac-kind'; kind.textContent = item.kind
+    row.append(txt, kind)
+    if (item.detail) row.title = item.detail
+    row.addEventListener('mousedown', ev => { ev.preventDefault(); acIndex = i; acAccept() })
+    row.addEventListener('mouseenter', () => { acIndex = i; acPaintSelection() })
+    el.append(row)
+  })
+  const foot = document.createElement('div'); foot.className = 'ac-foot'
+  foot.textContent = 'Tab / Enter / click to insert · ↑↓ to choose · Esc to close'
+  el.append(foot)
+  const { x, y } = acPosition()
+  el.style.left = x + 'px'; el.style.top = y + 'px'
+  el.hidden = false
+}
+
+function acPaintSelection() {
+  const el = acPopupEl(); if (!el) return
+  el.querySelectorAll('.ac-item').forEach((row, i) => row.classList.toggle('selected', i === acIndex))
+}
+
+function acMove(dir) {
+  if (!acItems.length) return
+  acIndex = (acIndex + dir + acItems.length) % acItems.length
+  acPaintSelection()
+  const el = acPopupEl()
+  const row = el?.querySelectorAll('.ac-item')[acIndex]
+  row?.scrollIntoView({ block: 'nearest' })
+}
+
+function acAccept() {
+  const item = acItems[acIndex]
+  if (!item || !acRange) { acClose(); return }
+  const snippet = AC_SNIPPETS.find(s => s[0] === item.text && item.kind === 'snippet')
+  let insert = snippet ? snippet[1] : item.text
+  let caretOffset = insert.length
+  if (snippet) {
+    const hole = insert.indexOf('\n    \n')
+    if (hole >= 0) caretOffset = hole + 5
+  }
+  const { start, end } = acRange
+  acClose()
+  editor.setRangeText(insert, start, end, 'end')
+  if (snippet && caretOffset !== insert.length) editor.setSelectionRange(start + caretOffset, start + caretOffset)
+  editor.oninput()
+}
+
+function updateAutocomplete() {
+  const ctx = acContext()
+  if (!ctx) { acClose(); return }
+  const items = acCandidates(ctx.prefix, ctx.mode)
+  if (!items.length) { acClose(); return }
+  acRange = { start: ctx.start, end: ctx.end, mode: ctx.mode, quote: ctx.quote }
+  // In header mode keep the full <...> / "..." replacement range:
+  // the typed prefix sits between the brackets, accepting replaces it.
+  acItems = items; acIndex = 0
+  acRender()
+}
+
+function scheduleAutocomplete() {
+  clearTimeout(acTimer)
+  acTimer = setTimeout(updateAutocomplete, 60)
+}
+
+/* ---- Live C/C++ syntax checker ---- */
+const AC_KNOWN_HEADERS = new Set(AC_HEADERS.map(h => h[0].slice(1, -1)))
+const AC_KNOWN_DIRECTIVES = new Set(['include', 'define', 'undef', 'if', 'ifdef', 'ifndef', 'elif', 'else', 'endif', 'error', 'warning', 'pragma', 'line'])
+
+function checkCppSyntax(text, path) {
+  const out = []
+  const lines = text.split('\n')
+  const stack = [] // {ch, line, col}
+  let inBlockComment = false, blockCommentLine = 0, blockCommentCol = 0
+  const push = (line, col, severity, message, length = 1) =>
+    out.push({ path, line, column: col, severity, message, length, hint: '' })
+  const CLOSE_FOR = { ')': '(', ']': '[', '}': '{' }
+  let prevSignificant = '' // last non-space char of previous code line (for ';' heuristic)
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li]
+    const lineNo = li + 1
+    const trimmed = raw.trim()
+    // Preprocessor checks
+    if (!inBlockComment && trimmed.startsWith('#')) {
+      const m = trimmed.match(/^#\s*([A-Za-z_]+)?\s*(.*)$/)
+      const directive = m?.[1] || ''
+      if (directive && !AC_KNOWN_DIRECTIVES.has(directive)) {
+        const col = raw.indexOf(directive) + 1
+        push(lineNo, col, 'error', `Unknown preprocessor directive '#${directive}'. Did you mean #include, #define or #pragma?`, directive.length + 1)
+      } else if (directive === 'include') {
+        const rest = (m?.[2] || '').trim()
+        const inc = rest.match(/^(<[^>\n]*>|"[^"\n]*")/)
+        if (!inc) {
+          const col = raw.indexOf('include') + 1
+          push(lineNo, col, 'error', 'Expected a header after #include, like #include <cstdio> or #include "neon_game.h"', 7)
+        } else {
+          const name = inc[1].slice(1, -1)
+          const isAngle = inc[1].startsWith('<')
+          const localExists = !isAngle || [...tabs.keys()].some(p => p.endsWith('/' + name) || p === 'src/' + name)
+          if (isAngle && !AC_KNOWN_HEADERS.has(name) && !localExists) {
+            const col = raw.indexOf('<') + 1
+            push(lineNo, col, 'warning', `Unknown header <${name}>. Check the spelling or add the header to the project.`, name.length + 2)
+          }
+        }
+      }
+      continue
+    }
+    // Tokenize the line, skipping strings / char literals / comments.
+    let i = 0, lineHasCode = false, lastCodeChar = '', lastCodeCol = 0
+    while (i < raw.length) {
+      const ch = raw[i], next = raw[i + 1] || ''
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; i += 2 } else i++
+        continue
+      }
+      if (ch === '/' && next === '*') { inBlockComment = true; blockCommentLine = lineNo; blockCommentCol = i + 1; i += 2; continue }
+      if (ch === '/' && next === '/') break
+      if (ch === '"' || ch === "'") {
+        const quote = ch, startCol = i + 1
+        i++
+        let closed = false
+        while (i < raw.length) {
+          if (raw[i] === '\\') { i += 2; continue }
+          if (raw[i] === quote) { closed = true; i++; break }
+          i++
+        }
+        if (!closed) {
+          push(lineNo, startCol, 'error', quote === '"' ? 'Unterminated string literal — missing closing "' : "Unterminated character literal — missing closing '", Math.max(1, raw.length - startCol + 1))
+        }
+        lineHasCode = true; lastCodeChar = quote; lastCodeCol = startCol
+        continue
+      }
+      if ('([{'.includes(ch)) { stack.push({ ch, line: lineNo, col: i + 1 }); lineHasCode = true; lastCodeChar = ch; lastCodeCol = i + 1; i++; continue }
+      if (')]}'.includes(ch)) {
+        const open = stack.pop()
+        if (!open || open.ch !== CLOSE_FOR[ch]) {
+          push(lineNo, i + 1, 'error', open ? `Mismatched '${ch}' — this closes '${open.ch}' opened on line ${open.line}` : `Unexpected '${ch}' with no matching opening bracket`, 1)
+        }
+        lineHasCode = true; lastCodeChar = ch; lastCodeCol = i + 1; i++; continue
+      }
+      if (!/\s/.test(ch)) { lineHasCode = true; lastCodeChar = ch; lastCodeCol = i + 1 }
+      i++
+    }
+    // Missing-semicolon heuristic: previous code line ended with a word,
+    // number, ')' or ']' (not '{', '}', ';', ':' ...) and this line is not a
+    // continuation (operators, '.', '->', another statement start handled by
+    // common cases). Only flag when both lines look like statements.
+    if (lineHasCode && prevSignificant && /[\w)\]]/.test(prevSignificant.ch)) {
+      const first = trimmed[0] || ''
+      const looksLikeContinuation = /^[+\-*/%=<>!&|^~?:.,)\]}]/.test(first) || trimmed.startsWith('->')
+      const prevLooksComplete = !/^(if|for|while|switch|else|catch)\b/.test(prevSignificant.lineText)
+      if (!looksLikeContinuation && prevLooksComplete) {
+        push(prevSignificant.line, prevSignificant.col, 'warning', "Possible missing ';' at the end of this statement", 1)
+      }
+    }
+    if (lineHasCode) prevSignificant = { ch: lastCodeChar, col: lastCodeCol, line: lineNo, lineText: trimmed }
+    else if (trimmed) prevSignificant = prevSignificant // comment-only line: keep previous
+    if (!trimmed) prevSignificant = prevSignificant
+  }
+  if (inBlockComment) push(blockCommentLine, blockCommentCol, 'error', 'Unterminated block comment — missing closing */', 2)
+  for (const open of stack) {
+    const close = { '(': ')', '[': ']', '{': '}' }[open.ch]
+    push(open.line, open.col, 'error', `Unclosed '${open.ch}' — expected '${close}'`, 1)
+  }
+  return out.slice(0, 60)
+}
+
+function scheduleSyntaxCheck() {
+  clearTimeout(syntaxTimer)
+  syntaxTimer = setTimeout(() => {
+    if (!active || !isCppFile(active.path)) {
+      if (liveDiagnostics.length) { liveDiagnostics = []; showProblems() }
+      return
+    }
+    const next = checkCppSyntax(editor.value, active.path)
+    const same = next.length === liveDiagnostics.length &&
+      next.every((d, i) => d.line === liveDiagnostics[i].line && d.column === liveDiagnostics[i].column && d.message === liveDiagnostics[i].message)
+    if (same) return
+    liveDiagnostics = next
+    showProblems()
+  }, 350)
 }
 
 /* Find & Replace */
@@ -2259,12 +2660,13 @@ function appendLog(lines) {
 }
 
 function showProblems() {
-  const errs = diagnostics.filter(d => d.severity === 'error').length
-  const warns = diagnostics.filter(d => d.severity !== 'error').length
-  $('dockProblemsBadge').textContent = String(diagnostics.length)
+  const all = [...diagnostics, ...liveDiagnostics]
+  const errs = all.filter(d => d.severity === 'error').length
+  const warns = all.filter(d => d.severity !== 'error').length
+  $('dockProblemsBadge').textContent = String(all.length)
   $('problemCount').textContent = `${errs} errors · ${warns} warn`
-  $('diagnosticsEmpty').hidden = diagnostics.length > 0
-  $('diagnostics').replaceChildren(...diagnostics.map(d => {
+  $('diagnosticsEmpty').hidden = all.length > 0
+  $('diagnostics').replaceChildren(...all.map(d => {
     const row = button('', async () => {
       if (!d.path) return
       await open(d.path)
@@ -2284,6 +2686,7 @@ function showProblems() {
   }))
   gutterKey = ''
   annotate()
+  renderSyntaxPlain()
 }
 
 async function task(action) {

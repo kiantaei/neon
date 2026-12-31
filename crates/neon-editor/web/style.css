@@ -1014,6 +1014,63 @@ pre, textarea {
 }
 #editor::selection { background: rgba(56, 189, 248, 0.30) }
 
+/* Live syntax diagnostics: red squiggly underlines in the code layer */
+#syntax .diag-err {
+  text-decoration: underline wavy var(--err) 1.5px;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
+}
+#syntax .diag-warn {
+  text-decoration: underline wavy var(--warn) 1.5px;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
+}
+
+/* C/C++ autocomplete popup */
+#acPopup {
+  position: absolute;
+  z-index: 8;
+  min-width: 220px;
+  max-width: 340px;
+  max-height: 264px;
+  overflow: auto;
+  padding: 5px;
+  background: var(--glass-popover);
+  backdrop-filter: var(--glass-blur-heavy);
+  -webkit-backdrop-filter: var(--glass-blur-heavy);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  font: 400 12.5px/1.5 var(--font-mono);
+}
+#acPopup .ac-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--fg-soft);
+}
+#acPopup .ac-item .ac-text { overflow: hidden; text-overflow: ellipsis }
+#acPopup .ac-item .ac-kind {
+  margin-left: auto;
+  font: 600 9.5px/1 var(--font-ui);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--subtle);
+}
+#acPopup .ac-item.selected { background: var(--accent-soft); color: var(--fg) }
+#acPopup .ac-item.selected .ac-kind { color: var(--accent) }
+#acPopup .ac-foot {
+  padding: 4px 8px 2px;
+  font: 11px/1.4 var(--font-ui);
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+}
+
 #minimapWrap {
   position: absolute;
   top: 0;
