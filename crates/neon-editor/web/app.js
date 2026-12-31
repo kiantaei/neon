@@ -2382,9 +2382,9 @@ const actions = {
     const card = document.createElement('div')
     card.className = 'gs-dialog-card'
     const h = document.createElement('h3')
-    h.textContent = 'Choose what to export'
+    h.textContent = 'Export native game — choose systems'
     const p = document.createElement('p')
-    p.textContent = 'Tick the systems to include in your exported game. Untick to leave them out — everything else ships fully working.'
+    p.textContent = 'Native export only: a real .exe + DLLs + game files (scenes, logic, assets, MP4 videos, MP3/WAV sounds & speech). No HTML or web files ever ship. Tick the systems to include; untick to leave them out.'
     card.append(h, p)
     const boxes = []
     for (const sys of catalog || []) {
@@ -2546,7 +2546,7 @@ const actions = {
       }
       const incl = Array.isArray(result.systems_included) ? ` Systems: ${result.systems_included.join(', ')}.` : ''
       const media = result.media_copied ? `, +${result.media_copied} media files (MP4 videos, MP3/WAV sounds & speech)` : ''
-      const summary = `Exported FULL native game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds${media}) → ${result.folder}.${incl}`
+      const summary = `Exported native game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds${media}; no HTML/web files) → ${result.folder}.${incl}`
       appendLog([summary])
       status(summary)
       toast('Export complete', 'ok')

@@ -531,13 +531,36 @@ const EXPORT_EXCLUDED_DIRS: &[&str] = &[
     ".git", ".hg", ".svn", ".cache", ".arena", ".venv", ".mypy_cache", ".pytest_cache",
     ".ruff_cache", ".next", ".idea", ".vscode", "__pycache__", "node_modules", "target",
     "build", "out", "Binaries", "Intermediate", "Saved", "DerivedDataCache",
+    "web", "www", "public", "html", "dist", "site",
 ];
 
-/// Web files never belong in a native Neon game export: the exported game is a
-/// real `.exe` with DLLs and game files, not a web page. HTML/CSS/JS sources
-/// (the IDE's own web UI, prototypes, etc.) are skipped wherever they sit in
-/// the project tree.
-const EXPORT_EXCLUDED_EXTENSIONS: &[&str] = &["html", "htm", "js", "mjs", "css"];
+/// Native-only export: the exported game is a built `.exe` plus DLLs and game
+/// data files — never a web page. Only these extensions are copied from the
+/// project tree; everything else (HTML/JS/CSS/WASM web files, C/C++ sources,
+/// scripts, configs, caches) stays in the project. The single exception is a
+/// README note so players know what the folder is.
+const EXPORT_ALLOWED_EXTENSIONS: &[&str] = &[
+    // game data
+    "json", "neon", "scene", "model", "obj", "mtl", "gltf", "glb", "fbx", "dae",
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tga", "dds", "hdr", "exr", "svg",
+    "txt", "md",
+    // fonts
+    "ttf", "otf", "woff", "woff2",
+    // media: MP4 cutscene videos, MP3/WAV/OGG music, sounds & speech
+    "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v",
+    "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "aiff", "aif",
+    // native runtime libraries shipped beside the exe
+    "dll", "so", "dylib",
+];
+
+/// Web files that must never appear in an exported game folder. Checked by
+/// extension everywhere in the output (including a final sweep), so no
+/// HTML/JS/CSS/WASM file can ship — not even a stale one already sitting in a
+/// reused export folder.
+const EXPORT_EXCLUDED_EXTENSIONS: &[&str] = &[
+    "html", "htm", "xhtml", "shtml", "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "sass",
+    "less", "wasm", "map", "php", "asp", "aspx", "jsp",
+];
 
 /// Media extensions that always ship with the exported game (cutscene videos,
 /// music, voice/speech lines and sound effects).
@@ -563,6 +586,51 @@ fn is_media_file(rel: &str) -> bool {
     has_export_extension(rel, EXPORT_MEDIA_EXTENSIONS)
 }
 
+/// True when a project file may ship in the native export. Game data + media
+/// only; web files, sources and scripts never ship.
+fn export_file_allowed(rel: &str) -> bool {
+    if is_web_file(rel) {
+        return false;
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    // Plain-text game data ships (notes, credits, licenses); build/config
+    // text files (CMakeLists.txt, *.cmake, CI configs…) never do.
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cmake") || lower.ends_with(".cmake") || lower.starts_with('.') {
+        return false;
+    }
+    if lower == "readme.md" || lower == "readme.txt" {
+        return true;
+    }
+    has_export_extension(rel, EXPORT_ALLOWED_EXTENSIONS)
+}
+
+/// Removes any web files from the export folder (e.g. stale files from an
+/// earlier HTML-era export reused as the output folder) so the packaged game
+/// folder is guaranteed native-only: `.exe` + DLLs + game data + media.
+fn sweep_web_files(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            removed += sweep_web_files(&path);
+            // Drop now-empty web folders (web/, public/, html/ …).
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ["web", "www", "public", "html"].contains(&name.as_str()) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        } else if kind.is_file() {
+            let rel = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if is_web_file(&rel) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Media folders at the project root (in addition to `assets/`, which the
 /// scenes/assets systems already own). Files here ship with the Media system.
 const EXPORT_MEDIA_DIRS: &[&str] = &["media", "videos", "audio", "sounds", "cutscenes"];
@@ -572,10 +640,12 @@ fn in_media_dir(rel: &str) -> bool {
     EXPORT_MEDIA_DIRS.contains(&first)
 }
 
-/// Copies the FULL game content tree (scenes, logic/triggers/dialogue, assets,
-/// sounds, data files, ...) from the project root into `dest_dir`, preserving
-/// relative paths. Skips build/cache directories, the export folder itself when
-/// it lives inside the project, and files already placed there (exe/DLLs/data).
+/// Copies the native game content (scenes, logic/triggers/dialogue, assets,
+/// media — MP4 videos, MP3/WAV sounds & speech, data files) from the project
+/// root into `dest_dir`, preserving relative paths. Only game-data/media
+/// extensions ship; web files, sources and scripts never do. Skips
+/// build/cache directories, the export folder itself when it lives inside
+/// the project, and files already placed there (exe/DLLs/data).
 /// Systems the export chooser can include/exclude. Each entry maps a
 /// checkbox id to the project-relative files that make the system work in the
 /// exported game. `None` (or an empty list) means "export everything".
@@ -594,8 +664,8 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
 /// the user included in this export. Files owned by no listed system always
 /// pass; files owned by an excluded system are skipped.
 fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
-    // Native game export only: web files never ship, whatever is ticked.
-    if is_web_file(rel) {
+    // Native-only export: web files and non-game files never ship.
+    if !export_file_allowed(rel) {
         return false;
     }
     // Media files (MP4 videos, MP3/WAV/OGG sounds & speech) ship with the
@@ -656,8 +726,9 @@ fn copy_full_project_content_counted(project: &Project, dest_dir: &Path, include
         if rel.split('/').any(|part| EXPORT_EXCLUDED_DIRS.contains(&part)) {
             continue;
         }
-        // Native game export only — never ship web/HTML/JS/CSS files.
-        if is_web_file(&rel) {
+        // Native-only export: only game data + media ship — never web files,
+        // sources, or scripts.
+        if !export_file_allowed(&rel) {
             continue;
         }
         if !export_allows(&rel, include) {
@@ -756,8 +827,9 @@ fn resolve_game_exe_stem(project: &Project) -> String {
 /// Builds a standalone Release executable containing the project's C/C++ game
 /// code, copies the `.exe`, `neon_render.dll` (so the exported game renders with
 /// the EXACT SAME PBR / BVH / HDR-bloom engine as Studio!), every runtime `.dll`,
-/// and then the FULL game content (scenes, `logic/` triggers + dialogue, assets,
-/// sounds, data files - everything except build/cache folders) into `dest_dir`.
+/// and then the native game content (scenes, `logic/` triggers + dialogue,
+/// assets, media — MP4 videos, MP3/WAV sounds & speech, data files) into
+/// `dest_dir`. This is a native-only export: no HTML/web files ever ship.
 pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
     export_standalone_filtered(project, dest_dir, None)
 }
@@ -869,7 +941,21 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
     // never shipped.
     let (content_copied, media_copied) = copy_full_project_content_counted(project, dest_dir, include);
     let assets_copied = content_copied;
-    log.push_str(&format!("\nExported full game content: {content_copied} files ({media_copied} media: videos/sounds/speech)\n"));
+    // A short native-game README so the folder is self-explaining. Never
+    // overwrite a player's own README that shipped from the project.
+    let readme = dest_dir.join("README.txt");
+    if !readme.is_file() {
+        let _ = fs::write(
+            &readme,
+            format!(
+                "{exe_name} — a Neon native game\n\nRun {exe_name} to play. Keep the DLLs and the game folders (assets/, logic/, media/) beside the executable — the game loads its scenes, logic and media (MP4 videos, MP3/WAV sounds & speech) from this folder.\n"
+            ),
+        );
+    }
+    // Final guarantee: strip any web files (stale leftovers from an earlier
+    // HTML-era export in a reused folder) so the package is native-only.
+    let web_removed = sweep_web_files(dest_dir);
+    log.push_str(&format!("\nExported native game content: {content_copied} files ({media_copied} media: videos/sounds/speech), {web_removed} web files excluded\n"));
 
     Ok(Json::obj([
         ("ok", Json::Bool(true)),
@@ -880,6 +966,8 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         ("assets_copied", Json::number(assets_copied as f64)),
         ("files_copied", Json::number(content_copied as f64)),
         ("media_copied", Json::number(media_copied as f64)),
+        ("web_files_removed", Json::number(web_removed as f64)),
+        ("native_only", Json::Bool(true)),
         ("full_export", Json::Bool(true)),
         ("systems_included", Json::Array(match include {
             Some(list) if !list.is_empty() => list.iter().map(|s| s.as_str().into()).collect(),
@@ -924,6 +1012,17 @@ mod tests {
         assert!(!export_allows("web/app.js", Some(&all)));
         assert!(!export_allows("web/style.css", None));
         assert!(!export_allows("page.HTM", Some(&all)));
+        assert!(!export_allows("game.wasm", Some(&all)));
+        assert!(!export_allows("bundle.js.map", Some(&all)));
+        // Native-only allowlist: sources and scripts never ship either.
+        assert!(!export_allows("src/game.cpp", Some(&all)));
+        assert!(!export_allows("src/neon_game.h", Some(&all)));
+        assert!(!export_allows("build.ps1", Some(&all)));
+        assert!(!export_allows("CMakeLists.txt", Some(&all)));
+        assert!(export_file_allowed("README.md"));
+        assert!(export_file_allowed("assets/level.scene.json"));
+        assert!(export_file_allowed("media/intro.mp4"));
+        assert!(!export_file_allowed("web/index.html"));
         // Excluding director drops only the language packs.
         let no_director: Vec<String> = all.iter().filter(|s| *s != "director").cloned().collect();
         assert!(!export_allows("assets/lang/language.json", Some(&no_director)));
@@ -932,7 +1031,7 @@ mod tests {
         assert!(export_allows("logic/combat.json", Some(&[])));
         assert!(export_allows("media/intro.mp4", None));
         assert!(export_allows("assets/sounds/hello.mp3", Some(&[])));
-        // Unowned files always pass.
+        // Unowned game-data files pass (e.g. a top-level README).
         assert!(export_allows("README.md", Some(&no_gameplay)));
         // The catalog JSON the chooser renders has all eight systems.
         let catalog = export_systems_json();
@@ -1014,6 +1113,12 @@ mod tests {
         fs::write(root.join("assets/sounds/hello.mp3"), b"fake-mp3").unwrap();
         fs::write(root.join("index.html"), "<html>web</html>").unwrap();
         fs::write(root.join("app.js"), "web").unwrap();
+        fs::write(root.join("game.wasm"), b"wasm").unwrap();
+        // A stale web file already sitting in the output folder (from an old
+        // HTML-era export) must be swept away by the native export.
+        fs::create_dir_all(dist.join("web")).unwrap();
+        fs::write(dist.join("old.html"), "stale").unwrap();
+        fs::write(dist.join("web/old.js"), "stale").unwrap();
 
         let report = export_standalone(&project, &dist).unwrap();
         assert_eq!(report.get("ok").and_then(Json::as_bool), Some(true), "{}", report.to_pretty_string());
@@ -1038,6 +1143,12 @@ mod tests {
         assert!(dist.join("assets/sounds/hello.mp3").is_file(), "MP3 speech/sounds must be exported");
         assert!(!dist.join("index.html").exists(), "HTML files must not be exported");
         assert!(!dist.join("app.js").exists(), "JS web files must not be exported");
+        assert!(!dist.join("game.wasm").exists(), "WASM web files must not be exported");
+        assert!(!dist.join("old.html").exists(), "stale HTML in the output folder must be swept");
+        assert!(!dist.join("web/old.js").exists(), "stale JS in the output folder must be swept");
+        assert!(!dist.join("src/game.cpp").exists(), "C++ sources must not ship in the game folder");
+        assert!(dist.join("README.txt").is_file(), "native game README must be written");
+        assert_eq!(report.get("native_only").and_then(Json::as_bool), Some(true));
         let media_copied = report.get("media_copied").and_then(Json::as_f64).unwrap_or(0.0);
         assert!(media_copied >= 3.0, "media count should cover wav+mp4+mp3, got {media_copied}");
         assert_eq!(report.get("full_export").and_then(Json::as_bool), Some(true));
