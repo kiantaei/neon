@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="style.css">
   <script defer src="app.js"></script>
   <script defer src="director.js"></script>
+  <script defer src="gameplay.js"></script>
 </head>
 <body>
   <header>
@@ -147,6 +148,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
         <span>AI Agent</span>
       </button>
+      <button data-pane="gameplay" title="Game Systems — Combat, Inventory, Music, Destructibles, Achievements &amp; Saves">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h12v18l-2-1.6L14 21l-2-1.6L10 21l-2-1.6L6 21z"/><path d="M9 7h6M9 11h6"/></svg>
+        <span>Game Systems</span>
+      </button>
       <button data-pane="director" title="Director — Cutscenes, Weather, Worldgen, Tracker, Languages &amp; Controls (Ctrl+0)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18M7.5 5v14M16.5 5v14M7.5 9l-1.8 2 1.8 2M16.5 9l1.8 2-1.8 2"/></svg>
         <span>Director</span>
@@ -225,6 +230,7 @@
           <button data-pane="npcs">NPCs</button>
           <button data-pane="playtest">Playtest</button>
           <button data-pane="director">Director</button>
+          <button data-pane="gameplay">Game Systems</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1097,6 +1103,227 @@
                 </div>
               </div>
               <div id="dirInIssues" class="dir-issues"></div>
+            </section>
+          </div>
+        </article>
+
+        <article id="gameplay" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Game Systems — Combat · Inventory · Music · Destructibles · Achievements</h3>
+                <p>Five gameplay systems in one place. Everything saves to logic/*.json and ships with the full-game export — pick exactly which systems to include when you export.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <span id="gsStatus" class="count-badge">Ready</span>
+              </div>
+            </div>
+
+            <!-- 1. Combat & Boss Designer -->
+            <section class="glass-card gs-card" id="gsCombatCard">
+              <div class="gs-card-head">
+                <h4>⚔️ Combat &amp; Boss Designer</h4>
+                <div class="gs-row">
+                  <select id="gsCbFighter"></select>
+                  <button id="gsCbAddFighter" class="ins-chip">+ Fighter</button>
+                  <button id="gsCbPresetBoss" class="ins-chip">Boss preset</button>
+                  <button id="gsCbPresetHero" class="ins-chip">Hero preset</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Name<input id="gsCbName" type="text"></label>
+                <label>Role<select id="gsCbRole"><option value="player">player</option><option value="npc">npc</option><option value="boss">boss</option></select></label>
+                <label>Max health<input id="gsCbHealth" type="number" step="1"></label>
+                <label>Move speed<input id="gsCbSpeed" type="number" step="0.1"></label>
+                <label>Attack range<input id="gsCbRange" type="number" step="0.1"></label>
+                <label>NPC id (NPC Creator)<input id="gsCbNpc" type="text" placeholder="bram"></label>
+                <label>Idle anim state<input id="gsCbIdle" type="text"></label>
+                <label>Move anim state<input id="gsCbMove" type="text"></label>
+                <label>Hurt anim state<input id="gsCbHurt" type="text"></label>
+                <label>Death anim state<input id="gsCbDeath" type="text"></label>
+              </div>
+              <h5>Weapons</h5>
+              <div id="gsCbWeapons"></div>
+              <div class="gs-row"><button id="gsCbAddWeapon" class="ins-chip">+ Weapon</button></div>
+              <h5>Abilities (cooldowns)</h5>
+              <div id="gsCbAbilities"></div>
+              <div class="gs-row"><button id="gsCbAddAbility" class="ins-chip">+ Ability</button></div>
+              <h5>Melee combo chain</h5>
+              <div id="gsCbCombo"></div>
+              <div class="gs-row"><button id="gsCbAddCombo" class="ins-chip">+ Combo step</button></div>
+              <h5>Boss phases (HP thresholds)</h5>
+              <div id="gsCbPhases"></div>
+              <div class="gs-row"><button id="gsCbAddPhase" class="ins-chip">+ Phase</button></div>
+              <div class="gs-grid">
+                <label>Damage numbers<input id="gsCbDmgNums" type="checkbox"></label>
+                <label>Damage color<input id="gsCbDmgColor" type="color"></label>
+                <label>Crit color<input id="gsCbCritColor" type="color"></label>
+                <label>Heal color<input id="gsCbHealColor" type="color"></label>
+                <label>Font size<input id="gsCbFontSize" type="number" step="1"></label>
+                <label>Hit-stop (s)<input id="gsCbHitStop" type="number" step="0.01"></label>
+                <label>Screen shake<input id="gsCbShake" type="number" step="0.01"></label>
+                <label>Hit effect prefab<input id="gsCbHitFx" type="text" placeholder="spark_hit"></label>
+                <label>Crit chance (0–1)<input id="gsCbCritChance" type="number" step="0.05"></label>
+                <label>Crit multiplier<input id="gsCbCritMult" type="number" step="0.1"></label>
+              </div>
+              <div class="gs-grid">
+                <label>Simulate HP fraction<input id="gsCbHpFrac" type="range" min="0" max="1" step="0.05" value="1"></label>
+                <label>Simulate flags (key=value, one per line)<textarea id="gsCbFlags" rows="2" placeholder="boss_enraged=true"></textarea></label>
+              </div>
+              <div class="gs-row">
+                <button id="gsCbSimulate" class="ins-chip accent-outline">▶ Simulate fight</button>
+                <button id="gsCbSave" class="ins-chip accent-outline">Save combat.json</button>
+              </div>
+              <div id="gsCbPreview" class="gs-preview">Pick a fighter and simulate to preview its combat sheet.</div>
+              <div id="gsCbIssues" class="gs-issues"></div>
+            </section>
+
+            <!-- 2. Inventory, Shop & Crafting -->
+            <section class="glass-card gs-card" id="gsInvCard">
+              <div class="gs-card-head">
+                <h4>🎒 Inventory, Shop &amp; Crafting</h4>
+                <div class="gs-row">
+                  <button id="gsInvPreset" class="ins-chip">Load preset catalog</button>
+                  <button id="gsInvSave" class="ins-chip accent-outline">Save inventory.json</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Grid columns<input id="gsInvCols" type="number" step="1" min="1" max="12"></label>
+                <label>Grid rows<input id="gsInvRows" type="number" step="1" min="1" max="12"></label>
+                <label>Gold flag<input id="gsInvGoldFlag" type="text"></label>
+                <label>Starting gold<input id="gsInvGold" type="number" step="1"></label>
+                <label>Rarity colors<input id="gsInvRarityColors" type="checkbox"></label>
+                <label>Item names<input id="gsInvItemNames" type="checkbox"></label>
+                <label>Confirm selling rare<input id="gsInvConfirmRare" type="checkbox"></label>
+              </div>
+              <h5>Item catalog</h5>
+              <div id="gsInvItems"></div>
+              <div class="gs-row"><button id="gsInvAddItem" class="ins-chip">+ Item</button></div>
+              <div id="gsInvGridPreview" class="gs-invgrid"></div>
+              <h5>Merchant shops</h5>
+              <div class="gs-row">
+                <select id="gsInvShopSel"></select>
+                <button id="gsInvAddShop" class="ins-chip">+ Shop</button>
+              </div>
+              <div id="gsInvShopEditor"></div>
+              <div class="gs-row">
+                <button id="gsInvShelf" class="ins-chip accent-outline">▶ Preview shelf</button>
+                <label>Shop flags (key=value, one per line)<textarea id="gsInvShopFlags" rows="1" placeholder="met_blacksmith=true"></textarea></label>
+              </div>
+              <div id="gsInvShelfPreview" class="gs-preview">Preview a shop shelf to see final prices.</div>
+              <h5>Crafting recipes</h5>
+              <div id="gsInvRecipes"></div>
+              <div class="gs-row"><button id="gsInvAddRecipe" class="ins-chip">+ Recipe</button></div>
+              <div class="gs-row">
+                <button id="gsInvCraftCheck" class="ins-chip accent-outline">▶ Check crafting</button>
+                <label>Inventory (item=count, one per line)<textarea id="gsInvHave" rows="2" placeholder="herb=3"></textarea></label>
+                <label>Craft flags<textarea id="gsInvCraftFlags" rows="2" placeholder="at_alchemy_table=true"></textarea></label>
+              </div>
+              <div id="gsInvCraftPreview" class="gs-preview">Check a recipe against an inventory to preview crafting.</div>
+              <div id="gsInvIssues" class="gs-issues"></div>
+            </section>
+
+            <!-- 3. Adaptive Music Composer -->
+            <section class="glass-card gs-card" id="gsMusCard">
+              <div class="gs-card-head">
+                <h4>🎵 Adaptive Music Composer</h4>
+                <div class="gs-row">
+                  <button id="gsMusPreset" class="ins-chip">Load preset soundtrack</button>
+                  <button id="gsMusSave" class="ins-chip accent-outline">Save music.json</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Master volume<input id="gsMusMaster" type="range" min="0" max="1" step="0.05"></label>
+                <label>Stream mode<select id="gsMusStream"><option value="stream">stream (lowest RAM)</option><option value="preload">preload</option></select></label>
+                <label>Stop when idle<input id="gsMusIdle" type="checkbox"></label>
+                <label>Combat on damage<input id="gsMusCombatDmg" type="checkbox"></label>
+                <label>Calm → explore (s)<input id="gsMusCalm" type="number" step="1"></label>
+              </div>
+              <h5>Music layers</h5>
+              <div id="gsMusLayers"></div>
+              <div class="gs-row"><button id="gsMusAddLayer" class="ins-chip">+ Layer</button></div>
+              <h5>State mixes (per scene)</h5>
+              <div id="gsMusMixes"></div>
+              <div class="gs-row"><button id="gsMusAddMix" class="ins-chip">+ Mix</button></div>
+              <div class="gs-grid">
+                <label>Preview state<select id="gsMusState"><option>exploration</option><option>dialogue</option><option>combat</option><option>boss</option><option>menu</option><option>victory</option></select></label>
+                <label>Preview scene<input id="gsMusScene" type="text" placeholder="(all scenes)"></label>
+              </div>
+              <div class="gs-row"><button id="gsMusResolve" class="ins-chip accent-outline">▶ Resolve mix</button></div>
+              <div id="gsMusPreview" class="gs-preview">Resolve a state to hear the mix layout (files stream in-game).</div>
+              <div id="gsMusIssues" class="gs-issues"></div>
+            </section>
+
+            <!-- 4. Destructible Props & Vehicles -->
+            <section class="glass-card gs-card" id="gsDesCard">
+              <div class="gs-card-head">
+                <h4>💥 Destructible Props &amp; Vehicles</h4>
+                <div class="gs-row">
+                  <button id="gsDesPreset" class="ins-chip">Load preset props &amp; vehicles</button>
+                  <button id="gsDesSave" class="ins-chip accent-outline">Save destructibles.json</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Global debris budget<input id="gsDesBudget" type="number" step="10"></label>
+                <label>Debris gravity<input id="gsDesGravity" type="number" step="0.1"></label>
+              </div>
+              <h5>Breakable props</h5>
+              <div id="gsDesProps"></div>
+              <div class="gs-row"><button id="gsDesAddProp" class="ins-chip">+ Prop</button></div>
+              <div class="gs-grid">
+                <label>Test prop<select id="gsDesTestProp"></select></label>
+                <label>Damage<input id="gsDesDamage" type="number" step="1" value="99"></label>
+              </div>
+              <div class="gs-row"><button id="gsDesBreak" class="ins-chip accent-outline">▶ Simulate break</button></div>
+              <div id="gsDesBreakPreview" class="gs-preview">Simulate a break to preview debris, drops and chain explosions.</div>
+              <h5>Vehicles</h5>
+              <div id="gsDesVehicles"></div>
+              <div class="gs-row"><button id="gsDesAddVehicle" class="ins-chip">+ Vehicle</button></div>
+              <div class="gs-grid">
+                <label>Test vehicle<select id="gsDesTestVehicle"></select></label>
+                <label>Throttle seconds<input id="gsDesSeconds" type="number" step="0.5" value="5"></label>
+              </div>
+              <div class="gs-row"><button id="gsDesDrive" class="ins-chip accent-outline">▶ Simulate drive</button></div>
+              <div id="gsDesDrivePreview" class="gs-preview">Simulate full throttle to preview speed and distance.</div>
+              <div id="gsDesIssues" class="gs-issues"></div>
+            </section>
+
+            <!-- 5. Achievements, Profiles & Save Slots -->
+            <section class="glass-card gs-card" id="gsProgCard">
+              <div class="gs-card-head">
+                <h4>🏆 Achievements, Profiles &amp; Save Slots</h4>
+                <div class="gs-row">
+                  <button id="gsProgPreset" class="ins-chip">Load preset set</button>
+                  <button id="gsProgSave" class="ins-chip accent-outline">Save progression.json</button>
+                </div>
+              </div>
+              <div class="gs-grid">
+                <label>Popup enabled<input id="gsProgPopupOn" type="checkbox"></label>
+                <label>Popup color<input id="gsProgPopupColor" type="color"></label>
+                <label>Popup seconds<input id="gsProgPopupSecs" type="number" step="0.5"></label>
+                <label>Popup sound<input id="gsProgPopupSound" type="text"></label>
+                <label>Show secret hints<input id="gsProgSecretHints" type="checkbox"></label>
+                <label>Max slots / profile<input id="gsProgMaxSlots" type="number" step="1"></label>
+                <label>Save folder<input id="gsProgSaveDir" type="text"></label>
+              </div>
+              <h5>Achievements (unlock from flags &amp; quests)</h5>
+              <div id="gsProgAch"></div>
+              <div class="gs-row"><button id="gsProgAddAch" class="ins-chip">+ Achievement</button></div>
+              <div class="gs-grid">
+                <label>Simulate flags (key=value, one per line)<textarea id="gsProgFlags" rows="2" placeholder="gold=750"></textarea></label>
+                <label>Active quests (one per line)<textarea id="gsProgQuests" rows="2" placeholder="quest_rat_cellar"></textarea></label>
+                <label>Already unlocked (one per line)<textarea id="gsProgAlready" rows="2"></textarea></label>
+              </div>
+              <div class="gs-row"><button id="gsProgEval" class="ins-chip accent-outline">▶ Evaluate unlocks</button></div>
+              <div id="gsProgPreview" class="gs-preview">Evaluate to preview unlock popups and XP.</div>
+              <h5>Player profiles &amp; save slots</h5>
+              <div class="gs-row">
+                <select id="gsProgProfileSel"></select>
+                <button id="gsProgAddProfile" class="ins-chip">+ Profile</button>
+                <button id="gsProgAddSlot" class="ins-chip">+ Slot</button>
+              </div>
+              <div id="gsProgSlots" class="gs-slots"></div>
+              <div id="gsProgIssues" class="gs-issues"></div>
             </section>
           </div>
         </article>

@@ -1225,6 +1225,7 @@ function switchPane(id) {
   if (id === 'playtest') run(runPlaytest)()
   if (id === 'ai') initAiPane()
   if (id === 'director') run(initDirectorPane)()
+  if (id === 'gameplay') run(initGameplayPane)()
   inspector()
   renderF3()
 }
@@ -2375,6 +2376,49 @@ async function createSource(name) {
 
 /* Actions Registry & Command Palette */
 const actions = {
+  exportChooser: catalog => new Promise(resolve => {
+    const overlay = document.createElement('div')
+    overlay.className = 'gs-dialog'
+    const card = document.createElement('div')
+    card.className = 'gs-dialog-card'
+    const h = document.createElement('h3')
+    h.textContent = 'Choose what to export'
+    const p = document.createElement('p')
+    p.textContent = 'Tick the systems to include in your exported game. Untick to leave them out — everything else ships fully working.'
+    card.append(h, p)
+    const boxes = []
+    for (const sys of catalog || []) {
+      const label = document.createElement('label')
+      label.className = 'gs-sys'
+      const box = document.createElement('input')
+      box.type = 'checkbox'; box.checked = true; box.value = sys.id
+      const txt = document.createElement('span')
+      txt.textContent = sys.label || sys.id
+      const small = document.createElement('small')
+      small.textContent = (sys.paths || []).join(' · ')
+      txt.append(document.createElement('br'), small)
+      label.append(box, txt)
+      card.append(label)
+      boxes.push(box)
+    }
+    const row = document.createElement('div')
+    row.className = 'gs-row'
+    const all = document.createElement('button'); all.type = 'button'; all.textContent = 'All'
+    const none = document.createElement('button'); none.type = 'button'; none.textContent = 'None'
+    const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel'
+    const go = document.createElement('button'); go.type = 'button'; go.textContent = 'Export'; go.className = 'accent'
+    all.onclick = () => boxes.forEach(b => b.checked = true)
+    none.onclick = () => boxes.forEach(b => b.checked = false)
+    const done = v => { overlay.remove(); resolve(v) }
+    cancel.onclick = () => done(null)
+    go.onclick = () => done(boxes.filter(b => b.checked).map(b => b.value))
+    overlay.addEventListener('click', e => { if (e.target === overlay) done(null) })
+    row.append(all, none, cancel, go)
+    card.append(row)
+    overlay.append(card)
+    document.body.append(overlay)
+    go.focus()
+  }),
   save: () => save(pane === 'studio' ? modelTab : active),
   saveImage: async () => {
     const blob = await viewportBlob()
@@ -2474,7 +2518,14 @@ const actions = {
       for (const tab of tabs.values()) {
         if (isSource(tab.path) || ['game.neon.json', 'level.neon.json'].includes(tab.path)) await save(tab)
       }
-      const raw = await invoke('export_executable')
+      let systems = null
+      try {
+        const catalog = JSON.parse(await invoke('export_systems'))
+        const chosen = await actions.exportChooser(catalog)
+        if (chosen === null) { status('Export canceled'); return }
+        systems = chosen
+      } catch (_) { systems = null }
+      const raw = await invoke('export_executable', systems ? { systems } : {})
       if (!raw) { status('Export canceled'); return }
       const result = JSON.parse(raw)
       setBottomOpen(true, 'console')
@@ -2493,7 +2544,8 @@ const actions = {
         toast('Export failed', 'err')
         return
       }
-      const summary = `Exported FULL game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds) → ${result.folder}`
+      const incl = Array.isArray(result.systems_included) ? ` Systems: ${result.systems_included.join(', ')}.` : ''
+      const summary = `Exported FULL game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds) → ${result.folder}.${incl}`
       appendLog([summary])
       status(summary)
       toast('Export complete', 'ok')
@@ -2612,6 +2664,7 @@ const commandCatalog = [
   ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
   ['Pane: AI Game Coding Agent (OpenAI-Compatible)', 'Ctrl+9', () => switchPane('ai')],
   ['Pane: Director — Cutscenes, Weather, Worldgen, Tracker, Languages & Controls', 'Ctrl+0', () => switchPane('director')],
+  ['Pane: Game Systems — Combat, Inventory, Music, Destructibles, Achievements & Saves', 'Ctrl+Shift+G', () => switchPane('gameplay')],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],
@@ -2774,6 +2827,7 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '8') { e.preventDefault(); switchPane('playtest') }
   else if (mod && k === '9') { e.preventDefault(); switchPane('ai') }
   else if (mod && k === '0') { e.preventDefault(); switchPane('director') }
+  else if (mod && e.shiftKey && k === 'g') { e.preventDefault(); switchPane('gameplay') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }

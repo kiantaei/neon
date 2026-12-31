@@ -2638,3 +2638,46 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
 .dir-touch-btn.pressed { background: rgba(74,222,128,.45) }
 .dir-touch-preview { position: relative; height: 210px; border-radius: 12px; border: 1px solid var(--line); background: linear-gradient(160deg, #334155, #020617); overflow: hidden }
 .dir-touch-preview .dir-stick { left: 14px; bottom: 14px }
+
+/* Game Systems pane (combat / inventory / music / destructibles / progression) */
+.gs-card h5 { margin: 14px 0 6px; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; opacity: .85; }
+.gs-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.gs-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 8px 0; }
+.gs-row label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; opacity: .9; }
+.gs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 8px 0; }
+.gs-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; opacity: .92; }
+.gs-grid input[type="text"], .gs-grid input[type="number"], .gs-grid select, .gs-grid textarea,
+.gs-row input[type="text"], .gs-row select, .gs-row textarea {
+  background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.18); border-radius: 8px;
+  color: inherit; padding: 6px 8px; font-size: 12px; min-width: 0;
+}
+.gs-grid input[type="color"] { height: 30px; padding: 2px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.18); border-radius: 8px; }
+.gs-grid input[type="checkbox"] { width: 18px; height: 18px; accent-color: #ffb84d; }
+.gs-grid textarea, .gs-row textarea { resize: vertical; font-family: inherit; }
+.gs-entry { border: 1px solid rgba(255,255,255,.14); border-radius: 10px; padding: 8px; margin: 6px 0; background: rgba(255,255,255,.04); }
+.gs-entry .gs-grid { margin: 0; }
+.gs-del { float: right; }
+.gs-preview { margin-top: 10px; border: 1px dashed rgba(255,255,255,.25); border-radius: 10px; padding: 10px; font-size: 12px; min-height: 42px; background: rgba(0,0,0,.18); white-space: pre-wrap; }
+.gs-issues { margin-top: 8px; font-size: 12px; }
+.gs-issues .gs-err { color: #ff8a8a; }
+.gs-issues .gs-warn { color: #ffd166; }
+.gs-invgrid { display: grid; gap: 6px; margin: 10px 0; }
+.gs-cell { border: 2px solid #9aa3ad; border-radius: 10px; padding: 8px 4px; text-align: center; font-size: 20px; background: rgba(0,0,0,.25); min-height: 54px; }
+.gs-cell small { display: block; font-size: 10px; margin-top: 2px; }
+.gs-shelf-item { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,.05); margin: 4px 0; font-size: 12px; }
+.gs-shelf-item .gs-ico { font-size: 20px; width: 28px; text-align: center; }
+.gs-shelf-item .gs-price { margin-left: auto; font-weight: 600; }
+.gs-slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 10px; }
+.gs-slot { border: 1px solid rgba(255,255,255,.2); border-radius: 12px; padding: 10px; background: rgba(0,0,0,.22); font-size: 12px; }
+.gs-slot.active { border-color: #ffd166; box-shadow: 0 0 0 1px #ffd166 inset; }
+.gs-slot .gs-thumb { height: 64px; border-radius: 8px; background: linear-gradient(135deg, rgba(255,255,255,.18), rgba(255,255,255,.04)); display: flex; align-items: center; justify-content: center; font-size: 26px; margin-bottom: 8px; }
+.gs-slot.empty { opacity: .55; }
+.gs-popup-demo { border: 2px solid #ffd166; border-radius: 12px; padding: 10px 12px; margin: 6px 0; background: rgba(0,0,0,.35); font-size: 13px; }
+.gs-phase-bar { height: 10px; border-radius: 6px; background: rgba(255,255,255,.12); overflow: hidden; margin: 6px 0; }
+.gs-phase-fill { height: 100%; background: linear-gradient(90deg, #ff5964, #ffd166); }
+.gs-dialog { position: fixed; inset: 0; background: rgba(8,10,16,.6); display: flex; align-items: center; justify-content: center; z-index: 200; }
+.gs-dialog-card { width: min(520px, 92vw); max-height: 88vh; overflow: auto; border-radius: 16px; padding: 18px; background: rgba(24,28,40,.96); border: 1px solid rgba(255,255,255,.2); box-shadow: 0 18px 60px rgba(0,0,0,.5); }
+.gs-dialog-card h3 { margin: 0 0 4px; }
+.gs-dialog-card .gs-sys { display: flex; gap: 8px; align-items: center; padding: 8px 6px; border-radius: 8px; font-size: 13px; }
+.gs-dialog-card .gs-sys:hover { background: rgba(255,255,255,.06); }
+.gs-dialog-card .gs-sys small { opacity: .65; display: block; font-size: 11px; }

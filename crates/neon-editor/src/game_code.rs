@@ -537,8 +537,60 @@ const EXPORT_EXCLUDED_DIRS: &[&str] = &[
 /// sounds, data files, ...) from the project root into `dest_dir`, preserving
 /// relative paths. Skips build/cache directories, the export folder itself when
 /// it lives inside the project, and files already placed there (exe/DLLs/data).
+/// Systems the export chooser can include/exclude. Each entry maps a
+/// checkbox id to the project-relative files that make the system work in the
+/// exported game. `None` (or an empty list) means "export everything".
+pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
+    ("scenes", "Scenes & levels", &["assets"]),
+    ("logic", "Trigger graph & quests (logic/)", &["logic"]),
+    ("director", "Director: cutscenes, weather, worldgen, tracker, languages, controls", &["assets/lang"]),
+    ("gameplay", "Game Systems: combat, inventory, music, destructibles, progression", &["logic/combat.json", "logic/inventory.json", "logic/music.json", "logic/destructibles.json", "logic/progression.json"]),
+    ("dialogue", "Dialogue & NPC conversations", &["logic/dialogue"]),
+    ("assets", "Models, textures & sounds (assets/)", &["assets"]),
+    ("saves", "Save slots data (saves/)", &["saves"]),
+];
+
+/// True when `rel` (project-relative, forward slashes) belongs to a system
+/// the user included in this export. Files owned by no listed system always
+/// pass; files owned by an excluded system are skipped.
+fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
+    let Some(include) = include else { return true };
+    if include.is_empty() { return true; }
+    for (id, _label, paths) in EXPORT_SYSTEMS {
+        if include.iter().any(|x| x == id) {
+            continue;
+        }
+        for p in *paths {
+            if rel == *p || rel.starts_with(&format!("{p}/")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The systems catalog as JSON for the export chooser dialog.
+pub fn export_systems_json() -> Json {
+    Json::Array(
+        EXPORT_SYSTEMS
+            .iter()
+            .map(|(id, label, paths)| {
+                Json::obj([
+                    ("id", (*id).into()),
+                    ("label", (*label).into()),
+                    ("paths", Json::Array(paths.iter().map(|p| (*p).into()).collect())),
+                ])
+            })
+            .collect(),
+    )
+}
+
 /// Returns the number of files copied.
 fn copy_full_project_content(project: &Project, dest_dir: &Path) -> usize {
+    copy_full_project_content_filtered(project, dest_dir, None)
+}
+
+fn copy_full_project_content_filtered(project: &Project, dest_dir: &Path, include: Option<&[String]>) -> usize {
     let dest_abs = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     let mut copied = 0usize;
     for entry in project.tree() {
@@ -547,6 +599,9 @@ fn copy_full_project_content(project: &Project, dest_dir: &Path) -> usize {
         }
         let rel = entry.relative.replace('\\', "/");
         if rel.split('/').any(|part| EXPORT_EXCLUDED_DIRS.contains(&part)) {
+            continue;
+        }
+        if !export_allows(&rel, include) {
             continue;
         }
         if rel.ends_with(".tmp") || rel.ends_with(".wal") {
@@ -638,6 +693,10 @@ fn resolve_game_exe_stem(project: &Project) -> String {
 /// and then the FULL game content (scenes, `logic/` triggers + dialogue, assets,
 /// sounds, data files - everything except build/cache folders) into `dest_dir`.
 pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
+    export_standalone_filtered(project, dest_dir, None)
+}
+
+pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: Option<&[String]>) -> Result<Json, String> {
     let status = check_toolchain();
     if status.get("ok").and_then(Json::as_bool) != Some(true) {
         return Ok(Json::obj([
@@ -739,7 +798,7 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
     // triggers + dialogue, assets, sounds, data files) so the exported game is
     // complete - not just the exe and a couple of JSON files. Files already
     // placed above (exe, DLLs, game/level data) are kept, not overwritten.
-    let content_copied = copy_full_project_content(project, dest_dir);
+    let content_copied = copy_full_project_content_filtered(project, dest_dir, include);
     let assets_copied = content_copied;
     log.push_str(&format!("\nExported full game content: {content_copied} files\n"));
 
@@ -752,6 +811,10 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
         ("assets_copied", Json::number(assets_copied as f64)),
         ("files_copied", Json::number(content_copied as f64)),
         ("full_export", Json::Bool(true)),
+        ("systems_included", Json::Array(match include {
+            Some(list) if !list.is_empty() => list.iter().map(|s| s.as_str().into()).collect(),
+            _ => EXPORT_SYSTEMS.iter().map(|(id, _, _)| (*id).into()).collect(),
+        })),
         ("problems", Json::Array(vec![])),
         ("log", log.into()),
     ]))
@@ -760,6 +823,35 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_filter_honors_system_choices() {
+        let all = vec!["scenes".to_string(), "logic".to_string(), "director".to_string(),
+                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "saves".to_string()];
+        // Everything included: gameplay + scenes ship.
+        assert!(export_allows("logic/combat.json", Some(&all)));
+        assert!(export_allows("assets/level.scene.json", Some(&all)));
+        // Excluding gameplay drops its five files but keeps triggers.
+        let no_gameplay: Vec<String> = all.iter().filter(|s| *s != "gameplay").cloned().collect();
+        assert!(!export_allows("logic/combat.json", Some(&no_gameplay)));
+        assert!(!export_allows("logic/progression.json", Some(&no_gameplay)));
+        assert!(export_allows("logic/main.triggers.json", Some(&no_gameplay)));
+        // Excluding scenes+assets drops the whole assets tree.
+        let no_assets: Vec<String> = all.iter().filter(|s| *s != "scenes" && *s != "assets").cloned().collect();
+        assert!(!export_allows("assets/level.scene.json", Some(&no_assets)));
+        assert!(!export_allows("assets/sounds/coin.wav", Some(&no_assets)));
+        // Excluding director drops only the language packs.
+        let no_director: Vec<String> = all.iter().filter(|s| *s != "director").cloned().collect();
+        assert!(!export_allows("assets/lang/language.json", Some(&no_director)));
+        // None / empty = export everything.
+        assert!(export_allows("logic/combat.json", None));
+        assert!(export_allows("logic/combat.json", Some(&[])));
+        // Unowned files always pass.
+        assert!(export_allows("README.md", Some(&no_gameplay)));
+        // The catalog JSON the chooser renders has all seven systems.
+        let catalog = export_systems_json();
+        assert_eq!(catalog.as_array().map(|a| a.len()), Some(7));
+    }
+
     #[test]
     fn locates_compiler_errors() {
         for line in [

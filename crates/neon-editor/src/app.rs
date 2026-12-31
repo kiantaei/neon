@@ -3,14 +3,19 @@ use crate::game_code;
 use neon_core::{
     ai_agent,
     auto_tuner,
+    combat::CombatConfig,
     cutscene::Cutscene,
+    destructibles::DestructiblesConfig,
     dialogue::DialogueGraph,
     highlight::{Highlighter, Language},
     inputmap::InputMap,
+    inventory::InventoryConfig,
     language::LanguageSystem,
     mesh::{self, PrimitiveKind},
+    music::MusicConfig,
     npc::{self, NpcAppearance, NpcSpec},
     playtest,
+    progression::ProgressionConfig,
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     tools::{self, HotReloadTracker, TriggerGraph},
@@ -1090,7 +1095,7 @@ async fn install_toolchain(state: Editor<'_>) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn export_executable(state: Editor<'_>) -> Result<Option<String>, String> {
+async fn export_executable(state: Editor<'_>, systems: Option<Vec<String>>) -> Result<Option<String>, String> {
     let project = {
         let ws = state.lock().unwrap();
         if ws.game_building {
@@ -1113,7 +1118,7 @@ async fn export_executable(state: Editor<'_>) -> Result<Option<String>, String> 
         ws.game_building = true;
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
-        game_code::export_standalone(&project, &target_dir)
+        game_code::export_standalone_filtered(&project, &target_dir, systems.as_deref())
     })
     .await;
     {
@@ -1122,6 +1127,11 @@ async fn export_executable(state: Editor<'_>) -> Result<Option<String>, String> 
     }
     let report = result.map_err(|e| e.to_string())??;
     Ok(Some(report.to_compact_string()))
+}
+
+#[tauri::command]
+fn export_systems() -> String {
+    game_code::export_systems_json().to_compact_string()
 }
 
 #[tauri::command]
@@ -3481,6 +3491,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             viewport_render,
             viewport_pick,
             export_executable,
+            export_systems,
             check_toolchain,
             install_toolchain,
             task,
@@ -3543,7 +3554,25 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             language_subtitle,
             input_load,
             input_save,
-            input_resolve
+            input_resolve,
+            combat_load,
+            combat_save,
+            combat_simulate,
+            inventory_load,
+            inventory_save,
+            inventory_shop_shelf,
+            inventory_craft_check,
+            music_load,
+            music_save,
+            music_resolve,
+            destructibles_load,
+            destructibles_save,
+            destructibles_simulate_break,
+            destructibles_drive_preview,
+            progression_load,
+            progression_save,
+            progression_evaluate,
+            progression_slot_browser
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -3815,4 +3844,198 @@ fn input_resolve(json_text: String, device: String, control: String, axis_value:
         ("touch_controls", Json::Array(m.touch_controls())),
     ])
     .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Game Systems pane: combat/bosses, inventory/shops/crafting, adaptive
+// music, destructible props & vehicles, achievements/profiles/save slots.
+// ---------------------------------------------------------------------------
+fn flags_from_json(text: &str) -> Result<HashMap<String, String>, String> {
+    let parsed = Json::parse(text).map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    if let Some(obj) = parsed.as_object() {
+        for (k, v) in obj {
+            out.insert(k.clone(), v.to_display_string());
+        }
+    }
+    Ok(out)
+}
+fn counts_from_json(text: &str) -> Result<HashMap<String, f64>, String> {
+    let parsed = Json::parse(text).map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    if let Some(obj) = parsed.as_object() {
+        for (k, v) in obj {
+            if let Some(n) = v.as_f64() {
+                out.insert(k.clone(), n);
+            }
+        }
+    }
+    Ok(out)
+}
+#[tauri::command]
+fn combat_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(CombatConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/combat.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = CombatConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(CombatConfig::preset("boss").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn combat_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = CombatConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Combat")
+}
+#[tauri::command]
+fn combat_simulate(json_text: String, fighter_id: String, hp_fraction: f64, flags_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = CombatConfig::from_json(&parsed)?;
+    let flags = flags_from_json(&flags_json)?;
+    Ok(c.simulate(&fighter_id, hp_fraction as f32, &flags).to_compact_string())
+}
+#[tauri::command]
+fn inventory_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(InventoryConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/inventory.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = InventoryConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(InventoryConfig::preset("default").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn inventory_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = InventoryConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Inventory")
+}
+#[tauri::command]
+fn inventory_shop_shelf(json_text: String, shop_id: String, flags_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = InventoryConfig::from_json(&parsed)?;
+    let flags = flags_from_json(&flags_json)?;
+    Ok(c.shop_shelf(&shop_id, &flags).to_compact_string())
+}
+#[tauri::command]
+fn inventory_craft_check(json_text: String, recipe_id: String, inventory_json: String, flags_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = InventoryConfig::from_json(&parsed)?;
+    let inv = counts_from_json(&inventory_json)?;
+    let flags = flags_from_json(&flags_json)?;
+    Ok(c.craft_check(&recipe_id, &inv, &flags).to_compact_string())
+}
+#[tauri::command]
+fn music_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(MusicConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/music.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = MusicConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(MusicConfig::preset("default").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn music_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = MusicConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Music")
+}
+#[tauri::command]
+fn music_resolve(json_text: String, music_state: String, scene: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = MusicConfig::from_json(&parsed)?;
+    Ok(c.resolve(&music_state, &scene).to_compact_string())
+}
+#[tauri::command]
+fn destructibles_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(DestructiblesConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/destructibles.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = DestructiblesConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(DestructiblesConfig::preset("default").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn destructibles_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = DestructiblesConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Destructibles")
+}
+#[tauri::command]
+fn destructibles_simulate_break(json_text: String, prop_id: String, damage: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = DestructiblesConfig::from_json(&parsed)?;
+    Ok(c.simulate_break(&prop_id, damage).to_compact_string())
+}
+#[tauri::command]
+fn destructibles_drive_preview(json_text: String, vehicle_id: String, seconds: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = DestructiblesConfig::from_json(&parsed)?;
+    Ok(c.drive_preview(&vehicle_id, seconds).to_compact_string())
+}
+#[tauri::command]
+fn progression_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(ProgressionConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/progression.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let c = ProgressionConfig::from_json(&parsed)?;
+        return Ok(c.to_json().to_pretty_string());
+    }
+    Ok(ProgressionConfig::preset("default").to_json().to_pretty_string())
+}
+#[tauri::command]
+fn progression_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = ProgressionConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", c.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Progression")
+}
+#[tauri::command]
+fn progression_evaluate(json_text: String, flags_json: String, active_quests_json: String, already_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = ProgressionConfig::from_json(&parsed)?;
+    let flags = flags_from_json(&flags_json)?;
+    let parse_set = |t: &str| -> Result<HashSet<String>, String> {
+        let p = Json::parse(t).map_err(|e| e.to_string())?;
+        let mut set = HashSet::new();
+        if let Some(items) = p.as_array() {
+            for it in items {
+                if let Some(v) = it.as_str() {
+                    set.insert(v.to_string());
+                }
+            }
+        }
+        Ok(set)
+    };
+    let quests = parse_set(&active_quests_json)?;
+    let already = parse_set(&already_json)?;
+    Ok(c.evaluate(&flags, &quests, &already).to_compact_string())
+}
+#[tauri::command]
+fn progression_slot_browser(json_text: String, profile_id: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let c = ProgressionConfig::from_json(&parsed)?;
+    Ok(c.slot_browser(&profile_id).to_compact_string())
 }

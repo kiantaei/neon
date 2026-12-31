@@ -11,12 +11,17 @@ use std::time::Duration;
 
 use neon_core::buffer::{Cursor, TextBuffer};
 use neon_core::commands;
+use neon_core::combat::CombatConfig;
 use neon_core::cutscene::Cutscene;
+use neon_core::destructibles::DestructiblesConfig;
 use neon_core::highlight::{Highlighter, Language, TokenKind};
 use neon_core::inputmap::InputMap;
 use neon_core::json::Json;
+use neon_core::inventory::InventoryConfig;
 use neon_core::language::LanguageSystem;
 use neon_core::mcp::McpServer;
+use neon_core::music::MusicConfig;
+use neon_core::progression::ProgressionConfig;
 use neon_core::project::Project;
 use neon_core::scene::{Scene, Transform};
 use neon_core::tracker::TrackerConfig;
@@ -266,6 +271,76 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         "keyboard, gamepad and touch all resolve to actions".to_string(),
     ));
 
+    let combat_ok = {
+        let c = CombatConfig::preset("boss");
+        let calm = c.simulate("cellar_boss", 0.9, &std::collections::HashMap::new());
+        let enraged = c.simulate("cellar_boss", 0.3, &std::collections::HashMap::new());
+        calm.get("phase").and_then(Json::as_str) == Some("phase_1")
+            && enraged.get("phase").and_then(Json::as_str) == Some("phase_2")
+            && enraged.get("attack_mult").and_then(Json::as_f64) == Some(1.5)
+    };
+    checks.push(Check::new(
+        "combat & boss phases",
+        combat_ok,
+        "Rat King escalates through phases with multipliers".to_string(),
+    ));
+    let inventory_ok = {
+        let c = InventoryConfig::preset("default");
+        let flags = std::collections::HashMap::new();
+        let shelf = c.shop_shelf("brams_shop", &flags);
+        let inv = std::collections::HashMap::new();
+        let chk = c.craft_check("craft_antidote", &inv, &flags);
+        shelf.get("open").and_then(Json::as_bool) == Some(true)
+            && shelf.get("items").and_then(Json::as_array).map(|a| a.len()) == Some(4)
+            && chk.get("can_craft").and_then(Json::as_bool) == Some(false)
+    };
+    checks.push(Check::new(
+        "inventory, shops & crafting",
+        inventory_ok,
+        "shop shelf prices items and crafting checks ingredients".to_string(),
+    ));
+    let music_ok = {
+        let c = MusicConfig::preset("default");
+        let combat = c.resolve("combat", "");
+        let boss = c.resolve("boss", "");
+        combat.get("found").and_then(Json::as_bool) == Some(true)
+            && combat.get("layers").and_then(Json::as_array).map(|a| a.len()) == Some(2)
+            && boss.get("layers").and_then(Json::as_array).map(|a| a.len()) == Some(2)
+    };
+    checks.push(Check::new(
+        "adaptive music",
+        music_ok,
+        "exploration, dialogue, combat and boss mixes resolve".to_string(),
+    ));
+    let destruct_ok = {
+        let c = DestructiblesConfig::preset("default");
+        let boom = c.simulate_break("powder_barrel", 99.0);
+        let drive = c.drive_preview("pickup", 30.0);
+        boom.get("destroyed").and_then(Json::as_bool) == Some(true)
+            && boom.get("explosive").and_then(Json::as_bool) == Some(true)
+            && drive.get("speed").and_then(Json::as_f64) == Some(22.0)
+    };
+    checks.push(Check::new(
+        "destructibles & vehicles",
+        destruct_ok,
+        "props break with pooled debris, vehicles hit top speed".to_string(),
+    ));
+    let progression_ok = {
+        let c = ProgressionConfig::preset("default");
+        let mut flags = std::collections::HashMap::new();
+        flags.insert("quest_rat_cellar".to_string(), "complete".to_string());
+        flags.insert("gold".to_string(), "750".to_string());
+        let quests: std::collections::HashSet<String> = ["quest_rat_cellar".to_string()].into_iter().collect();
+        let out = c.evaluate(&flags, &quests, &std::collections::HashSet::new());
+        let browser = c.slot_browser("hero");
+        out.get("unlocked_count").and_then(Json::as_f64) == Some(3.0)
+            && browser.get("slots").and_then(Json::as_array).map(|a| a.len()) == Some(3)
+    };
+    checks.push(Check::new(
+        "achievements & save slots",
+        progression_ok,
+        "flags unlock achievements and slots list thumbnails".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");
