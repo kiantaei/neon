@@ -2004,6 +2004,39 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
 .trig-node.event { border-left: 3px solid #38bdf8 }
 .trig-node.condition { border-left: 3px solid #fbbf24 }
 .trig-node.action { border-left: 3px solid #34d399 }
+.trig-node.dbg-current { outline: 2px solid #fbbf24; outline-offset: 1px; background: rgba(251, 191, 36, 0.10) }
+.trig-node.dbg-executed { opacity: 0.75 }
+.dbg-dot {
+  border: 0;
+  background: transparent;
+  color: var(--subtle);
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.dbg-dot.on { color: #fb7185 }
+.dbg-hint { margin: 0 0 8px; font-size: 12px; color: var(--muted) }
+.dbg-form { display: flex; flex-direction: column; gap: 7px; margin-bottom: 8px }
+.dbg-form label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted) }
+.dbg-form input { width: 190px; height: 26px; font: 12px var(--font-mono) }
+.dbg-transport { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px }
+.dbg-transport button:disabled { opacity: 0.45; cursor: default }
+.dbg-watches { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px }
+.dbg-watch-chip {
+  font: 600 11px/1 var(--font-mono);
+  padding: 4px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.08);
+}
+.dbg-vars { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; font-size: 12px; color: var(--fg-soft) }
+.dbg-var-row { display: flex; align-items: center; gap: 8px; font-family: var(--font-mono) }
+.dbg-var-key { min-width: 130px; color: var(--fg) }
+.dbg-var-val { flex: 1; color: #34d399 }
+.dbg-setvar { display: flex; gap: 6px; margin-bottom: 8px }
+.dbg-setvar input { flex: 1; min-width: 0; height: 26px; font: 12px var(--font-mono) }
 .trig-node-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .trig-node-kind { font: 700 11px/1 var(--font-mono); color: var(--fg) }
 .trig-node-id { font: 600 10px/1 var(--font-mono); color: var(--subtle) }

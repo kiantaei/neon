@@ -687,6 +687,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("plugins", "Plugin DLLs (plugins/) + logic/plugins.json", &["plugins", "logic/plugins.json"]),
     ("shaders", "Visual Shader Graphs (logic/shaders/)", &["logic/shaders"]),
     ("streaming", "Open-world streaming chunks (assets/world/)", &["assets/world"]),
+    ("debug", "Visual Debugger breakpoints & watches (logic/debug.json)", &["logic/debug.json"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -720,6 +721,12 @@ fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
     // still ships them.
     if rel.starts_with("assets/world/") {
         return include.iter().any(|x| x == "streaming");
+    }
+    // Breakpoints/watches live in logic/ but are owned by their own system:
+    // excluding "debug" drops logic/debug.json even when "logic" is
+    // included, and including only "debug" still ships it.
+    if rel == "logic/debug.json" {
+        return include.iter().any(|x| x == "debug");
     }
     for (id, _label, paths) in EXPORT_SYSTEMS {
         if include.iter().any(|x| x == id) {

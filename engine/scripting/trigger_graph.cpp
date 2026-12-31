@@ -142,7 +142,11 @@ const TriggerNode* TriggerGraph::find_node(const std::string& id) const {
 }
 
 bool TriggerGraph::eval_condition(const TriggerNode& node) const {
-    const ScriptValue lhs = blackboard().get(node.target);
+    return eval_condition_on(blackboard(), node);
+}
+
+bool TriggerGraph::eval_condition_on(const Blackboard& bb, const TriggerNode& node) const {
+    const ScriptValue lhs = bb.get(node.target);
     const ScriptValue rhs = parse_literal(node.value.empty() ? "true" : node.value);
     if (lhs.kind == ScriptValue::Kind::Number || rhs.kind == ScriptValue::Kind::Number) {
         const double a = lhs.as_number();
@@ -161,6 +165,60 @@ bool TriggerGraph::eval_condition(const TriggerNode& node) const {
 void TriggerGraph::emit(const TriggerActionEvent& ev, std::vector<TriggerActionEvent>& out) {
     out.push_back(ev);
     for (const auto& h : handlers_) h(ev);
+}
+
+std::string TriggerGraph::execute_node_for_debug(const TriggerNode& node, Blackboard& bb,
+                                                 std::vector<TriggerActionEvent>& out) {
+    std::string required_branch;
+    switch (node.kind) {
+        case TriggerNodeKind::OnEnter:
+        case TriggerNodeKind::OnExit:
+        case TriggerNodeKind::OnInteract:
+        case TriggerNodeKind::OnPickup:
+        case TriggerNodeKind::OnTimer:
+        case TriggerNodeKind::OnQuestEvent:
+            break;
+        case TriggerNodeKind::Condition:
+            required_branch = eval_condition_on(bb, node) ? "true" : "false";
+            break;
+        case TriggerNodeKind::SetFlag:
+            bb.set(node.target, parse_literal(node.value.empty() ? "true" : node.value));
+            emit({"set_flag", node.target, node.value.empty() ? "true" : node.value}, out);
+            break;
+        case TriggerNodeKind::AddScore: {
+            double delta = 1.0;
+            parse_number(node.value.empty() ? "1" : node.value, delta);
+            const std::string key = node.target.empty() ? "score" : node.target;
+            const double next = bb.get_number(key, 0.0) + delta;
+            bb.set_number(key, next);
+            emit({"add_score", key, std::to_string(next)}, out);
+            break;
+        }
+        case TriggerNodeKind::OpenDoor:
+            bb.set_bool(node.target + ".open", true);
+            emit({"open_door", node.target, node.value}, out);
+            break;
+        case TriggerNodeKind::SpawnPrefab:
+            emit({"spawn_prefab", node.target, node.value}, out);
+            break;
+        case TriggerNodeKind::PlaySound:
+            emit({"play_sound", node.target, node.value}, out);
+            break;
+        case TriggerNodeKind::AdvanceQuest: {
+            const std::string key = node.target.empty() ? "quest_stage" : node.target;
+            const double next = bb.get_number(key, 0.0) + 1.0;
+            bb.set_number(key, next);
+            emit({"advance_quest", key, node.value.empty() ? std::to_string(next) : node.value}, out);
+            break;
+        }
+        case TriggerNodeKind::SetDialogue:
+            emit({"set_dialogue", node.target, node.value}, out);
+            break;
+        case TriggerNodeKind::Log:
+            emit({"log", node.target, node.value}, out);
+            break;
+    }
+    return required_branch;
 }
 
 std::vector<TriggerActionEvent> TriggerGraph::fire(TriggerNodeKind event_kind,
@@ -182,55 +240,7 @@ std::vector<TriggerActionEvent> TriggerGraph::fire(TriggerNodeKind event_kind,
         const TriggerNode* node = find_node(id);
         if (!node) continue;
 
-        std::string required_branch;
-        switch (node->kind) {
-            case TriggerNodeKind::OnEnter:
-            case TriggerNodeKind::OnExit:
-            case TriggerNodeKind::OnInteract:
-            case TriggerNodeKind::OnPickup:
-            case TriggerNodeKind::OnTimer:
-            case TriggerNodeKind::OnQuestEvent:
-                break;
-            case TriggerNodeKind::Condition:
-                required_branch = eval_condition(*node) ? "true" : "false";
-                break;
-            case TriggerNodeKind::SetFlag:
-                blackboard().set(node->target, parse_literal(node->value.empty() ? "true" : node->value));
-                emit({"set_flag", node->target, node->value.empty() ? "true" : node->value}, executed);
-                break;
-            case TriggerNodeKind::AddScore: {
-                double delta = 1.0;
-                parse_number(node->value.empty() ? "1" : node->value, delta);
-                const std::string key = node->target.empty() ? "score" : node->target;
-                const double next = blackboard().get_number(key, 0.0) + delta;
-                blackboard().set_number(key, next);
-                emit({"add_score", key, std::to_string(next)}, executed);
-                break;
-            }
-            case TriggerNodeKind::OpenDoor:
-                blackboard().set_bool(node->target + ".open", true);
-                emit({"open_door", node->target, node->value}, executed);
-                break;
-            case TriggerNodeKind::SpawnPrefab:
-                emit({"spawn_prefab", node->target, node->value}, executed);
-                break;
-            case TriggerNodeKind::PlaySound:
-                emit({"play_sound", node->target, node->value}, executed);
-                break;
-            case TriggerNodeKind::AdvanceQuest: {
-                const std::string key = node->target.empty() ? "quest_stage" : node->target;
-                const double next = blackboard().get_number(key, 0.0) + 1.0;
-                blackboard().set_number(key, next);
-                emit({"advance_quest", key, node->value.empty() ? std::to_string(next) : node->value}, executed);
-                break;
-            }
-            case TriggerNodeKind::SetDialogue:
-                emit({"set_dialogue", node->target, node->value}, executed);
-                break;
-            case TriggerNodeKind::Log:
-                emit({"log", node->target, node->value}, executed);
-                break;
-        }
+        const std::string required_branch = execute_node_for_debug(*node, blackboard(), executed);
 
         for (const auto& e : edges_) {
             if (e.from != id) continue;

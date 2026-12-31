@@ -12,6 +12,7 @@
   <script defer src="shadergraph.js"></script>
   <script defer src="speech.js"></script>
   <script defer src="streaming.js"></script>
+  <script defer src="debugger.js"></script>
 </head>
 <body>
   <header>
@@ -527,6 +528,37 @@
                     <button id="trigTestBtn" class="ins-chip active">▶ Test Fire</button>
                   </div>
                   <pre id="trigLog" class="trig-log">Click Test Fire to trace matching nodes and branches.</pre>
+                </div>
+                <div class="glass-card" id="dbgCard">
+                  <div class="prof-chart-head"><span>Visual Debugger — Breakpoints</span><span id="dbgState" class="count-badge">stopped</span></div>
+                  <p class="dbg-hint">Click a node’s red dot on the board to set a breakpoint. Start pauses the game logic; Step runs one node; Continue runs to the next breakpoint. Edit any variable while paused and watch flags, gold, and NPC state change live.</p>
+                  <div class="dbg-form">
+                    <label><span>Flags JSON</span><input id="dbgFlags" value='{"has_key":"true","gold":"120","score":"0"}'></label>
+                    <label><span>Watch (comma keys)</span><input id="dbgWatches" value="gold,score"></label>
+                    <label><span>Combat fighter</span><input id="dbgFighter" value="cellar_boss"></label>
+                    <label><span>HP fraction</span><input id="dbgHp" type="number" min="0" max="1" step="0.05" value="0.6"></label>
+                  </div>
+                  <div class="dbg-transport">
+                    <button id="dbgStartBtn" class="ins-chip active">▶ Start (paused)</button>
+                    <button id="dbgStepBtn" class="mini-btn" disabled>⏭ Step</button>
+                    <button id="dbgContinueBtn" class="mini-btn" disabled>▶▶ Continue</button>
+                    <button id="dbgStopBtn" class="mini-btn" disabled>⏹ Stop</button>
+                    <button id="dbgSaveCfgBtn" class="mini-btn">Save breakpoints</button>
+                    <button id="dbgLoadCfgBtn" class="mini-btn">Load saved</button>
+                  </div>
+                  <div id="dbgWatchesOut" class="dbg-watches"></div>
+                  <div class="prof-chart-head"><span>Variables (live)</span></div>
+                  <div id="dbgVars" class="dbg-vars">Start a debug run to inspect variables here.</div>
+                  <div class="dbg-setvar">
+                    <input id="dbgVarKey" placeholder="variable key (e.g. gold)">
+                    <input id="dbgVarVal" placeholder="new value">
+                    <button id="dbgSetVarBtn" class="mini-btn">Set while paused</button>
+                  </div>
+                  <div class="prof-chart-head"><span>Trace</span></div>
+                  <pre id="dbgTrace" class="trig-log">No debug run yet.</pre>
+                  <div class="prof-chart-head"><span>Combat snapshot</span></div>
+                  <button id="dbgCombatBtn" class="mini-btn">Refresh combat snapshot</button>
+                  <pre id="dbgCombat" class="trig-log">Shows the selected fighter’s HP, boss phase, weapons and abilities for the current flags.</pre>
                 </div>
                 <div class="glass-card">
                   <div class="prof-chart-head"><span>Graph JSON (<code>logic/main.triggers.json</code>)</span></div>

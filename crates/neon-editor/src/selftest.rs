@@ -493,6 +493,50 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         stream_ok,
         "neon.world round-trip, hysteresis clamp, nearest-first load budget, negative chunk math".to_string(),
     ));
+    // Visual Debugger with Breakpoints --------------------------------------
+    let debugger_ok = {
+        use std::collections::HashMap;
+        let mut session = neon_core::visual_debugger::DebugSession::start(
+            neon_core::tools::TriggerGraph::preset("locked_door"),
+            "on_interact",
+            "door_01",
+            HashMap::from([("has_key".to_string(), "false".to_string())]),
+            64,
+        )
+        .unwrap_or_else(|_| {
+            neon_core::visual_debugger::DebugSession::start(
+                neon_core::tools::TriggerGraph::preset("locked_door"),
+                "on_interact",
+                "door_01",
+                HashMap::new(),
+                64,
+            )
+            .expect("locked door preset must start")
+        });
+        session.add_watch("has_key");
+        let bp_ok = session.set_breakpoint("n_check", true, "");
+        let hit = session.continue_run();
+        let edited = session.set_variable("has_key", "true");
+        let done = session.continue_run();
+        let json = session.to_json();
+        let roundtrip = neon_core::visual_debugger::DebugSession::from_json(&json)
+            .map(|s| s.finished())
+            .unwrap_or(false);
+        bp_ok
+            && hit.paused
+            && hit.at_breakpoint
+            && hit.node_id == "n_check"
+            && edited
+            && done.finished
+            && session.flags().get("door_01.open").map(String::as_str) == Some("true")
+            && session.watch_snapshot() == vec![("has_key".to_string(), "true".to_string())]
+            && roundtrip
+    };
+    checks.push(Check::new(
+        "visual debugger breakpoints + live variables",
+        debugger_ok,
+        "locked_door pauses at breakpoint, has_key edited while paused flips branch, session JSON round-trips".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

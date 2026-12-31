@@ -126,6 +126,13 @@ public:
     // Advance periodic OnTimer nodes (value = interval seconds).
     std::vector<TriggerActionEvent> tick(f32 dt, int max_steps = 64);
 
+    // Execute exactly one node against `bb` (the shared core behind fire()
+    // and the visual debugger): appends any emitted actions to `out` (graph
+    // action handlers fire too) and returns the taken branch ("true"/"false"
+    // for Condition nodes, "" otherwise).
+    std::string execute_node_for_debug(const TriggerNode& node, Blackboard& bb,
+                                       std::vector<TriggerActionEvent>& out);
+
     // Validate graph integrity (unique node IDs, valid edge endpoints, safe conditions).
     bool validate(std::vector<std::string>* errors = nullptr) const;
 
@@ -139,6 +146,7 @@ public:
 
 private:
     bool eval_condition(const TriggerNode& node) const;
+    bool eval_condition_on(const Blackboard& bb, const TriggerNode& node) const;
     void emit(const TriggerActionEvent& ev, std::vector<TriggerActionEvent>& out);
 
     std::vector<TriggerNode> nodes_;

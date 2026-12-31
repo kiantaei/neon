@@ -45,6 +45,7 @@ pub mod shadergraph;
 pub mod tracker;
 pub mod texture;
 pub mod tools;
+pub mod visual_debugger;
 pub mod weather;
 pub mod viewport;
 pub mod worldgen;

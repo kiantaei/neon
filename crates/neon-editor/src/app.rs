@@ -3594,7 +3594,16 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             speech_local_generate,
             streaming_status,
             streaming_save_manifest,
-            streaming_split
+            streaming_split,
+            debugger_start,
+            debugger_step,
+            debugger_continue,
+            debugger_set_breakpoints,
+            debugger_set_variable,
+            debugger_state,
+            debugger_load_config,
+            debugger_save_config,
+            debugger_combat_snapshot
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -5045,4 +5054,169 @@ fn streaming_split(
         ),
     ])
     .to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Visual Debugger with Breakpoints: pause TriggerGraph / dialogue / quest
+// logic, step node-by-node, watch flags/gold/NPC state change live, edit
+// variables while paused — no debug-print logs. Sessions are stateless JSON
+// (neon.debug.session.v1) so every command is a pure round-trip.
+// ---------------------------------------------------------------------------
+
+fn debugger_flags_from_json(flags_json: &str) -> HashMap<String, String> {
+    let mut flags: HashMap<String, String> = HashMap::new();
+    if !flags_json.trim().is_empty() {
+        if let Ok(Json::Object(entries)) = Json::parse(flags_json) {
+            for (k, v) in entries {
+                flags.insert(k, v.to_display_string());
+            }
+        }
+    }
+    flags
+}
+
+fn debugger_reply(session: &neon_core::visual_debugger::DebugSession, step: &neon_core::visual_debugger::DebugStep) -> String {
+    let mut out = session.state_json(step);
+    out.set("session", session.to_json());
+    out.to_compact_string()
+}
+
+#[tauri::command]
+fn debugger_start(
+    json_text: String,
+    event_kind: String,
+    target: String,
+    flags_json: String,
+    breakpoints_json: String,
+    watches_json: String,
+) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let graph = TriggerGraph::from_json(&parsed)?;
+    let flags = debugger_flags_from_json(&flags_json);
+    let mut session = neon_core::visual_debugger::DebugSession::start(graph, &event_kind, &target, flags, 64)?;
+    if !breakpoints_json.trim().is_empty() {
+        if let Ok(Json::Array(items)) = Json::parse(&breakpoints_json) {
+            for b in &items {
+                let node_id = b.get("node_id").and_then(Json::as_str).unwrap_or("");
+                if node_id.is_empty() {
+                    continue;
+                }
+                let enabled = b.get("enabled").and_then(Json::as_bool).unwrap_or(true);
+                let condition = b.get("condition").and_then(Json::as_str).unwrap_or("");
+                session.set_breakpoint(node_id, enabled, condition);
+            }
+        }
+    }
+    if !watches_json.trim().is_empty() {
+        if let Ok(Json::Array(items)) = Json::parse(&watches_json) {
+            for w in &items {
+                let key = w.to_display_string();
+                if !key.is_empty() {
+                    session.add_watch(&key);
+                }
+            }
+        }
+    }
+    let step = session.initial_step();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_step(session_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&session_json).map_err(|e| e.to_string())?;
+    let mut session = neon_core::visual_debugger::DebugSession::from_json(&parsed)?;
+    let step = session.step();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_continue(session_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&session_json).map_err(|e| e.to_string())?;
+    let mut session = neon_core::visual_debugger::DebugSession::from_json(&parsed)?;
+    let step = session.continue_run();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_set_breakpoints(session_json: String, breakpoints_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&session_json).map_err(|e| e.to_string())?;
+    let mut session = neon_core::visual_debugger::DebugSession::from_json(&parsed)?;
+    let items = match Json::parse(&breakpoints_json) {
+        Ok(Json::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    let wanted: Vec<(String, bool, String)> = items
+        .iter()
+        .map(|b| {
+            (
+                b.get("node_id").and_then(Json::as_str).unwrap_or("").to_string(),
+                b.get("enabled").and_then(Json::as_bool).unwrap_or(true),
+                b.get("condition").and_then(Json::as_str).unwrap_or("").to_string(),
+            )
+        })
+        .filter(|(id, _, _)| !id.is_empty())
+        .collect();
+    for bp in session.breakpoints().to_vec() {
+        if !wanted.iter().any(|(id, _, _)| *id == bp.node_id) {
+            session.remove_breakpoint(&bp.node_id);
+        }
+    }
+    for (node_id, enabled, condition) in &wanted {
+        session.set_breakpoint(node_id, *enabled, condition);
+    }
+    let step = session.initial_step();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_set_variable(session_json: String, key: String, value: String) -> Result<String, String> {
+    let parsed = Json::parse(&session_json).map_err(|e| e.to_string())?;
+    let mut session = neon_core::visual_debugger::DebugSession::from_json(&parsed)?;
+    if !session.set_variable(&key, &value) {
+        return Err("variable key must not be empty".into());
+    }
+    let step = session.initial_step();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_state(session_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&session_json).map_err(|e| e.to_string())?;
+    let session = neon_core::visual_debugger::DebugSession::from_json(&parsed)?;
+    let step = session.initial_step();
+    Ok(debugger_reply(&session, &step))
+}
+
+#[tauri::command]
+fn debugger_load_config(state: Editor, path: Option<String>) -> Result<String, String> {
+    let rel = path.unwrap_or_else(|| "logic/debug.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let cfg = neon_core::visual_debugger::DebugConfig::from_json(&parsed);
+        return Ok(cfg.to_json().to_pretty_string());
+    }
+    Ok(neon_core::visual_debugger::DebugConfig::default().to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn debugger_save_config(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cfg = neon_core::visual_debugger::DebugConfig::from_json(&parsed);
+    let pretty = format!("{}\n", cfg.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "debug config")
+}
+
+#[tauri::command]
+fn debugger_combat_snapshot(state: Editor, fighter_id: String, hp_fraction: f64, flags_json: String) -> Result<String, String> {
+    let rel = "logic/combat.json";
+    let cfg = match director_load_file(&state, rel) {
+        Some(text) => {
+            let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+            CombatConfig::from_json(&parsed)?
+        }
+        None => CombatConfig::preset("boss"),
+    };
+    let flags = debugger_flags_from_json(&flags_json);
+    let frac = if hp_fraction.is_finite() { hp_fraction.clamp(0.0, 1.0) as f32 } else { 1.0 };
+    Ok(neon_core::visual_debugger::combat_snapshot(&cfg, &fighter_id, frac, &flags).to_compact_string())
 }

@@ -1631,6 +1631,7 @@ function switchPane(id) {
   if (id === 'shadergraph') run(initShaderGraphPane)()
   if (id === 'speech') run(initSpeechPane)()
   if (id === 'streaming') run(initStreamingPane)()
+  if (id === 'triggers' && typeof initDebuggerPane === 'function') run(initDebuggerPane)()
   inspector()
   renderF3()
 }
@@ -3079,6 +3080,7 @@ const commandCatalog = [
   ['Pane: Shader Graphs — Visual Material Node Editor', '', () => switchPane('shadergraph')],
   ['Pane: Speech Creator — ElevenLabs Voices for Dialogue', '', () => switchPane('speech')],
   ['Pane: Open-World Streaming — Chunked Levels', '', () => switchPane('streaming')],
+  ['Debugger: Start Paused Run (breakpoints, step, live variables)', '', () => { switchPane('triggers'); document.getElementById('dbgCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],
@@ -3574,6 +3576,7 @@ function renderTriggerGraph(text) {
     }
     return card
   }))
+  if (typeof dbgApplyBoardDecorations === 'function') dbgApplyBoardDecorations()
 }
 
 async function saveTriggers() {

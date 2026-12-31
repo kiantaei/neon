@@ -351,9 +351,10 @@ TriggerGraph DialogueGraph::compile_to_triggers() const {
     TriggerGraph g;
 
     g.add_node({prefix + "_talk", TriggerNodeKind::OnInteract, npc_target, "==", "", 16.0f, 16.0f});
-    if (const DialogueNode* start = find_node(start_node)) {
-        g.add_edge(prefix + "_talk", say_id(start->id));
-    }
+    // The talk -> start edge is added after the loop below: add_edge()
+    // requires both endpoint nodes to exist, and the start say-node is
+    // only created inside the loop.
+    const std::string start_say = find_node(start_node) ? say_id(start_node) : std::string();
 
     for (const auto& node : nodes) {
         const std::string nid = sanitize_dialogue_id(node.id);
@@ -440,6 +441,9 @@ TriggerGraph DialogueGraph::compile_to_triggers() const {
                 g.add_edge(prev, end_id, branch);
             }
         }
+    }
+    if (!start_say.empty()) {
+        g.add_edge(prefix + "_talk", start_say);
     }
     return g;
 }
