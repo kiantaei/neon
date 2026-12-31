@@ -2025,6 +2025,7 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
 .dq-node-id { font: 700 11px/1 var(--font-mono); color: var(--fg) }
 .dq-node-speaker { font: 600 10px/1 var(--font-mono); color: var(--subtle) }
 .dq-node-text { font: 12px/1.4 var(--fg-soft) }
+.dq-node-style { font: 10px/1.4 var(--font-mono); color: #7dd3fc; opacity: 0.9 }
 .dq-node-choices { display: flex; flex-direction: column; gap: 4px }
 .dq-choice-pill {
   font: 11px/1.35 var(--font-mono);

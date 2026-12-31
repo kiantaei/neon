@@ -4,7 +4,9 @@
 //! conversation nodes with player choices. Choices can be gated by TriggerGraph
 //! flags (item checks like `has_key == true` or `gold >= 50`), apply effects
 //! (set flags, change score/gold, advance quest steps), and jump to other
-//! nodes or end the conversation. [`DialogueGraph::compile_to_triggers`] turns
+//! nodes or end the conversation. Nodes and choices can also carry a sound
+//! (played when the line shows / the choice is picked) and per-line text
+//! styling (typewriter speed, color, size). [`DialogueGraph::compile_to_triggers`] turns
 //! the whole conversation into ordinary `neon.triggers.v1` nodes so the C++
 //! engine runs it with zero new runtime concepts.
 
@@ -33,6 +35,8 @@ pub struct DialogueChoice {
     pub advance_quest: String,
     /// Quest step id to advance to.
     pub quest_step: String,
+    /// Sound played when this choice is picked (empty = none), e.g. `assets/sounds/coin.wav`.
+    pub sound: String,
 }
 
 impl Default for DialogueChoice {
@@ -49,6 +53,7 @@ impl Default for DialogueChoice {
             score_flag: String::new(),
             advance_quest: String::new(),
             quest_step: String::new(),
+            sound: String::new(),
         }
     }
 }
@@ -75,6 +80,7 @@ impl DialogueChoice {
             ("score_flag", self.score_flag.clone().into()),
             ("advance_quest", self.advance_quest.clone().into()),
             ("quest_step", self.quest_step.clone().into()),
+            ("sound", self.sound.clone().into()),
         ])
     }
 
@@ -95,6 +101,7 @@ impl DialogueChoice {
             score_flag: get("score_flag"),
             advance_quest: get("advance_quest"),
             quest_step: get("quest_step"),
+            sound: get("sound"),
         }
     }
 
@@ -137,6 +144,14 @@ pub struct DialogueNode {
     /// Speaker display name; empty = the owning NPC.
     pub speaker: String,
     pub text: String,
+    /// Sound played when this line is shown (empty = none), e.g. `assets/sounds/hello.wav`.
+    pub sound: String,
+    /// Typewriter speed in characters per second (0 = instant).
+    pub typewriter_speed: f32,
+    /// CSS-style text color for this line, e.g. `#ffd166` (empty = default).
+    pub text_color: String,
+    /// Font size in pixels for this line (0 = default).
+    pub font_size: f32,
     pub choices: Vec<DialogueChoice>,
     pub x: f32,
     pub y: f32,
@@ -148,6 +163,10 @@ impl DialogueNode {
             ("id", self.id.clone().into()),
             ("speaker", self.speaker.clone().into()),
             ("text", self.text.clone().into()),
+            ("sound", self.sound.clone().into()),
+            ("typewriter_speed", (self.typewriter_speed as f64).into()),
+            ("text_color", self.text_color.clone().into()),
+            ("font_size", (self.font_size as f64).into()),
             ("x", (self.x as f64).into()),
             ("y", (self.y as f64).into()),
             ("choices", Json::Array(self.choices.iter().map(DialogueChoice::to_json).collect())),
@@ -160,6 +179,10 @@ impl DialogueNode {
             id: get("id"),
             speaker: get("speaker"),
             text: get("text"),
+            sound: get("sound"),
+            typewriter_speed: val.get("typewriter_speed").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            text_color: get("text_color"),
+            font_size: val.get("font_size").and_then(Json::as_f64).unwrap_or(0.0) as f32,
             x: val.get("x").and_then(Json::as_f64).unwrap_or(0.0) as f32,
             y: val.get("y").and_then(Json::as_f64).unwrap_or(0.0) as f32,
             choices: val
@@ -265,6 +288,30 @@ pub fn sanitize_id(raw: &str) -> String {
     if trimmed.is_empty() { "npc".to_string() } else { trimmed }
 }
 
+/// Encodes a node's text styling into the `set_dialogue` node's `op` field so
+/// the runtime can read it without a format change: empty = default style,
+/// otherwise `tw=<chars/sec>;color=<css>;size=<px>` (empty parts omitted).
+pub fn dialogue_style_op(node: &DialogueNode) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if node.typewriter_speed > 0.0 {
+        parts.push(format!("tw={}", trim_num(node.typewriter_speed as f64)));
+    }
+    let color = node.text_color.trim();
+    if !color.is_empty() {
+        parts.push(format!("color={color}"));
+    }
+    if node.font_size > 0.0 {
+        parts.push(format!("size={}", trim_num(node.font_size as f64)));
+    }
+    parts.join(";")
+}
+fn trim_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v}")
+    }
+}
 impl DialogueGraph {
     pub fn find_node(&self, id: &str) -> Option<&DialogueNode> {
         self.nodes.iter().find(|n| n.id == id)
@@ -442,11 +489,28 @@ impl DialogueGraph {
                 id: say.clone(),
                 kind: "set_dialogue".to_string(),
                 target: npc_target.clone(),
-                op: "==".to_string(),
+                op: dialogue_style_op(node),
                 value: format!("{speaker}: {}", node.text),
                 x: node.x,
                 y: node.y,
             });
+            if !node.sound.trim().is_empty() {
+                let snd = format!("{prefix}_{nid}_sound");
+                g.nodes.push(TriggerNode {
+                    id: snd.clone(),
+                    kind: "play_sound".to_string(),
+                    target: node.sound.clone(),
+                    op: "==".to_string(),
+                    value: String::new(),
+                    x: node.x,
+                    y: node.y + 24.0,
+                });
+                g.edges.push(TriggerEdge {
+                    from: say.clone(),
+                    to: snd,
+                    branch: String::new(),
+                });
+            }
 
             for (i, choice) in node.choices.iter().enumerate() {
                 let tag = format!("{prefix}_{nid}_c{}", i + 1);
@@ -491,6 +555,21 @@ impl DialogueGraph {
                     *px += 190.0;
                 };
 
+                if !choice.sound.trim().is_empty() {
+                    let id = format!("{tag}_sound");
+                    g.nodes.push(TriggerNode {
+                        id: id.clone(),
+                        kind: "play_sound".to_string(),
+                        target: choice.sound.clone(),
+                        op: "==".to_string(),
+                        value: String::new(),
+                        x: px,
+                        y: py,
+                    });
+                    link(&mut g, &prev, &id, &branch, &mut px);
+                    prev = id;
+                    branch = String::new();
+                }
                 if !choice.set_flag.trim().is_empty() {
                     let id = format!("{tag}_setflag");
                     g.nodes.push(TriggerNode {
@@ -578,6 +657,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "greeting".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Welcome to Bram's Goods! What catches your eye?".to_string(),
                         x: 24.0,
                         y: 40.0,
@@ -601,6 +684,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "bought".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "One potion, coming up. Drink it when you're hurt!".to_string(),
                         x: 320.0,
                         y: 24.0,
@@ -609,6 +696,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "work".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Rats in my cellar, bold as brass! Clear them out and bring me a rat tail — I'll pay 120 gold.".to_string(),
                         x: 320.0,
                         y: 150.0,
@@ -628,6 +719,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "accepted".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Cellar's down the trapdoor. Mind the barrels!".to_string(),
                         x: 560.0,
                         y: 150.0,
@@ -652,6 +747,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "reward".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Ha! One tail, as promised. 120 gold — pleasure doing business.".to_string(),
                         x: 800.0,
                         y: 150.0,
@@ -660,6 +759,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "bye".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Safe travels, friend.".to_string(),
                         x: 320.0,
                         y: 280.0,
@@ -695,6 +798,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "greeting".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Halt! State your business at the gate.".to_string(),
                         x: 24.0,
                         y: 40.0,
@@ -716,6 +823,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "pass_ok".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Pass checks out. Move along, traveler.".to_string(),
                         x: 320.0,
                         y: 24.0,
@@ -724,6 +835,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "lost".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "No pass, no entry. That's the rule — unless your purse speaks first. 100 gold.".to_string(),
                         x: 320.0,
                         y: 170.0,
@@ -746,6 +861,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "bribed".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "…You didn't see anything. Go on, quickly.".to_string(),
                         x: 580.0,
                         y: 170.0,
@@ -763,6 +882,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "greeting".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "The signal tower has gone dark, child. Will you investigate?".to_string(),
                         x: 24.0,
                         y: 40.0,
@@ -786,6 +909,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "lore".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "It warned the valley for a hundred years. Three nights dark… something is wrong up there.".to_string(),
                         x: 320.0,
                         y: 24.0,
@@ -794,6 +921,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "accepted".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Head north past the broken bridge. Come back and tell me what you find.".to_string(),
                         x: 320.0,
                         y: 170.0,
@@ -818,6 +949,10 @@ impl DialogueGraph {
                     DialogueNode {
                         id: "complete".to_string(),
                         speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
                         text: "Then the valley owes you its light again. Take this reward — you've earned it.".to_string(),
                         x: 580.0,
                         y: 170.0,
@@ -881,6 +1016,9 @@ pub fn apply_choice(
         ));
     }
     let mut log = vec![format!("PLAYER: {}", choice.text)];
+    if !choice.sound.trim().is_empty() {
+        log.push(format!("play sound {}", choice.sound));
+    }
     if !choice.set_flag.trim().is_empty() {
         let v = if choice.set_value.is_empty() { "true".to_string() } else { choice.set_value.clone() };
         flags.insert(choice.set_flag.clone(), v.clone());
@@ -1012,6 +1150,10 @@ mod tests {
         g.nodes.push(DialogueNode {
             id: "orphan".to_string(),
             speaker: String::new(),
+                        sound: String::new(),
+                        typewriter_speed: 0.0,
+                        text_color: String::new(),
+                        font_size: 0.0,
             text: "Nobody reaches me.".to_string(),
             choices: vec![],
             x: 0.0,
@@ -1030,5 +1172,49 @@ mod tests {
         assert!(eval_compare("true", "==", "true"));
         assert!(!eval_compare("false", "==", "true"));
         assert!(eval_compare("active", "!=", "done"));
+    }
+    #[test]
+    fn sounds_and_text_style_roundtrip_and_compile() {
+        let mut g = DialogueGraph::preset("merchant");
+        g.nodes[0].sound = "assets/sounds/hello.wav".to_string();
+        g.nodes[0].typewriter_speed = 45.0;
+        g.nodes[0].text_color = "#ffd166".to_string();
+        g.nodes[0].font_size = 22.0;
+        g.nodes[0].choices[0].sound = "assets/sounds/coin.wav".to_string();
+        // JSON round-trip keeps sound + styling.
+        let parsed = DialogueGraph::from_json(&g.to_json()).unwrap();
+        assert_eq!(parsed.nodes[0].sound, "assets/sounds/hello.wav");
+        assert_eq!(parsed.nodes[0].typewriter_speed, 45.0);
+        assert_eq!(parsed.nodes[0].text_color, "#ffd166");
+        assert_eq!(parsed.nodes[0].font_size, 22.0);
+        assert_eq!(parsed.nodes[0].choices[0].sound, "assets/sounds/coin.wav");
+        // Compile emits play_sound nodes and encodes style in the say op.
+        let t = g.compile_to_triggers();
+        let snd = t.nodes.iter().find(|n| n.id == "dlg_merchant_greeting_sound").expect("node sound node");
+        assert_eq!(snd.kind, "play_sound");
+        assert_eq!(snd.target, "assets/sounds/hello.wav");
+        let csnd = t.nodes.iter().find(|n| n.id == "dlg_merchant_greeting_c1_sound").expect("choice sound node");
+        assert_eq!(csnd.kind, "play_sound");
+        assert_eq!(csnd.target, "assets/sounds/coin.wav");
+        let say = t.nodes.iter().find(|n| n.id == "dlg_merchant_greeting_say").expect("say node");
+        assert_eq!(say.op, "tw=45;color=#ffd166;size=22");
+        // Simulation logs the choice sound.
+        let mut f = flags(&[("gold", "120")]);
+        let out = apply_choice(&g, "greeting", 0, &mut f).unwrap();
+        assert!(out.log.iter().any(|l| l.contains("assets/sounds/coin.wav")), "{:?}", out.log);
+        // Compiled graph still validates + round-trips.
+        assert!(TriggerGraph::from_json(&t.to_json()).is_ok());
+    }
+    #[test]
+    fn old_dialogue_json_without_sound_fields_still_loads() {
+        let old = r#"{"format":"neon.dialogue.v1","id":"old","npc_id":"old","npc_name":"Old NPC","start_node":"hi","nodes":[{"id":"hi","speaker":"","text":"Hello.","x":0,"y":0,"choices":[{"text":"Bye","target":"","condition_op":"==","add_score":0}]}],"quests":[]}"#;
+        let parsed = DialogueGraph::from_json(&Json::parse(old).unwrap()).unwrap();
+        assert_eq!(parsed.nodes[0].sound, "");
+        assert_eq!(parsed.nodes[0].typewriter_speed, 0.0);
+        assert_eq!(parsed.nodes[0].choices[0].sound, "");
+        let t = parsed.compile_to_triggers();
+        assert!(!t.nodes.iter().any(|n| n.kind == "play_sound"));
+        let say = t.nodes.iter().find(|n| n.kind == "set_dialogue").unwrap();
+        assert_eq!(say.op, "");
     }
 }

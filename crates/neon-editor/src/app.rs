@@ -1985,6 +1985,30 @@ fn dialogue_load(state: Editor, path: Option<String>, preset: Option<String>) ->
     Ok(DialogueGraph::preset("quest_giver").to_json().to_pretty_string())
 }
 
+
+/// Lists project audio files (wav/mp3/ogg/flac/m4a) the dialogue editor can
+/// attach to lines and choices, as project-relative paths sorted ascending.
+#[tauri::command]
+fn dialogue_list_sounds(state: Editor) -> String {
+    const AUDIO_EXTS: &[&str] = &["wav", "mp3", "ogg", "flac", "m4a"];
+    let ws = state.lock().unwrap();
+    let mut sounds: Vec<String> = ws
+        .project
+        .tree()
+        .into_iter()
+        .filter(|e| !e.is_dir)
+        .filter(|e| {
+            e.path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| AUDIO_EXTS.contains(&x.to_ascii_lowercase().as_str()))
+        })
+        .map(|e| e.relative)
+        .collect();
+    sounds.sort();
+    Json::obj([("sounds", Json::Array(sounds.into_iter().map(Json::from).collect()))]).to_compact_string()
+}
+
 #[tauri::command]
 fn dialogue_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
     let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
@@ -3489,6 +3513,7 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             ai_agent_models,
             ai_agent_chat,
             dialogue_load,
+            dialogue_list_sounds,
             dialogue_save,
             dialogue_compile_triggers,
             dialogue_apply_to_npc

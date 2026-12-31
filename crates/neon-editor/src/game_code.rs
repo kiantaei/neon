@@ -526,21 +526,52 @@ fn sanitize_exe_stem(name: &str) -> String {
     if trimmed.is_empty() { "neon_game".to_string() } else { trimmed.to_string() }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, copied: &mut usize) -> Result<(), String> {
-    if !src.exists() { return Ok(()); }
-    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target, copied)?;
-        } else if path.is_file() {
-            fs::copy(&path, &target).map_err(|e| e.to_string())?;
-            *copied += 1;
+/// Directories that never belong in an exported game build.
+const EXPORT_EXCLUDED_DIRS: &[&str] = &[
+    ".git", ".hg", ".svn", ".cache", ".arena", ".venv", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".next", ".idea", ".vscode", "__pycache__", "node_modules", "target",
+    "build", "out", "Binaries", "Intermediate", "Saved", "DerivedDataCache",
+];
+
+/// Copies the FULL game content tree (scenes, logic/triggers/dialogue, assets,
+/// sounds, data files, ...) from the project root into `dest_dir`, preserving
+/// relative paths. Skips build/cache directories, the export folder itself when
+/// it lives inside the project, and files already placed there (exe/DLLs/data).
+/// Returns the number of files copied.
+fn copy_full_project_content(project: &Project, dest_dir: &Path) -> usize {
+    let dest_abs = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    let mut copied = 0usize;
+    for entry in project.tree() {
+        if entry.is_dir {
+            continue;
+        }
+        let rel = entry.relative.replace('\\', "/");
+        if rel.split('/').any(|part| EXPORT_EXCLUDED_DIRS.contains(&part)) {
+            continue;
+        }
+        if rel.ends_with(".tmp") || rel.ends_with(".wal") {
+            continue;
+        }
+        // Never copy the export folder into itself.
+        if let Ok(abs) = fs::canonicalize(&entry.path) {
+            if abs.starts_with(&dest_abs) {
+                continue;
+            }
+        }
+        let target = dest_dir.join(&rel);
+        if target.is_file() {
+            continue; // already placed (exe/DLL/data files) - keep existing behavior
+        }
+        if let Some(parent) = target.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        if fs::copy(&entry.path, &target).is_ok() {
+            copied += 1;
         }
     }
-    Ok(())
+    copied
 }
 
 fn neon_render_lib_name() -> String {
@@ -604,7 +635,8 @@ fn resolve_game_exe_stem(project: &Project) -> String {
 /// Builds a standalone Release executable containing the project's C/C++ game
 /// code, copies the `.exe`, `neon_render.dll` (so the exported game renders with
 /// the EXACT SAME PBR / BVH / HDR-bloom engine as Studio!), every runtime `.dll`,
-/// and game data (`game.neon.json`, `level.neon.json`, `assets/`) into `dest_dir`.
+/// and then the FULL game content (scenes, `logic/` triggers + dialogue, assets,
+/// sounds, data files - everything except build/cache folders) into `dest_dir`.
 pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, String> {
     let status = check_toolchain();
     if status.get("ok").and_then(Json::as_bool) != Some(true) {
@@ -703,15 +735,13 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
         }
     }
 
-    let mut assets_copied = 0usize;
-    for data_file in ["game.neon.json", "level.neon.json"] {
-        let src = project.root().join(data_file);
-        if src.is_file() {
-            fs::copy(&src, dest_dir.join(data_file)).map_err(|e| e.to_string())?;
-            assets_copied += 1;
-        }
-    }
-    copy_dir_recursive(&project.root().join("assets"), &dest_dir.join("assets"), &mut assets_copied)?;
+    // FULL game export: copy the whole project content tree (scenes, logic/
+    // triggers + dialogue, assets, sounds, data files) so the exported game is
+    // complete - not just the exe and a couple of JSON files. Files already
+    // placed above (exe, DLLs, game/level data) are kept, not overwritten.
+    let content_copied = copy_full_project_content(project, dest_dir);
+    let assets_copied = content_copied;
+    log.push_str(&format!("\nExported full game content: {content_copied} files\n"));
 
     Ok(Json::obj([
         ("ok", Json::Bool(true)),
@@ -720,6 +750,8 @@ pub fn export_standalone(project: &Project, dest_dir: &Path) -> Result<Json, Str
         ("dlls_copied", Json::number(dlls_copied as f64)),
         ("dlls", Json::Array(dll_names.into_iter().map(Json::from).collect())),
         ("assets_copied", Json::number(assets_copied as f64)),
+        ("files_copied", Json::number(content_copied as f64)),
+        ("full_export", Json::Bool(true)),
         ("problems", Json::Array(vec![])),
         ("log", log.into()),
     ]))
@@ -789,6 +821,13 @@ mod tests {
         fs::write(root.join("game.neon.json"), r#"{"name":"DemoExport","seed":777,"lives":3}"#).unwrap();
         fs::write(root.join("level.neon.json"), r#"{"seed":777,"spawn":[0,0.9,6],"blocks":[{"center":[0,0.5,1],"size":[2,1,2],"kind":"bounce"}],"pickups":[[0,1.6,1]]}"#).unwrap();
         fs::write(root.join("assets/note.txt"), "asset").unwrap();
+        // Full-export fixtures: logic, dialogue, a scene and a sound.
+        fs::create_dir_all(root.join("logic/dialogue")).unwrap();
+        fs::create_dir_all(root.join("assets/sounds")).unwrap();
+        fs::write(root.join("logic/main.triggers.json"), r#"{"format":"neon.triggers.v1","nodes":[],"edges":[]}"#).unwrap();
+        fs::write(root.join("logic/dialogue/main.dialogue.json"), r#"{"format":"neon.dialogue.v1","id":"main","nodes":[]}"#).unwrap();
+        fs::write(root.join("assets/level.scene.json"), r#"{"entities":[]}"#).unwrap();
+        fs::write(root.join("assets/sounds/coin.wav"), b"RIFF").unwrap();
 
         let report = export_standalone(&project, &dist).unwrap();
         assert_eq!(report.get("ok").and_then(Json::as_bool), Some(true), "{}", report.to_pretty_string());
@@ -803,6 +842,14 @@ mod tests {
         assert!(dist.join("game.neon.json").is_file());
         assert!(dist.join("level.neon.json").is_file());
         assert!(dist.join("assets/note.txt").is_file());
+        // FULL export: logic, dialogue, scenes and sounds must all be present.
+        assert!(dist.join("logic/main.triggers.json").is_file(), "triggers must be exported");
+        assert!(dist.join("logic/dialogue/main.dialogue.json").is_file(), "dialogue must be exported");
+        assert!(dist.join("assets/level.scene.json").is_file(), "scenes must be exported");
+        assert!(dist.join("assets/sounds/coin.wav").is_file(), "sounds must be exported");
+        assert_eq!(report.get("full_export").and_then(Json::as_bool), Some(true));
+        let files_copied = report.get("files_copied").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!(files_copied >= 6.0, "full export should copy many files, got {files_copied}");
 
         let out = process::run(&exe_path, &["--selftest".to_string()], &dist, Some(Duration::from_secs(15))).unwrap();
         assert!(out.success(), "stdout={} stderr={}", out.stdout, out.stderr);

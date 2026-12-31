@@ -2492,7 +2492,7 @@ const actions = {
         toast('Export failed', 'err')
         return
       }
-      const summary = `Exported ${result.exe} (+${result.dlls_copied} DLLs, +${result.assets_copied} assets) → ${result.folder}`
+      const summary = `Exported FULL game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds) → ${result.folder}`
       appendLog([summary])
       status(summary)
       toast('Export complete', 'ok')
@@ -3140,11 +3140,48 @@ let dqLoaded = false
 let dqPlayNode = ''
 let dqPlayFlags = {}
 let dqPlayLog = []
+let dqSounds = []
+let dqTypeTimer = null
 function dqBlankChoice(text = 'New choice', target = '') {
-  return { text, target, condition_flag: '', condition_op: '==', condition_value: '', set_flag: '', set_value: '', add_score: 0, score_flag: '', advance_quest: '', quest_step: '' }
+  return { text, target, condition_flag: '', condition_op: '==', condition_value: '', set_flag: '', set_value: '', add_score: 0, score_flag: '', advance_quest: '', quest_step: '', sound: '' }
 }
 function dqBlankNode(id) {
-  return { id, speaker: '', text: '', x: 24, y: 40, choices: [dqBlankChoice('Farewell', '')] }
+  return { id, speaker: '', text: '', sound: '', typewriter_speed: 0, text_color: '', font_size: 0, x: 24, y: 40, choices: [dqBlankChoice('Farewell', '')] }
+}
+async function dqLoadSounds() {
+  try {
+    const raw = await invoke('dialogue_list_sounds')
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    dqSounds = Array.isArray(parsed.sounds) ? parsed.sounds : []
+  } catch { dqSounds = [] }
+}
+function dqSoundSelect(current, onchange) {
+  const label = document.createElement('label')
+  const span = document.createElement('span'); span.textContent = 'Sound (plays in game)'
+  const sel = document.createElement('select')
+  sel.replaceChildren(new Option('(none)', ''))
+  for (const path of dqSounds) sel.append(new Option(path, path))
+  if (current && !dqSounds.includes(current)) sel.append(new Option(current, current))
+  sel.value = current || ''
+  sel.onchange = () => { onchange(sel.value); if (sel.value) dqPreviewSound(sel.value) }
+  label.append(span, sel)
+  return label
+}
+function dqPreviewSound(path) {
+  if (!path) return
+  try {
+    const audio = new Audio(path)
+    audio.volume = 0.6
+    audio.play().catch(() => {})
+  } catch { /* preview is best-effort in the editor */ }
+}
+function dqStyleText(node) {
+  const bits = []
+  if (node && Number(node.typewriter_speed || 0) > 0) bits.push(`typewriter ${node.typewriter_speed} chars/s`)
+  if (node && node.text_color) bits.push(`color ${node.text_color}`)
+  if (node && Number(node.font_size || 0) > 0) bits.push(`${node.font_size}px`)
+  if (node && node.sound) bits.push(`🔊 ${node.sound}`)
+  return bits.join(' · ')
 }
 function dqNodeIds() { return dqGraph ? dqGraph.nodes.map(n => n.id) : [] }
 function dqFindNode(id) { return dqGraph ? dqGraph.nodes.find(n => n.id === id) : null }
@@ -3178,6 +3215,7 @@ function dqChoiceAvailable(choice, flags) {
 }
 function dqChoiceEffects(choice) {
   const fx = []
+  if (choice.sound) fx.push(`🔊 ${choice.sound}`)
   if (choice.condition_flag) fx.push(`needs ${choice.condition_flag} ${choice.condition_op || '=='} ${choice.condition_value || 'true'}`)
   if (choice.set_flag) fx.push(`set ${choice.set_flag}=${choice.set_value || 'true'}`)
   if (Number(choice.add_score || 0) !== 0) fx.push(`${choice.add_score > 0 ? '+' : ''}${choice.add_score} ${choice.score_flag || 'score'}`)
@@ -3231,6 +3269,10 @@ function dqCollectFromEditor() {
     node.id = $('dqNodeId').value.trim() || node.id
     node.speaker = $('dqNodeSpeaker')?.value || ''
     node.text = $('dqNodeText')?.value || ''
+    node.sound = $('dqNodeSound')?.value || ''
+    node.typewriter_speed = Number($('dqNodeTw')?.value || 0) || 0
+    node.text_color = $('dqNodeColor')?.value || ''
+    node.font_size = Number($('dqNodeSize')?.value || 0) || 0
     if (dqGraph.start_node === dqSelectedNode) dqGraph.start_node = node.id
     dqSelectedNode = node.id
   }
@@ -3298,6 +3340,11 @@ function dqRenderBoard() {
     head.append(idSpan, spk)
     const txt = document.createElement('div'); txt.className = 'dq-node-text'; txt.textContent = n.text || '—'
     card.append(head, txt)
+    const styleHint = dqStyleText(n)
+    if (styleHint) {
+      const hint = document.createElement('div'); hint.className = 'dq-node-style'; hint.textContent = styleHint
+      card.append(hint)
+    }
     const wrap = document.createElement('div'); wrap.className = 'dq-node-choices'
     for (const c of n.choices || []) {
       const pill = document.createElement('span')
@@ -3382,6 +3429,7 @@ function dqRenderChoices() {
       dqField('Score Flag (gold/score)', choice.score_flag, v => { choice.score_flag = v; refresh() }),
       dqQuestSelect(choice, () => { choice.quest_step = ''; dqRenderAll() }),
       dqStepSelect(choice, refresh),
+      dqSoundSelect(choice.sound || '', v => { choice.sound = v; refresh() }),
     )
     card.append(head, form)
     return card
@@ -3444,7 +3492,26 @@ function dqRenderPlay() {
   if ($('dqPlayScore') && !dqPlayFlags.score) dqPlayFlags.score = String($('dqPlayScore').value || 0)
   const node = dqFindNode(dqPlayNode)
   const speaker = node && node.speaker ? node.speaker : (dqGraph.npc_name || 'NPC')
-  bubble.textContent = node ? `${speaker}: ${node.text}` : 'Press a choice below to start talking.'
+  if (dqTypeTimer) { clearInterval(dqTypeTimer); dqTypeTimer = null }
+  if (node) {
+    const full = `${speaker}: ${node.text}`
+    bubble.style.color = node.text_color || ''
+    bubble.style.fontSize = Number(node.font_size || 0) > 0 ? `${node.font_size}px` : ''
+    const speed = Number(node.typewriter_speed || 0)
+    if (speed > 0 && full.length > 1) {
+      let shown = 0
+      bubble.textContent = ''
+      dqTypeTimer = setInterval(() => {
+        shown = Math.min(full.length, shown + Math.max(1, Math.round(speed / 10)))
+        bubble.textContent = full.slice(0, shown)
+        if (shown >= full.length) { clearInterval(dqTypeTimer); dqTypeTimer = null }
+      }, 100)
+    } else {
+      bubble.textContent = full
+    }
+  } else {
+    bubble.textContent = 'Press a choice below to start talking.'
+  }
   if (flagsPre) flagsPre.textContent = 'flags: ' + JSON.stringify(dqPlayFlags, null, 0) + (dqPlayLog.length ? '\n' + dqPlayLog.slice(-6).join('\n') : '')
   if (!node) { choicesWrap.replaceChildren(); return }
   choicesWrap.replaceChildren(...(node.choices || []).map((c, idx) => {
@@ -3465,6 +3532,7 @@ function dqPlayPick(idx) {
   const choice = (node.choices || [])[idx]
   if (!choice || !dqChoiceAvailable(choice, dqPlayFlags)) return
   dqPlayLog.push(`PLAYER: ${choice.text}`)
+  if (choice.sound) { dqPlayLog.push(`play sound ${choice.sound}`); dqPreviewSound(choice.sound) }
   if (choice.set_flag) {
     dqPlayFlags[choice.set_flag] = choice.set_value || 'true'
     dqPlayLog.push(`set ${choice.set_flag} = ${choice.set_value || 'true'}`)
@@ -3514,6 +3582,17 @@ function dqRenderAll() {
   if ($('dqNodeId')) $('dqNodeId').value = node?.id || ''
   if ($('dqNodeSpeaker')) $('dqNodeSpeaker').value = node?.speaker || ''
   if ($('dqNodeText')) $('dqNodeText').value = node?.text || ''
+  const dqSoundSel = $('dqNodeSound')
+  if (dqSoundSel) {
+    const cur = node?.sound || ''
+    dqSoundSel.replaceChildren(new Option('(none)', ''))
+    for (const path of dqSounds) dqSoundSel.append(new Option(path, path))
+    if (cur && !dqSounds.includes(cur)) dqSoundSel.append(new Option(cur, cur))
+    dqSoundSel.value = cur
+  }
+  if ($('dqNodeTw')) $('dqNodeTw').value = node?.typewriter_speed || 0
+  if ($('dqNodeColor')) $('dqNodeColor').value = node?.text_color || ''
+  if ($('dqNodeSize')) $('dqNodeSize').value = node?.font_size || 0
   dqRenderBoard()
   dqRenderChoices()
   dqRenderQuests()
@@ -3526,9 +3605,14 @@ function dqSetGraph(graph, presetName = '') {
   dqGraph.quests = Array.isArray(graph.quests) ? graph.quests : []
   for (const n of dqGraph.nodes) {
     n.choices = Array.isArray(n.choices) ? n.choices : []
+    n.sound = n.sound || ''
+    n.typewriter_speed = Number(n.typewriter_speed || 0)
+    n.text_color = n.text_color || ''
+    n.font_size = Number(n.font_size || 0)
     for (const c of n.choices) {
       c.condition_op = c.condition_op || '=='
       c.add_score = Number(c.add_score || 0)
+      c.sound = c.sound || ''
     }
   }
   dqSelectedNode = dqGraph.start_node || dqGraph.nodes[0]?.id || ''
@@ -3539,7 +3623,8 @@ function dqSetGraph(graph, presetName = '') {
   dqResetPlay()
 }
 async function loadDialogue(preset = '') {
-  if (!preset && dqLoaded) { dqRefreshNpcSelect(); return }
+  await dqLoadSounds()
+  if (!preset && dqLoaded) { dqRefreshNpcSelect(); dqRenderAll(); return }
   const text = await invoke('dialogue_load', { path: DQ_PATH, preset: preset || null })
   dqSetGraph(JSON.parse(text), preset)
   if ($('dqStatus')) $('dqStatus').textContent = preset ? `Loaded preset “${preset}”` : 'Loaded saved dialogue'
@@ -3639,6 +3724,10 @@ for (const id of ['dqId', 'dqNpcId', 'dqNpcName', 'dqStartNode']) {
 $('dqNodeId')?.addEventListener('change', () => { dqCollectFromEditor(); dqRenderAll() })
 $('dqNodeSpeaker')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard() })
 $('dqNodeText')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderIssues(dqValidateLocal()); dqRenderPlay() })
+$('dqNodeSound')?.addEventListener('change', e => { dqCollectFromEditor(); dqRenderBoard(); dqRenderPlay(); if (e.target.value) dqPreviewSound(e.target.value) })
+$('dqNodeTw')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderPlay() })
+$('dqNodeColor')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderPlay() })
+$('dqNodeSize')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderPlay() })
 $('dqAddNodeBtn')?.addEventListener('click', run(async () => {
   dqCollectFromEditor()
   const base = 'node'

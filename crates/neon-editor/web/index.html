@@ -41,7 +41,7 @@
         <svg class="ico play-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4.5l13 7.5-13 7.5V4.5z"/></svg>
         <span>Play</span>
       </button>
-      <button data-action="exportExe" id="exportExe" title="Export standalone executable, DLLs, and assets">
+      <button data-action="exportExe" id="exportExe" title="Export the FULL game: executable, DLLs, scenes, logic, dialogue, assets and sounds">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
         <span>Export</span>
       </button>
@@ -540,6 +540,10 @@
                       <label><span>Node ID</span><input id="dqNodeId"></label>
                       <label><span>Speaker (blank = NPC)</span><input id="dqNodeSpeaker"></label>
                       <label class="dq-wide"><span>Dialogue Text</span><textarea id="dqNodeText" rows="3"></textarea></label>
+                      <label><span>Sound (plays when line shows)</span><select id="dqNodeSound"><option value="">(none)</option></select></label>
+                      <label><span>Typewriter Speed (chars/sec, 0 = instant)</span><input id="dqNodeTw" type="number" min="0" value="0"></label>
+                      <label><span>Text Color (e.g. #ffd166)</span><input id="dqNodeColor" placeholder="#ffd166"></label>
+                      <label><span>Font Size px (0 = default)</span><input id="dqNodeSize" type="number" min="0" value="0"></label>
                     </div>
                     <div class="prof-chart-head"><span>Choices</span><button id="dqAddChoiceBtn" class="mini-btn">＋ Add Choice</button></div>
                     <div id="dqChoices"></div>

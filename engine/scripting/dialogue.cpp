@@ -46,6 +46,13 @@ std::string flag_or(const std::unordered_map<std::string, std::string>& flags,
     return it == flags.end() ? def : it->second;
 }
 
+std::string style_num(double v) {
+    if (v == static_cast<double>(static_cast<int64_t>(v))) {
+        return std::to_string(static_cast<int64_t>(v));
+    }
+    return num_to_string(v);
+}
+
 } // namespace
 
 std::string sanitize_dialogue_id(const std::string& raw) {
@@ -62,6 +69,19 @@ std::string sanitize_dialogue_id(const std::string& raw) {
     if (a == std::string::npos) return "npc";
     const usize b = out.find_last_not_of('_');
     return out.substr(a, b - a + 1);
+}
+
+std::string dialogue_style_op(const DialogueNode& node) {
+    std::string out;
+    const auto add = [&](const std::string& part) {
+        if (!out.empty()) out += ";";
+        out += part;
+    };
+    if (node.typewriter_speed > 0.0f) add("tw=" + style_num(node.typewriter_speed));
+    const std::string color = trim(node.text_color);
+    if (!color.empty()) add("color=" + color);
+    if (node.font_size > 0.0f) add("size=" + style_num(node.font_size));
+    return out;
 }
 
 bool eval_compare(const std::string& cur, const std::string& op, const std::string& expect) {
@@ -106,6 +126,7 @@ json::Value DialogueChoice::to_json() const {
     o["score_flag"] = json::Value(score_flag);
     o["advance_quest"] = json::Value(advance_quest);
     o["quest_step"] = json::Value(quest_step);
+    o["sound"] = json::Value(sound);
     return o;
 }
 
@@ -123,6 +144,7 @@ DialogueChoice DialogueChoice::from_json(const json::Value& v) {
     c.score_flag = v["score_flag"].as_string();
     c.advance_quest = v["advance_quest"].as_string();
     c.quest_step = v["quest_step"].as_string();
+    c.sound = v["sound"].as_string();
     return c;
 }
 
@@ -133,6 +155,10 @@ json::Value DialogueNode::to_json() const {
     o["id"] = json::Value(id);
     o["speaker"] = json::Value(speaker);
     o["text"] = json::Value(text);
+    o["sound"] = json::Value(sound);
+    o["typewriter_speed"] = json::Value(static_cast<double>(typewriter_speed));
+    o["text_color"] = json::Value(text_color);
+    o["font_size"] = json::Value(static_cast<double>(font_size));
     o["x"] = json::Value(static_cast<double>(x));
     o["y"] = json::Value(static_cast<double>(y));
     json::Value arr(json::Type::Array);
@@ -147,6 +173,10 @@ DialogueNode DialogueNode::from_json(const json::Value& v) {
     n.id = v["id"].as_string();
     n.speaker = v["speaker"].as_string();
     n.text = v["text"].as_string();
+    n.sound = v["sound"].as_string();
+    n.typewriter_speed = static_cast<f32>(v["typewriter_speed"].as_number(0.0));
+    n.text_color = v["text_color"].as_string();
+    n.font_size = static_cast<f32>(v["font_size"].as_number(0.0));
     n.x = static_cast<f32>(v["x"].as_number(0.0));
     n.y = static_cast<f32>(v["y"].as_number(0.0));
     const auto& choices = v["choices"];
@@ -329,7 +359,12 @@ TriggerGraph DialogueGraph::compile_to_triggers() const {
         const std::string nid = sanitize_dialogue_id(node.id);
         const std::string speaker = trim(node.speaker).empty() ? npc_target : node.speaker;
         const std::string say = say_id(node.id);
-        g.add_node({say, TriggerNodeKind::SetDialogue, npc_target, "==", speaker + ": " + node.text, node.x, node.y});
+        g.add_node({say, TriggerNodeKind::SetDialogue, npc_target, dialogue_style_op(node), speaker + ": " + node.text, node.x, node.y});
+        if (!trim(node.sound).empty()) {
+            const std::string snd = prefix + "_" + nid + "_sound";
+            g.add_node({snd, TriggerNodeKind::PlaySound, node.sound, "==", "", node.x, node.y + 24.0f});
+            g.add_edge(say, snd);
+        }
 
         for (usize i = 0; i < node.choices.size(); ++i) {
             const auto& choice = node.choices[i];
@@ -363,6 +398,12 @@ TriggerGraph DialogueGraph::compile_to_triggers() const {
                 branch.clear();
             };
 
+            if (!trim(choice.sound).empty()) {
+                const std::string id2 = tag + "_sound";
+                g.add_node({id2, TriggerNodeKind::PlaySound, choice.sound, "==", "", px, py});
+                link(prev, id2);
+                prev = id2;
+            }
             if (!trim(choice.set_flag).empty()) {
                 const std::string id2 = tag + "_setflag";
                 g.add_node({id2, TriggerNodeKind::SetFlag, choice.set_flag, "==",
@@ -427,6 +468,9 @@ bool DialogueGraph::apply_choice(const std::string& node_id, usize choice_index,
     }
 
     out.log.push_back("PLAYER: " + choice.text);
+    if (!trim(choice.sound).empty()) {
+        out.log.push_back("play sound " + choice.sound);
+    }
     if (!trim(choice.set_flag).empty()) {
         const std::string val = choice.set_value.empty() ? "true" : choice.set_value;
         flags[choice.set_flag] = val;

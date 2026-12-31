@@ -34,6 +34,7 @@ struct DialogueChoice {
     std::string score_flag;        // key modified by add_score (empty = "score")
     std::string advance_quest;     // quest id advanced by this choice (empty = none)
     std::string quest_step;        // quest step id to advance to
+    std::string sound;             // sound played when picked (empty = none)
 
     bool is_available(const std::unordered_map<std::string, std::string>& flags) const;
     json::Value to_json() const;
@@ -47,6 +48,10 @@ struct DialogueNode {
     std::string id;
     std::string speaker;           // empty = owning NPC name
     std::string text;
+    std::string sound;             // sound played when the line shows (empty = none)
+    f32 typewriter_speed = 0.0f;   // chars/sec (0 = instant)
+    std::string text_color;        // CSS color for this line (empty = default)
+    f32 font_size = 0.0f;          // pixels (0 = default)
     std::vector<DialogueChoice> choices;
     f32 x = 0.0f;                  // visual editor position
     f32 y = 0.0f;
@@ -118,6 +123,10 @@ public:
     bool save(const std::string& path, std::string* error = nullptr) const;
     bool load(const std::string& path, std::string* error = nullptr);
 };
+
+// Encodes node text styling into a set_dialogue node's op field:
+// "" = default style, else "tw=<chars/sec>;color=<css>;size=<px>".
+std::string dialogue_style_op(const DialogueNode& node);
 
 // Lowercase slug used for trigger node ids (`dlg_<id>_...`).
 std::string sanitize_dialogue_id(const std::string& raw);

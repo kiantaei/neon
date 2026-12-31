@@ -188,3 +188,47 @@ TEST_CASE("Dialogue graph saves and loads from disk", "[dialogue]") {
     REQUIRE(loaded.nodes.size() == g.nodes.size());
     REQUIRE_FALSE(loaded.has_errors());
 }
+
+TEST_CASE("Dialogue sounds and text styling compile and round-trip", "[dialogue]") {
+    auto g = DialogueGraph::make_preset("merchant");
+    g.nodes[0].sound = "assets/sounds/hello.wav";
+    g.nodes[0].typewriter_speed = 45.0f;
+    g.nodes[0].text_color = "#ffd166";
+    g.nodes[0].font_size = 22.0f;
+    g.nodes[0].choices[0].sound = "assets/sounds/coin.wav";
+    // JSON round-trip preserves sound + styling.
+    const auto j = g.to_json();
+    DialogueGraph parsed;
+    std::string err;
+    REQUIRE(parsed.from_json(j, &err));
+    REQUIRE(parsed.nodes[0].sound == "assets/sounds/hello.wav");
+    REQUIRE(parsed.nodes[0].typewriter_speed == 45.0f);
+    REQUIRE(parsed.nodes[0].text_color == "#ffd166");
+    REQUIRE(parsed.nodes[0].font_size == 22.0f);
+    REQUIRE(parsed.nodes[0].choices[0].sound == "assets/sounds/coin.wav");
+    // Compile: play_sound nodes + style encoded in the say node's op.
+    auto triggers = g.compile_to_triggers();
+    std::vector<std::string> terrs;
+    REQUIRE(triggers.validate(&terrs));
+    const TriggerNode* snd = triggers.find_node("dlg_merchant_greeting_sound");
+    REQUIRE(snd != nullptr);
+    REQUIRE(snd->kind == TriggerNodeKind::PlaySound);
+    REQUIRE(snd->target == "assets/sounds/hello.wav");
+    const TriggerNode* csnd = triggers.find_node("dlg_merchant_greeting_c1_sound");
+    REQUIRE(csnd != nullptr);
+    REQUIRE(csnd->kind == TriggerNodeKind::PlaySound);
+    REQUIRE(csnd->target == "assets/sounds/coin.wav");
+    const TriggerNode* say = triggers.find_node("dlg_merchant_greeting_say");
+    REQUIRE(say != nullptr);
+    REQUIRE(say->op == "tw=45;color=#ffd166;size=22");
+    // Simulation logs the choice sound.
+    std::unordered_map<std::string, std::string> flags{{"gold", "120"}};
+    ChooseOutcome out;
+    REQUIRE(g.apply_choice("greeting", 0, flags, out, &err));
+    REQUIRE(any_contains(out.log, "assets/sounds/coin.wav"));
+    // Unstyled preset nodes keep the default (empty) say op.
+    auto plain = DialogueGraph::make_preset("guard").compile_to_triggers();
+    const TriggerNode* plain_say = plain.find_node("dlg_guard_greeting_say");
+    REQUIRE(plain_say != nullptr);
+    REQUIRE(plain_say->op == "");
+}
