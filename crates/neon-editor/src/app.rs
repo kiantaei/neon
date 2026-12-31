@@ -3,6 +3,7 @@ use crate::game_code;
 use neon_core::{
     ai_agent,
     auto_tuner,
+    dialogue::DialogueGraph,
     highlight::{Highlighter, Language},
     mesh::{self, PrimitiveKind},
     npc::{self, NpcAppearance, NpcSpec},
@@ -1968,6 +1969,191 @@ fn trigger_graph_test(json_text: String, event_kind: String, target: String, fla
     Ok(Json::obj([("log", Json::Array(arr))]).to_compact_string())
 }
 
+#[tauri::command]
+fn dialogue_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(DialogueGraph::preset(&name).to_json().to_pretty_string());
+    }
+    let ws = state.lock().unwrap();
+    let rel = path.unwrap_or_else(|| "logic/dialogue/main.dialogue.json".into());
+    if let Ok(file) = ws.path(&rel) {
+        let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let graph = DialogueGraph::from_json(&parsed)?;
+        return Ok(graph.to_json().to_pretty_string());
+    }
+    Ok(DialogueGraph::preset("quest_giver").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn dialogue_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let graph = DialogueGraph::from_json(&parsed)?;
+    let clean = clean_relative_path(&path)?;
+    let ws = state.lock().unwrap();
+    let dest = ws.project.root().join(&clean);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let canonical_parent = dest
+        .parent()
+        .ok_or("Invalid dialogue path")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !canonical_parent.starts_with(ws.project.root()) {
+        return Err("Dialogue path escapes project folder".into());
+    }
+    let pretty = format!("{}\n", graph.to_json().to_pretty_string());
+    fs::write(&dest, pretty).map_err(|e| e.to_string())?;
+    Ok(clean.to_string_lossy().replace('\\', "/"))
+}
+
+#[tauri::command]
+fn dialogue_compile_triggers(json_text: String, path: Option<String>) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let graph = DialogueGraph::from_json(&parsed)?;
+    let issues = graph.validate();
+    let compiled = graph.compile_to_triggers();
+    Ok(Json::obj([
+        ("triggers", compiled.to_json()),
+        ("issues", Json::Array(issues.into_iter().map(Json::from).collect())),
+        ("path", path.unwrap_or_else(|| "logic/main.triggers.json".into()).into()),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn dialogue_apply_to_npc(
+    state: Editor,
+    json_text: String,
+    dialogue_path: String,
+    trigger_path: Option<String>,
+    npc_entity_name: Option<String>,
+) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let mut graph = DialogueGraph::from_json(&parsed)?;
+    let issues = graph.validate();
+    if graph.has_errors() {
+        return Err(format!("Dialogue has errors: {}", issues.join("; ")));
+    }
+    let dlg_rel = clean_relative_path(&dialogue_path)?;
+    let trig_rel = clean_relative_path(
+        &trigger_path.unwrap_or_else(|| "logic/main.triggers.json".to_string()),
+    )?;
+
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+
+    // Resolve the owning NPC entity from the live scene (NPC Creator extras).
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = ws.scene.clone().or_else(|| {
+        fs::read_to_string(&scene_abs).ok().and_then(|t| Scene::parse(&t).ok())
+    });
+    let mut matched_entity: Option<String> = None;
+    let mut matched_npc_id = String::new();
+    if let Some(scene) = sc.as_mut() {
+        for ent in scene.entities.iter_mut() {
+            let npc_meta = ent.extra.iter().find(|(k, _)| k == "npc").map(|(_, v)| v.clone());
+            let Some(meta) = npc_meta else { continue };
+            let ent_npc_id = meta.get("id").and_then(Json::as_str).unwrap_or("").to_string();
+            let wanted_name = npc_entity_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("");
+            let matches = (!wanted_name.is_empty() && ent.name == wanted_name)
+                || (!graph.npc_id.is_empty() && ent_npc_id == graph.npc_id)
+                || (!graph.npc_name.is_empty() && ent.name == graph.npc_name);
+            if !matches {
+                continue;
+            }
+            let mut meta_obj = match &meta {
+                Json::Object(_) => meta.clone(),
+                _ => Json::object(),
+            };
+            meta_obj.set("dialogue_graph", dlg_rel.to_string_lossy().replace('\\', "/").into());
+            meta_obj.set("dialogue_start", graph.start_node.clone().into());
+            meta_obj.set(
+                "quests",
+                Json::Array(graph.quests.iter().map(|q| q.id.clone().into()).collect()),
+            );
+            if let Some(slot) = ent.extra.iter_mut().find(|(k, _)| k == "npc") {
+                slot.1 = meta_obj;
+            }
+            matched_entity = Some(ent.name.clone());
+            matched_npc_id = ent_npc_id;
+            break;
+        }
+    }
+    if matched_entity.is_none() {
+        return Err(
+            "No matching NPC entity in the scene. Create the NPC in the NPC Creator first, or set npc_name / npc_id to an existing NPC."
+                .to_string(),
+        );
+    }
+    if graph.npc_name.trim().is_empty() {
+        graph.npc_name = matched_entity.clone().unwrap();
+    }
+    if graph.npc_id.trim().is_empty() {
+        graph.npc_id = matched_npc_id;
+    }
+
+    // Write dialogue file (neon.dialogue.v1).
+    let dlg_dest = root.join(&dlg_rel);
+    if let Some(parent) = dlg_dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let dialogue_pretty = format!("{}\n", graph.to_json().to_pretty_string());
+    fs::write(&dlg_dest, &dialogue_pretty).map_err(|e| e.to_string())?;
+
+    // Merge compiled nodes into the trigger graph (replace same-prefix nodes).
+    let compiled = graph.compile_to_triggers();
+    let prefix = graph.trigger_prefix();
+    let trig_dest = root.join(&trig_rel);
+    if let Some(parent) = trig_dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut existing = fs::read_to_string(&trig_dest)
+        .ok()
+        .and_then(|txt| Json::parse(&txt).ok())
+        .and_then(|j| TriggerGraph::from_json(&j).ok())
+        .unwrap_or_default();
+    existing.nodes.retain(|n| !n.id.starts_with(&prefix));
+    existing.edges.retain(|e| !e.from.starts_with(&prefix) && !e.to.starts_with(&prefix));
+    let node_count = compiled.nodes.len();
+    existing.nodes.extend(compiled.nodes);
+    existing.edges.extend(compiled.edges);
+    let triggers_pretty = format!("{}\n", existing.to_json().to_pretty_string());
+    fs::write(&trig_dest, triggers_pretty).map_err(|e| e.to_string())?;
+
+    // Persist scene with the npc.dialogue_graph extra.
+    let scene_text = if let Some(scene) = sc.as_ref() {
+        let text = format!("{}\n", scene.to_pretty_string());
+        if let Some(parent) = scene_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&scene_abs, &text).map_err(|e| e.to_string())?;
+        ws.scene = Some(scene.clone());
+        ws.scene_cache = None;
+        text
+    } else {
+        String::new()
+    };
+    ws.preview_cache = None;
+
+    Ok(Json::obj([
+        ("dialogue_path", dlg_rel.to_string_lossy().replace('\\', "/").into()),
+        ("trigger_path", trig_rel.to_string_lossy().replace('\\', "/").into()),
+        ("scene_path", scene_rel.into()),
+        ("scene_text", scene_text.into()),
+        ("npc_entity", matched_entity.unwrap_or_default().into()),
+        ("compiled_nodes", (node_count as f64).into()),
+        ("issues", Json::Array(issues.into_iter().map(Json::from).collect())),
+        ("message", "Dialogue compiled into trigger graph and linked to NPC".into()),
+    ])
+    .to_compact_string())
+}
+
 fn resolve_scene_rel(root: &std::path::Path) -> String {
     if root.join("assets/level.scene.json").exists() {
         return "assets/level.scene.json".into();
@@ -2960,7 +3146,11 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             autotune_analyze,
             autotune_apply,
             ai_agent_models,
-            ai_agent_chat
+            ai_agent_chat,
+            dialogue_load,
+            dialogue_save,
+            dialogue_compile_triggers,
+            dialogue_apply_to_npc
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())

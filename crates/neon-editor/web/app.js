@@ -1220,6 +1220,7 @@ function switchPane(id) {
   if (id === 'mcp') renderMcpTools()
   if (id === 'profiler') run(refreshProfiler)()
   if (id === 'triggers') run(() => loadTriggers())()
+  if (id === 'triggers') run(() => loadDialogue())()
   if (id === 'npcs') run(initNpcPane)()
   if (id === 'playtest') run(runPlaytest)()
   if (id === 'ai') initAiPane()
@@ -2609,6 +2610,9 @@ const commandCatalog = [
   ['Pane: Auto Playtest & Bug-Hunter', 'Ctrl+8', () => switchPane('playtest')],
   ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
   ['Pane: AI Game Coding Agent (OpenAI-Compatible)', 'Ctrl+9', () => switchPane('ai')],
+  ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
+  ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
+  ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],
   ['AI Agent: Open API Settings', '', () => { switchPane('ai'); const c = $('aiSettingsCard'); if (c) c.hidden = false }],
   ['Auto-Tune for Low-Spec Laptop (8 GB / iGPU)', '', () => { switchPane('profiler'); return applyAutoTune('all') }],
   ['Copy Viewport Image', '', actions.copyImage],
@@ -3127,7 +3131,549 @@ $('trigLoadBtn')?.addEventListener('click', run(() => loadTriggers($('trigPreset
 $('trigSaveBtn')?.addEventListener('click', run(saveTriggers))
 $('trigTestBtn')?.addEventListener('click', run(testFireTriggers))
 $('trigJson')?.addEventListener('input', () => renderTriggerGraph($('trigJson').value))
-
+/* Branching Dialogue & Quest Editor (inside Triggers pane, Ctrl+6) */
+const DQ_PATH = 'logic/dialogue/main.dialogue.json'
+const DQ_TRIG_PATH = 'logic/main.triggers.json'
+let dqGraph = null
+let dqSelectedNode = ''
+let dqLoaded = false
+let dqPlayNode = ''
+let dqPlayFlags = {}
+let dqPlayLog = []
+function dqBlankChoice(text = 'New choice', target = '') {
+  return { text, target, condition_flag: '', condition_op: '==', condition_value: '', set_flag: '', set_value: '', add_score: 0, score_flag: '', advance_quest: '', quest_step: '' }
+}
+function dqBlankNode(id) {
+  return { id, speaker: '', text: '', x: 24, y: 40, choices: [dqBlankChoice('Farewell', '')] }
+}
+function dqNodeIds() { return dqGraph ? dqGraph.nodes.map(n => n.id) : [] }
+function dqFindNode(id) { return dqGraph ? dqGraph.nodes.find(n => n.id === id) : null }
+function dqParseFlags(text) {
+  const out = {}
+  for (const part of String(text || '').split(',')) {
+    const [k, ...rest] = part.split('=')
+    const key = (k || '').trim()
+    if (key) out[key] = rest.join('=').trim()
+  }
+  return out
+}
+function dqEvalCompare(cur, op, expect) {
+  const a = Number(cur), b = Number(expect)
+  const numeric = cur !== '' && expect !== '' && Number.isFinite(a) && Number.isFinite(b)
+  const x = numeric ? a : String(cur ?? '')
+  const y = numeric ? b : String(expect ?? '')
+  switch (op || '==') {
+    case '!=': return x !== y
+    case '<': return x < y
+    case '<=': return x <= y
+    case '>': return x > y
+    case '>=': return x >= y
+    default: return x === y
+  }
+}
+function dqChoiceAvailable(choice, flags) {
+  if (!choice.condition_flag) return true
+  const expect = choice.condition_value || 'true'
+  return dqEvalCompare(flags[choice.condition_flag] ?? '', choice.condition_op || '==', expect)
+}
+function dqChoiceEffects(choice) {
+  const fx = []
+  if (choice.condition_flag) fx.push(`needs ${choice.condition_flag} ${choice.condition_op || '=='} ${choice.condition_value || 'true'}`)
+  if (choice.set_flag) fx.push(`set ${choice.set_flag}=${choice.set_value || 'true'}`)
+  if (Number(choice.add_score || 0) !== 0) fx.push(`${choice.add_score > 0 ? '+' : ''}${choice.add_score} ${choice.score_flag || 'score'}`)
+  if (choice.advance_quest) fx.push(`quest ${choice.advance_quest} → ${choice.quest_step || ''}`)
+  return fx.join(' · ')
+}
+function dqValidateLocal() {
+  const issues = []
+  if (!dqGraph) return issues
+  const ids = new Set()
+  for (const n of dqGraph.nodes) {
+    if (!n.id) issues.push({ level: 'error', text: 'error: dialogue node with empty id' })
+    else if (ids.has(n.id)) issues.push({ level: 'error', text: `error: duplicate dialogue node id '${n.id}'` })
+    ids.add(n.id)
+    if (!String(n.text || '').trim()) issues.push({ level: 'warning', text: `warning: node '${n.id}' has empty dialogue text` })
+    for (const c of n.choices || []) {
+      if (c.target && !ids.has(c.target) && !dqGraph.nodes.some(m => m.id === c.target)) {
+        issues.push({ level: 'error', text: `error: node '${n.id}' choice '${c.text}' jumps to missing node '${c.target}'` })
+      }
+      if (c.advance_quest && !dqGraph.quests.some(q => q.id === c.advance_quest)) {
+        issues.push({ level: 'error', text: `error: node '${n.id}' advances unknown quest '${c.advance_quest}'` })
+      }
+    }
+  }
+  if (!dqGraph.start_node) issues.push({ level: 'error', text: 'error: no start node set' })
+  else if (!dqGraph.nodes.some(n => n.id === dqGraph.start_node)) issues.push({ level: 'error', text: `error: start node '${dqGraph.start_node}' not found` })
+  if (dqGraph.start_node && dqGraph.nodes.some(n => n.id === dqGraph.start_node)) {
+    const seen = new Set()
+    const queue = [dqGraph.start_node]
+    while (queue.length) {
+      const id = queue.shift()
+      if (seen.has(id)) continue
+      seen.add(id)
+      const node = dqFindNode(id)
+      if (node) for (const c of node.choices || []) if (c.target) queue.push(c.target)
+    }
+    for (const n of dqGraph.nodes) {
+      if (n.id && !seen.has(n.id)) issues.push({ level: 'warning', text: `warning: node '${n.id}' is unreachable from start '${dqGraph.start_node}'` })
+    }
+  }
+  return issues
+}
+function dqCollectFromEditor() {
+  if (!dqGraph) return
+  if ($('dqId')) dqGraph.id = $('dqId').value.trim()
+  if ($('dqNpcId')) dqGraph.npc_id = $('dqNpcId').value.trim()
+  if ($('dqNpcName')) dqGraph.npc_name = $('dqNpcName').value.trim()
+  if ($('dqStartNode')) dqGraph.start_node = $('dqStartNode').value
+  const node = dqFindNode(dqSelectedNode)
+  if (node && $('dqNodeId')) {
+    node.id = $('dqNodeId').value.trim() || node.id
+    node.speaker = $('dqNodeSpeaker')?.value || ''
+    node.text = $('dqNodeText')?.value || ''
+    if (dqGraph.start_node === dqSelectedNode) dqGraph.start_node = node.id
+    dqSelectedNode = node.id
+  }
+}
+function dqSceneNpcs() {
+  const out = []
+  const tab = scene && typeof scene === 'object' ? scene : null
+  const entities = tab && Array.isArray(tab.entities) ? tab.entities : []
+  for (const ent of entities) {
+    const extras = Array.isArray(ent.extra) ? ent.extra : []
+    const hit = extras.find(e => Array.isArray(e) && e[0] === 'npc')
+    if (hit) out.push({ name: ent.name || '', id: (hit[1] && hit[1].id) || '' })
+  }
+  return out
+}
+function dqRefreshNpcSelect() {
+  const sel = $('dqNpcSelect')
+  if (!sel) return
+  const npcs = dqSceneNpcs()
+  const current = sel.value
+  sel.replaceChildren(new Option(npcs.length ? 'NPC in scene…' : 'No scene NPCs yet', ''))
+  for (const n of npcs) sel.append(new Option(`${n.name}${n.id ? ` (${n.id})` : ''}`, n.name))
+  if (current && npcs.some(n => n.name === current)) sel.value = current
+}
+function dqRenderIssues(issues) {
+  const wrap = $('dqIssues')
+  if (!wrap) return
+  if (!issues.length) {
+    const ok = document.createElement('div')
+    ok.className = 'dq-issue'
+    ok.textContent = '✓ No problems — graph is ready to compile.'
+    wrap.replaceChildren(ok)
+    return
+  }
+  wrap.replaceChildren(...issues.map(i => {
+    const d = document.createElement('div')
+    d.className = 'dq-issue ' + i.level
+    d.textContent = i.text
+    return d
+  }))
+}
+function dqRenderBoard() {
+  const board = $('dqBoard')
+  if (!board || !dqGraph) return
+  if ($('dqCount')) $('dqCount').textContent = `${dqGraph.nodes.length} nodes · ${dqGraph.quests.length} quests`
+  const startSel = $('dqStartNode')
+  if (startSel) {
+    const cur = startSel.value || dqGraph.start_node
+    startSel.replaceChildren(...dqGraph.nodes.map(n => new Option(n.id, n.id)))
+    if (dqGraph.nodes.some(n => n.id === cur)) startSel.value = cur
+    else if (dqGraph.nodes.length) startSel.value = dqGraph.nodes[0].id
+  }
+  if (!dqGraph.nodes.length) {
+    board.replaceChildren(Object.assign(document.createElement('div'), { className: 'dq-node-text', textContent: 'No nodes yet — click ＋ Add Node.' }))
+    return
+  }
+  board.replaceChildren(...dqGraph.nodes.map(n => {
+    const card = document.createElement('button')
+    card.type = 'button'
+    card.className = 'dq-node' + (n.id === dqSelectedNode ? ' selected' : '')
+    const head = document.createElement('div'); head.className = 'dq-node-head'
+    const idSpan = document.createElement('span'); idSpan.className = 'dq-node-id'; idSpan.textContent = n.id || '(no id)'
+    const spk = document.createElement('span'); spk.className = 'dq-node-speaker'
+    spk.textContent = (n.id === dqGraph.start_node ? 'START · ' : '') + (n.speaker || dqGraph.npc_name || 'NPC')
+    head.append(idSpan, spk)
+    const txt = document.createElement('div'); txt.className = 'dq-node-text'; txt.textContent = n.text || '—'
+    card.append(head, txt)
+    const wrap = document.createElement('div'); wrap.className = 'dq-node-choices'
+    for (const c of n.choices || []) {
+      const pill = document.createElement('span')
+      const gated = !!c.condition_flag
+      pill.className = 'dq-choice-pill' + (gated ? ' gated' : '') + (!c.target ? ' end' : '')
+      const fx = dqChoiceEffects(c)
+      pill.textContent = `“${c.text}” → ${c.target || 'END'}${fx ? ' · ' + fx : ''}`
+      wrap.append(pill)
+    }
+    card.append(wrap)
+    card.onclick = () => { dqCollectFromEditor(); dqSelectedNode = n.id; dqRenderAll() }
+    return card
+  }))
+}
+function dqField(labelText, initial, oninput, wide = false) {
+  const label = document.createElement('label')
+  if (wide) label.className = 'dq-wide'
+  const span = document.createElement('span'); span.textContent = labelText
+  const input = document.createElement('input')
+  input.value = initial ?? ''
+  input.oninput = () => { oninput(input.value); dqRenderBoard(); dqRenderIssues(dqValidateLocal()) }
+  label.append(span, input)
+  return label
+}
+function dqTargetSelect(choice, onchange) {
+  const label = document.createElement('label')
+  const span = document.createElement('span'); span.textContent = 'Next Node (blank = End)'
+  const sel = document.createElement('select')
+  sel.replaceChildren(new Option('(End conversation)', ''))
+  for (const id of dqNodeIds()) sel.append(new Option(id, id))
+  sel.value = choice.target || ''
+  sel.onchange = () => { choice.target = sel.value; onchange() }
+  label.append(span, sel)
+  return label
+}
+function dqQuestSelect(choice, onchange) {
+  const label = document.createElement('label')
+  const span = document.createElement('span'); span.textContent = 'Advance Quest'
+  const sel = document.createElement('select')
+  sel.replaceChildren(new Option('(none)', ''))
+  for (const q of dqGraph.quests) sel.append(new Option(`${q.id} — ${q.title || q.id}`, q.id))
+  sel.value = choice.advance_quest || ''
+  sel.onchange = () => { choice.advance_quest = sel.value; onchange() }
+  label.append(span, sel)
+  return label
+}
+function dqStepSelect(choice, onchange) {
+  const label = document.createElement('label')
+  const span = document.createElement('span'); span.textContent = 'Quest Step'
+  const sel = document.createElement('select')
+  sel.replaceChildren(new Option('(first step)', ''))
+  const q = dqGraph.quests.find(x => x.id === choice.advance_quest)
+  if (q) for (const s of q.steps) sel.append(new Option(`${s.id} — ${s.title || s.id}`, s.id))
+  sel.value = choice.quest_step || ''
+  sel.onchange = () => { choice.quest_step = sel.value; onchange() }
+  label.append(span, sel)
+  return label
+}
+function dqRenderChoices() {
+  const wrap = $('dqChoices')
+  if (!wrap) return
+  const node = dqFindNode(dqSelectedNode)
+  if (!node) { wrap.replaceChildren(); return }
+  const cards = (node.choices || []).map((choice, idx) => {
+    const card = document.createElement('div'); card.className = 'dq-choice-edit'
+    const head = document.createElement('div'); head.className = 'dq-choice-edit-head'
+    const title = document.createElement('span'); title.textContent = `CHOICE ${idx + 1}`
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'mini-btn'; del.textContent = 'Delete'
+    del.onclick = () => { node.choices.splice(idx, 1); dqRenderAll() }
+    head.append(title, del)
+    const refresh = () => { dqRenderBoard(); dqRenderIssues(dqValidateLocal()); dqRenderPlay() }
+    const form = document.createElement('div'); form.className = 'dq-form'
+    form.append(
+      dqField('Choice Text', choice.text, v => { choice.text = v }, true),
+      dqTargetSelect(choice, refresh),
+      dqField('Condition Flag (e.g. gold)', choice.condition_flag, v => { choice.condition_flag = v; refresh() }),
+      dqField('Condition Op (==, !=, >=…)', choice.condition_op || '==', v => { choice.condition_op = v; refresh() }),
+      dqField('Condition Value', choice.condition_value, v => { choice.condition_value = v; refresh() }),
+      dqField('Set Flag', choice.set_flag, v => { choice.set_flag = v; refresh() }),
+      dqField('Set Value', choice.set_value, v => { choice.set_value = v; refresh() }),
+      dqField('Score/Gold Delta (e.g. -50)', choice.add_score ?? 0, v => { choice.add_score = Number(v) || 0; refresh() }),
+      dqField('Score Flag (gold/score)', choice.score_flag, v => { choice.score_flag = v; refresh() }),
+      dqQuestSelect(choice, () => { choice.quest_step = ''; dqRenderAll() }),
+      dqStepSelect(choice, refresh),
+    )
+    card.append(head, form)
+    return card
+  })
+  wrap.replaceChildren(...cards)
+}
+function dqRenderQuests() {
+  const wrap = $('dqQuests')
+  if (!wrap || !dqGraph) return
+  if (!dqGraph.quests.length) {
+    wrap.replaceChildren(Object.assign(document.createElement('div'), { className: 'dq-node-text', textContent: 'No quests yet — click ＋ Add Quest.' }))
+    return
+  }
+  wrap.replaceChildren(...dqGraph.quests.map((q, qi) => {
+    const card = document.createElement('div'); card.className = 'dq-quest-edit'
+    const head = document.createElement('div'); head.className = 'dq-quest-edit-head'
+    const title = document.createElement('span'); title.textContent = `QUEST ${qi + 1}`
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'mini-btn'; del.textContent = 'Delete'
+    del.onclick = () => { dqCollectFromEditor(); dqGraph.quests.splice(qi, 1); dqRenderAll() }
+    head.append(title, del)
+    const form = document.createElement('div'); form.className = 'dq-form'
+    form.append(
+      dqField('Quest ID', q.id, v => { q.id = v; dqRenderChoices() }),
+      dqField('Title', q.title, v => { q.title = v }),
+      dqField('Description', q.description, v => { q.description = v }, true),
+    )
+    card.append(head, form)
+    for (const [si, step] of (q.steps || []).entries()) {
+      const row = document.createElement('div'); row.className = 'dq-step-row'
+      const mk = (labelText, val, fn) => {
+        const lab = document.createElement('label')
+        const sp = document.createElement('span'); sp.textContent = labelText
+        const inp = document.createElement('input'); inp.value = val ?? ''
+        inp.oninput = () => fn(inp.value)
+        lab.append(sp, inp)
+        return lab
+      }
+      row.append(
+        mk('Step ID', step.id, v => { step.id = v; dqRenderChoices() }),
+        mk('Title', step.title, v => { step.title = v }),
+        mk('Objective', step.objective, v => { step.objective = v }),
+        mk('Complete Flag', step.complete_flag, v => { step.complete_flag = v }),
+      )
+      const sDel = document.createElement('button'); sDel.type = 'button'; sDel.className = 'mini-btn'; sDel.textContent = `Delete step ${si + 1}`
+      sDel.onclick = () => { q.steps.splice(si, 1); dqRenderAll() }
+      card.append(row, sDel)
+    }
+    const addStep = document.createElement('button'); addStep.type = 'button'; addStep.className = 'mini-btn'; addStep.textContent = '＋ Add Step'
+    addStep.onclick = () => { q.steps.push({ id: `step_${q.steps.length + 1}`, title: '', objective: '', complete_flag: '' }); dqRenderAll() }
+    card.append(addStep)
+    return card
+  }))
+}
+function dqRenderPlay() {
+  const bubble = $('dqPlayBubble')
+  const choicesWrap = $('dqPlayChoices')
+  const flagsPre = $('dqPlayFlags')
+  if (!bubble || !choicesWrap || !dqGraph) return
+  if ($('dqPlayGold') && !dqPlayFlags.gold) dqPlayFlags.gold = String($('dqPlayGold').value || 0)
+  if ($('dqPlayScore') && !dqPlayFlags.score) dqPlayFlags.score = String($('dqPlayScore').value || 0)
+  const node = dqFindNode(dqPlayNode)
+  const speaker = node && node.speaker ? node.speaker : (dqGraph.npc_name || 'NPC')
+  bubble.textContent = node ? `${speaker}: ${node.text}` : 'Press a choice below to start talking.'
+  if (flagsPre) flagsPre.textContent = 'flags: ' + JSON.stringify(dqPlayFlags, null, 0) + (dqPlayLog.length ? '\n' + dqPlayLog.slice(-6).join('\n') : '')
+  if (!node) { choicesWrap.replaceChildren(); return }
+  choicesWrap.replaceChildren(...(node.choices || []).map((c, idx) => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'dq-play-choice'
+    const available = dqChoiceAvailable(c, dqPlayFlags)
+    const fx = dqChoiceEffects(c)
+    b.textContent = `“${c.text}”${fx ? ' · ' + fx : ''}${available ? '' : ' (hidden)'}`
+    b.disabled = !available
+    b.onclick = () => dqPlayPick(idx)
+    return b
+  }))
+}
+function dqPlayPick(idx) {
+  const node = dqFindNode(dqPlayNode)
+  if (!node) return
+  const choice = (node.choices || [])[idx]
+  if (!choice || !dqChoiceAvailable(choice, dqPlayFlags)) return
+  dqPlayLog.push(`PLAYER: ${choice.text}`)
+  if (choice.set_flag) {
+    dqPlayFlags[choice.set_flag] = choice.set_value || 'true'
+    dqPlayLog.push(`set ${choice.set_flag} = ${choice.set_value || 'true'}`)
+  }
+  const delta = Number(choice.add_score || 0)
+  if (delta !== 0) {
+    const key = choice.score_flag || 'score'
+    const cur = Number(dqPlayFlags[key] || 0) || 0
+    dqPlayFlags[key] = String(cur + delta)
+    dqPlayLog.push(`${key} ${cur} ${delta > 0 ? '+' : ''}${delta}`)
+    if (key === 'gold' && $('dqPlayGold')) $('dqPlayGold').value = dqPlayFlags[key]
+    if (key === 'score' && $('dqPlayScore')) $('dqPlayScore').value = dqPlayFlags[key]
+  }
+  if (choice.advance_quest) {
+    dqPlayLog.push(`quest ${choice.advance_quest} → ${choice.quest_step || ''}`)
+    const q = dqGraph.quests.find(x => x.id === choice.advance_quest)
+    const step = q && (q.steps || []).find(s => s.id === choice.quest_step)
+    if (step && step.complete_flag) {
+      dqPlayFlags[step.complete_flag] = 'true'
+      dqPlayLog.push(`set ${step.complete_flag} = true`)
+    }
+  }
+  if (choice.target && dqFindNode(choice.target)) {
+    dqPlayNode = choice.target
+  } else {
+    dqPlayLog.push('END conversation')
+    dqPlayNode = ''
+  }
+  dqRenderPlay()
+}
+function dqResetPlay() {
+  dqPlayFlags = {}
+  if ($('dqPlayGold')) dqPlayFlags.gold = String($('dqPlayGold').value || 0)
+  if ($('dqPlayScore')) dqPlayFlags.score = String($('dqPlayScore').value || 0)
+  dqPlayLog = []
+  dqPlayNode = dqGraph ? dqGraph.start_node : ''
+  dqRenderPlay()
+}
+function dqRenderAll() {
+  if (!dqGraph) return
+  if ($('dqId')) $('dqId').value = dqGraph.id || ''
+  if ($('dqNpcId')) $('dqNpcId').value = dqGraph.npc_id || ''
+  if ($('dqNpcName')) $('dqNpcName').value = dqGraph.npc_name || ''
+  if (!dqFindNode(dqSelectedNode)) dqSelectedNode = dqGraph.start_node || dqGraph.nodes[0]?.id || ''
+  const node = dqFindNode(dqSelectedNode)
+  if ($('dqEditorTitle')) $('dqEditorTitle').textContent = node ? `Node Editor — ${node.id}` : 'Node Editor'
+  if ($('dqNodeId')) $('dqNodeId').value = node?.id || ''
+  if ($('dqNodeSpeaker')) $('dqNodeSpeaker').value = node?.speaker || ''
+  if ($('dqNodeText')) $('dqNodeText').value = node?.text || ''
+  dqRenderBoard()
+  dqRenderChoices()
+  dqRenderQuests()
+  dqRenderIssues(dqValidateLocal())
+  dqRenderPlay()
+}
+function dqSetGraph(graph, presetName = '') {
+  dqGraph = graph
+  dqGraph.nodes = Array.isArray(graph.nodes) ? graph.nodes : []
+  dqGraph.quests = Array.isArray(graph.quests) ? graph.quests : []
+  for (const n of dqGraph.nodes) {
+    n.choices = Array.isArray(n.choices) ? n.choices : []
+    for (const c of n.choices) {
+      c.condition_op = c.condition_op || '=='
+      c.add_score = Number(c.add_score || 0)
+    }
+  }
+  dqSelectedNode = dqGraph.start_node || dqGraph.nodes[0]?.id || ''
+  if (presetName && $('dqPreset')) $('dqPreset').value = presetName
+  dqLoaded = true
+  dqRefreshNpcSelect()
+  dqRenderAll()
+  dqResetPlay()
+}
+async function loadDialogue(preset = '') {
+  if (!preset && dqLoaded) { dqRefreshNpcSelect(); return }
+  const text = await invoke('dialogue_load', { path: DQ_PATH, preset: preset || null })
+  dqSetGraph(JSON.parse(text), preset)
+  if ($('dqStatus')) $('dqStatus').textContent = preset ? `Loaded preset “${preset}”` : 'Loaded saved dialogue'
+}
+async function saveDialogue() {
+  dqCollectFromEditor()
+  const saved = await invoke('dialogue_save', { path: DQ_PATH, jsonText: JSON.stringify(dqGraph) })
+  dqRenderIssues(dqValidateLocal())
+  if ($('dqStatus')) $('dqStatus').textContent = `Saved ${saved}`
+  toast(`Saved dialogue to ${saved}`, 'ok')
+  await refreshProject()
+}
+async function compileDialogue() {
+  dqCollectFromEditor()
+  const issues = dqValidateLocal()
+  const errors = issues.filter(i => i.level === 'error')
+  if (errors.length) {
+    dqRenderIssues(issues)
+    toast(`Fix ${errors.length} dialogue error(s) before compiling`, 'warn')
+    return null
+  }
+  const res = JSON.parse(await invoke('dialogue_compile_triggers', { jsonText: JSON.stringify(dqGraph), path: DQ_TRIG_PATH }))
+  const trigText = typeof res.triggers === 'string' ? res.triggers : JSON.stringify(res.triggers, null, 2)
+  if ($('trigJson')) $('trigJson').value = trigText
+  triggerGraphText = trigText
+  renderTriggerGraph(trigText)
+  const serverIssues = Array.isArray(res.issues) ? res.issues : []
+  dqRenderIssues(serverIssues.map(t => ({ level: String(t).startsWith('error:') ? 'error' : 'warning', text: String(t) })))
+  if ($('dqStatus')) $('dqStatus').textContent = `Compiled into TriggerGraph preview — click Save .triggers.json above to persist, or Apply to NPC to merge now`
+  toast('Dialogue compiled to triggers', 'ok')
+  return res
+}
+async function applyDialogueToNpc() {
+  dqCollectFromEditor()
+  const npcName = $('dqNpcSelect')?.value || dqGraph.npc_name || ''
+  const res = JSON.parse(await invoke('dialogue_apply_to_npc', {
+    jsonText: JSON.stringify(dqGraph),
+    dialoguePath: DQ_PATH,
+    triggerPath: DQ_TRIG_PATH,
+    npcEntityName: npcName || null,
+  }))
+  if (res.scene_text) syncSceneTab(res.scene_path, res.scene_text)
+  triggerLoaded = false
+  await loadTriggers()
+  await refreshProject()
+  const serverIssues = Array.isArray(res.issues) ? res.issues : []
+  dqRenderIssues(serverIssues.map(t => ({ level: String(t).startsWith('error:') ? 'error' : 'warning', text: String(t) })))
+  if ($('dqStatus')) $('dqStatus').textContent = `${res.message} — ${res.dialogue_path} · ${res.compiled_nodes} trigger nodes merged into ${res.trigger_path}`
+  toast(res.message || 'Dialogue applied to NPC', 'ok')
+}
+function dqPresetForRole(role, behavior) {
+  const text = `${role || ''} ${behavior || ''}`.toLowerCase()
+  if (text.includes('merchant') || text.includes('vendor') || text.includes('trade') || text.includes('shop')) return 'merchant'
+  if (text.includes('guard') || text.includes('soldier') || text.includes('watch')) return 'guard'
+  return 'quest_giver'
+}
+async function createStarterDialogueForNpc(entityName, npcId, role, behavior, dialogueLine) {
+  const preset = dqPresetForRole(role, behavior)
+  const text = await invoke('dialogue_load', { path: DQ_PATH, preset })
+  const graph = JSON.parse(text)
+  graph.npc_name = entityName || graph.npc_name
+  graph.npc_id = npcId || graph.npc_id
+  if (dialogueLine && graph.nodes && graph.nodes[0]) graph.nodes[0].text = dialogueLine
+  const res = JSON.parse(await invoke('dialogue_apply_to_npc', {
+    jsonText: JSON.stringify(graph),
+    dialoguePath: DQ_PATH,
+    triggerPath: DQ_TRIG_PATH,
+    npcEntityName: entityName || null,
+  }))
+  if (res.scene_text) syncSceneTab(res.scene_path, res.scene_text)
+  triggerLoaded = false
+  dqSetGraph(graph, preset)
+  return res
+}
+$('dqLoadPresetBtn')?.addEventListener('click', run(() => loadDialogue($('dqPreset').value)))
+$('dqLoadBtn')?.addEventListener('click', run(async () => { dqLoaded = false; await loadDialogue() }))
+$('dqSaveBtn')?.addEventListener('click', run(saveDialogue))
+$('dqCompileBtn')?.addEventListener('click', run(compileDialogue))
+$('dqApplyBtn')?.addEventListener('click', run(applyDialogueToNpc))
+$('dqPlayResetBtn')?.addEventListener('click', run(async () => { dqCollectFromEditor(); dqResetPlay() }))
+$('dqPlayGold')?.addEventListener('change', run(async () => { dqPlayFlags.gold = String($('dqPlayGold').value || 0); dqRenderPlay() }))
+$('dqPlayScore')?.addEventListener('change', run(async () => { dqPlayFlags.score = String($('dqPlayScore').value || 0); dqRenderPlay() }))
+$('dqNpcSelect')?.addEventListener('change', e => {
+  const name = e.target.value
+  if (!name || !dqGraph) return
+  const hit = dqSceneNpcs().find(n => n.name === name)
+  dqGraph.npc_name = name
+  if (hit && hit.id) dqGraph.npc_id = hit.id
+  if ($('dqNpcName')) $('dqNpcName').value = dqGraph.npc_name
+  if ($('dqNpcId')) $('dqNpcId').value = dqGraph.npc_id || ''
+  dqRenderBoard()
+  dqRenderPlay()
+})
+for (const id of ['dqId', 'dqNpcId', 'dqNpcName', 'dqStartNode']) {
+  $(id)?.addEventListener('change', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderPlay() })
+}
+$('dqNodeId')?.addEventListener('change', () => { dqCollectFromEditor(); dqRenderAll() })
+$('dqNodeSpeaker')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard() })
+$('dqNodeText')?.addEventListener('input', () => { dqCollectFromEditor(); dqRenderBoard(); dqRenderIssues(dqValidateLocal()); dqRenderPlay() })
+$('dqAddNodeBtn')?.addEventListener('click', run(async () => {
+  dqCollectFromEditor()
+  const base = 'node'
+  let n = 1
+  let id = `${base}_${n}`
+  while (dqFindNode(id)) { n += 1; id = `${base}_${n}` }
+  const node = dqBlankNode(id)
+  node.x = 24 + dqGraph.nodes.length * 24
+  node.y = 40 + dqGraph.nodes.length * 36
+  dqGraph.nodes.push(node)
+  if (!dqGraph.start_node) dqGraph.start_node = id
+  dqSelectedNode = id
+  dqRenderAll()
+}))
+$('dqDeleteNodeBtn')?.addEventListener('click', run(async () => {
+  dqCollectFromEditor()
+  if (!dqGraph || !dqSelectedNode) return
+  dqGraph.nodes = dqGraph.nodes.filter(n => n.id !== dqSelectedNode)
+  if (dqGraph.start_node === dqSelectedNode) dqGraph.start_node = dqGraph.nodes[0]?.id || ''
+  dqSelectedNode = dqGraph.start_node
+  dqRenderAll()
+}))
+$('dqAddChoiceBtn')?.addEventListener('click', run(async () => {
+  dqCollectFromEditor()
+  const node = dqFindNode(dqSelectedNode)
+  if (!node) return
+  node.choices.push(dqBlankChoice())
+  dqRenderAll()
+}))
+$('dqAddQuestBtn')?.addEventListener('click', run(async () => {
+  dqCollectFromEditor()
+  const quest = { id: `quest_${dqGraph.quests.length + 1}`, title: 'New Quest', description: '', steps: [{ id: 'step_1', title: 'First step', objective: '', complete_flag: '' }] }
+  dqGraph.quests.push(quest)
+  dqRenderAll()
+}))
 /* NPC Creator (Ctrl+7) & Auto Playtest Agent (Ctrl+8) */
 let npcPresets = []
 let npcSelectedRole = 'guard'
@@ -3283,6 +3829,21 @@ async function createNpcFromPane() {
   await refreshProject()
   await refreshNpcGlbs()
   if (res.trigger_added) triggerLoaded = false
+  let dialogueRes = null
+  if ($('npcAddDialogue')?.checked) {
+    try {
+      dialogueRes = await createStarterDialogueForNpc(
+        res.entity_name,
+        spec.id || res.entity_name,
+        spec.role,
+        spec.behavior,
+        spec.dialogue,
+      )
+      triggerLoaded = false
+    } catch (e) {
+      dialogueRes = { error: String(e) }
+    }
+  }
   const box = $('npcResult')
   if (box) {
     box.hidden = false
@@ -3293,11 +3854,20 @@ async function createNpcFromPane() {
     if (res.glb_path) lines.push(`GLB: ${res.glb_path}`)
     if (res.model_path) lines.push(`Model: ${res.model_path}`)
     if (res.trigger_added) lines.push('Starter on_interact trigger added to logic/main.triggers.json')
+    if (dialogueRes && dialogueRes.dialogue_path) lines.push(`Branching dialogue created: ${dialogueRes.dialogue_path} (${dialogueRes.compiled_nodes} trigger nodes compiled)`)
+    if (dialogueRes && dialogueRes.error) lines.push(`Dialogue link failed: ${dialogueRes.error}`)
     const msg = document.createElement('div')
     msg.style.whiteSpace = 'pre-wrap'
     msg.textContent = lines.join('\n')
     const actionsRow = document.createElement('div')
     actionsRow.className = 'npc-result-actions'
+    if (dialogueRes && dialogueRes.dialogue_path) {
+      actionsRow.append(button('Edit Dialogue & Quests', async () => {
+        switchPane('triggers')
+        dqLoaded = true
+        dqRefreshNpcSelect()
+      }))
+    }
     if (res.model_path) {
       actionsRow.append(button('Open in Studio', async () => {
         await open(res.model_path)

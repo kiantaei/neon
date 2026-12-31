@@ -13,6 +13,7 @@ pub mod buffer;
 pub mod ai_agent;
 pub mod auto_tuner;
 pub mod commands;
+pub mod dialogue;
 pub mod debug;
 pub mod game;
 pub mod glb;

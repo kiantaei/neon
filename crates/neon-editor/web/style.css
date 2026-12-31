@@ -1987,6 +1987,136 @@ dialog::backdrop { background: rgba(3, 6, 14, 0.56); backdrop-filter: blur(8px) 
   border-radius: 8px;
 }
 
+/* Branching Dialogue & Quest Editor (inside Triggers pane) */
+.dq-card { margin-top: 12px }
+.dq-head { margin-bottom: 8px }
+.dq-meta {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.dq-meta label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted) }
+.dq-meta input, .dq-meta select { height: 27px; font: 12px var(--font-mono); width: 100% }
+@media (max-width: 960px) { .dq-meta { grid-template-columns: 1fr 1fr } }
+.dq-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 960px) { .dq-grid { grid-template-columns: 1fr } }
+.dq-board-wrap { display: flex; flex-direction: column }
+.dq-board { display: flex; flex-direction: column; gap: 10px; padding: 6px 2px; max-height: 640px; overflow: auto }
+.dq-node {
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-deep);
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid #38bdf8;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  text-align: left;
+}
+.dq-node.selected { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45) }
+.dq-node-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.dq-node-id { font: 700 11px/1 var(--font-mono); color: var(--fg) }
+.dq-node-speaker { font: 600 10px/1 var(--font-mono); color: var(--subtle) }
+.dq-node-text { font: 12px/1.4 var(--fg-soft) }
+.dq-node-choices { display: flex; flex-direction: column; gap: 4px }
+.dq-choice-pill {
+  font: 11px/1.35 var(--font-mono);
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--glass-chip);
+  color: var(--muted);
+  width: fit-content;
+  max-width: 100%;
+}
+.dq-choice-pill.gated { border-color: rgba(251, 191, 36, 0.55); color: #fbbf24 }
+.dq-choice-pill.end { border-color: rgba(251, 113, 133, 0.5); color: #fb7185 }
+.dq-choice-pill .dq-fx { color: #34d399 }
+.dq-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center }
+.dq-foot-actions { margin-top: 12px }
+.dq-status { font-size: 11.5px; color: var(--muted) }
+.dq-issues { margin-top: 8px; display: flex; flex-direction: column; gap: 4px }
+.dq-issue {
+  font: 11px/1.4 var(--font-mono);
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  color: var(--fg-soft);
+  background: var(--bg-deep);
+}
+.dq-issue.error { border-color: rgba(251, 113, 133, 0.55); color: #fb7185 }
+.dq-issue.warning { border-color: rgba(251, 191, 36, 0.5); color: #fbbf24 }
+.dq-side { display: flex; flex-direction: column; gap: 12px }
+.dq-editor { padding: 10px 12px }
+.dq-form { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 8px }
+.dq-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted) }
+.dq-form label.dq-wide { grid-column: 1 / -1 }
+.dq-form input, .dq-form select, .dq-form textarea { font: 12px var(--font-mono); width: 100% }
+.dq-form input, .dq-form select { height: 26px }
+.dq-form textarea { padding: 6px 8px; border-radius: 8px }
+.dq-choice-edit {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--bg-deep);
+}
+.dq-choice-edit-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px }
+.dq-choice-edit-head span { font: 700 10.5px/1 var(--font-mono); color: var(--subtle) }
+.dq-quest-edit {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--bg-deep);
+}
+.dq-quest-edit-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px }
+.dq-quest-edit-head span { font: 700 10.5px/1 var(--font-mono); color: var(--subtle) }
+.dq-step-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px }
+.dq-step-row label { display: flex; flex-direction: column; gap: 3px; font-size: 10.5px; color: var(--muted) }
+.dq-step-row input { height: 24px; font: 11.5px var(--font-mono); width: 100% }
+.dq-bubble {
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--glass-chip);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--fg);
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+}
+.dq-play-choices { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px }
+.dq-play-choice {
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-deep);
+  color: var(--fg-soft);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dq-play-choice:hover:not(:disabled) { border-color: #38bdf8; color: var(--fg) }
+.dq-play-choice:disabled { opacity: 0.45; cursor: default }
+.dq-flags {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--line);
+  font: 11px/1.45 var(--font-mono);
+  color: var(--fg-soft);
+  white-space: pre-wrap;
+}
+
 .prefab-row {
   display: grid;
   grid-template-columns: 1fr auto auto auto;

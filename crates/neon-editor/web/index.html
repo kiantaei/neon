@@ -496,6 +496,77 @@
                 </div>
               </div>
             </div>
+            <div class="glass-card dq-card">
+              <div class="tool-pane-head dq-head">
+                <div>
+                  <h3>Branching Dialogue &amp; Quest Editor</h3>
+                  <p>Visual conversations for merchants, guards, and quest-givers — choices with item checks (<code>gold &gt;= 50</code>), flag effects, and multi-step quests. Compiles straight into the TriggerGraph above; no hand-written JSON.</p>
+                </div>
+                <div class="tool-pane-actions">
+                  <select id="dqNpcSelect" aria-label="Dialogue NPC"></select>
+                  <select id="dqPreset" aria-label="Dialogue preset">
+                    <option value="quest_giver">Preset: Quest-Giver</option>
+                    <option value="merchant">Preset: Merchant</option>
+                    <option value="guard">Preset: Guard</option>
+                  </select>
+                  <button id="dqLoadPresetBtn" class="mini-btn">Load Preset</button>
+                  <button id="dqLoadBtn" class="mini-btn">Load Saved</button>
+                </div>
+              </div>
+              <div class="dq-meta">
+                <label><span>Graph ID</span><input id="dqId" placeholder="merchant"></label>
+                <label><span>NPC ID</span><input id="dqNpcId" placeholder="merchant"></label>
+                <label><span>NPC Name (trigger target)</span><input id="dqNpcName" placeholder="Merchant Bram"></label>
+                <label><span>Start Node</span><select id="dqStartNode"></select></label>
+              </div>
+              <div class="dq-grid">
+                <div class="dq-board-wrap">
+                  <div class="prof-chart-head">
+                    <span>Conversation Flow</span>
+                    <span id="dqCount" class="count-badge">0 nodes</span>
+                  </div>
+                  <div id="dqBoard" class="dq-board"></div>
+                  <div class="dq-actions">
+                    <button id="dqAddNodeBtn" class="mini-btn">＋ Add Node</button>
+                    <button id="dqDeleteNodeBtn" class="mini-btn">Delete Node</button>
+                    <button id="dqAddQuestBtn" class="mini-btn">＋ Add Quest</button>
+                  </div>
+                  <div id="dqIssues" class="dq-issues"></div>
+                </div>
+                <div class="dq-side">
+                  <div class="glass-card dq-editor">
+                    <div class="prof-chart-head"><span id="dqEditorTitle">Node Editor</span></div>
+                    <div class="dq-form">
+                      <label><span>Node ID</span><input id="dqNodeId"></label>
+                      <label><span>Speaker (blank = NPC)</span><input id="dqNodeSpeaker"></label>
+                      <label class="dq-wide"><span>Dialogue Text</span><textarea id="dqNodeText" rows="3"></textarea></label>
+                    </div>
+                    <div class="prof-chart-head"><span>Choices</span><button id="dqAddChoiceBtn" class="mini-btn">＋ Add Choice</button></div>
+                    <div id="dqChoices"></div>
+                  </div>
+                  <div class="glass-card dq-editor">
+                    <div class="prof-chart-head"><span>Quests</span></div>
+                    <div id="dqQuests"></div>
+                  </div>
+                  <div class="glass-card dq-editor">
+                    <div class="prof-chart-head"><span>▶ Play Conversation</span><button id="dqPlayResetBtn" class="mini-btn">Restart</button></div>
+                    <div id="dqPlayBubble" class="dq-bubble">Press a choice below to start talking.</div>
+                    <div id="dqPlayChoices" class="dq-play-choices"></div>
+                    <div class="dq-form">
+                      <label><span>gold</span><input id="dqPlayGold" type="number" value="120"></label>
+                      <label><span>score</span><input id="dqPlayScore" type="number" value="0"></label>
+                    </div>
+                    <pre id="dqPlayFlags" class="dq-flags">flags: {}</pre>
+                  </div>
+                </div>
+              </div>
+              <div class="dq-actions dq-foot-actions">
+                <button id="dqSaveBtn" class="primary">Save Dialogue</button>
+                <button id="dqCompileBtn" class="ins-chip active">Compile to Triggers</button>
+                <button id="dqApplyBtn" class="ins-chip active">Apply to NPC in Scene</button>
+                <span id="dqStatus" class="dq-status"></span>
+              </div>
+            </div>
           </div>
         </article>
 
@@ -611,6 +682,7 @@
                 <div class="npc-checks">
                   <label class="trig-check"><input type="checkbox" id="npcAddPatrol" checked><span>Auto-add patrol waypoints</span></label>
                   <label class="trig-check"><input type="checkbox" id="npcAddTrigger" checked><span>Create starter <code>on_interact</code> trigger</span></label>
+                  <label class="trig-check"><input type="checkbox" id="npcAddDialogue" checked><span>Create starter branching dialogue + quest (opens in Dialogue &amp; Quest Editor)</span></label>
                 </div>
                 <div id="npcResult" class="npc-result" hidden></div>
               </div>
