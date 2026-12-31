@@ -6,6 +6,7 @@
   <title>NEON IDE</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="app.js"></script>
+  <script defer src="director.js"></script>
 </head>
 <body>
   <header>
@@ -146,6 +147,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
         <span>AI Agent</span>
       </button>
+      <button data-pane="director" title="Director — Cutscenes, Weather, Worldgen, Tracker, Languages &amp; Controls (Ctrl+0)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18M7.5 5v14M16.5 5v14M7.5 9l-1.8 2 1.8 2M16.5 9l1.8 2-1.8 2"/></svg>
+        <span>Director</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -219,6 +224,7 @@
           <button data-pane="triggers">Triggers</button>
           <button data-pane="npcs">NPCs</button>
           <button data-pane="playtest">Playtest</button>
+          <button data-pane="director">Director</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -823,6 +829,275 @@
                 <button id="aiSendBtn" class="primary">Send</button>
               </div>
             </div>
+          </div>
+        </article>
+
+        <article id="director" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Director — Cutscenes · Weather · Worldgen · Tracker · Languages · Controls</h3>
+                <p>Six studio systems in one place. Everything saves to your project (logic/*.json + assets/lang/) and ships with the full-game export.</p>
+              </div>
+              <div class="tool-pane-actions">
+                <span id="dirStatus" class="count-badge">Ready</span>
+              </div>
+            </div>
+
+            <!-- 1. Cinematic cutscene editor -->
+            <section class="glass-card dir-card" id="dirCutsceneCard">
+              <div class="dir-card-head">
+                <h4>🎬 Cinematic Cutscene Editor</h4>
+                <div class="dir-actions">
+                  <select id="dirCsPreset" aria-label="Cutscene preset">
+                    <option value="intro">Preset: Intro</option>
+                    <option value="quest_ending">Preset: Quest Ending</option>
+                  </select>
+                  <button id="dirCsLoadPreset" class="mini-btn">Load Preset</button>
+                  <button id="dirCsSave" class="ins-chip active">Save Cutscene</button>
+                </div>
+              </div>
+              <div class="dir-grid">
+                <label class="npc-field"><span>Cutscene ID</span><input id="dirCsId"></label>
+                <label class="npc-field"><span>Title</span><input id="dirCsTitle"></label>
+                <label class="npc-field"><span>Duration (s, 0 = auto)</span><input id="dirCsDuration" type="number" step="0.5" min="0"></label>
+                <label class="npc-field"><span>Fade in (s)</span><input id="dirCsFadeIn" type="number" step="0.1" min="0"></label>
+                <label class="npc-field"><span>Fade out (s)</span><input id="dirCsFadeOut" type="number" step="0.1" min="0"></label>
+                <label class="npc-field"><span>Skip label</span><input id="dirCsSkipLabel"></label>
+                <label class="npc-field"><span>Skip position</span>
+                  <select id="dirCsSkipPos">
+                    <option value="bottom-right">bottom-right</option>
+                    <option value="bottom-left">bottom-left</option>
+                    <option value="top-right">top-right</option>
+                    <option value="top-left">top-left</option>
+                  </select>
+                </label>
+                <label class="trig-check"><input type="checkbox" id="dirCsSkippable"><span>Skippable</span></label>
+              </div>
+              <div class="dir-timeline" id="dirCsClips"></div>
+              <div class="dir-actions">
+                <select id="dirCsNewKind" aria-label="New clip kind">
+                  <option value="camera">camera move</option>
+                  <option value="letterbox">letterbox bars</option>
+                  <option value="closeup">close-up</option>
+                  <option value="dialogue">dialogue line</option>
+                  <option value="fade">fade</option>
+                  <option value="title">title card</option>
+                </select>
+                <button id="dirCsAddClip" class="mini-btn">＋ Add Clip</button>
+              </div>
+              <div class="dir-preview-wrap">
+                <div class="dir-preview" id="dirCsPreview">
+                  <div class="dir-bar dir-bar-top" id="dirCsBarTop"></div>
+                  <div class="dir-bar dir-bar-bottom" id="dirCsBarBottom"></div>
+                  <div class="dir-fade" id="dirCsFade"></div>
+                  <div class="dir-title-card" id="dirCsTitleCard"></div>
+                  <div class="dir-dialogue" id="dirCsDialogue"></div>
+                  <div class="dir-skip" id="dirCsSkip"></div>
+                </div>
+                <div class="dir-scrub-row">
+                  <button id="dirCsPlay" class="mini-btn">▶ Play</button>
+                  <input id="dirCsTime" type="range" min="0" max="10" step="0.05" value="0">
+                  <span id="dirCsTimeLabel" class="count-badge">0.0s / 10.0s</span>
+                </div>
+                <div id="dirCsReadout" class="dir-readout"></div>
+              </div>
+              <div id="dirCsIssues" class="dir-issues"></div>
+            </section>
+
+            <!-- 2. Dynamic weather & day/night -->
+            <section class="glass-card dir-card" id="dirWeatherCard">
+              <div class="dir-card-head">
+                <h4>🌤️ Dynamic Weather &amp; Day/Night Cycle</h4>
+                <div class="dir-actions">
+                  <span id="dirWPresets" class="dir-chip-row"></span>
+                  <button id="dirWSave" class="ins-chip active">Save Weather</button>
+                </div>
+              </div>
+              <div class="dir-sky" id="dirWSky">
+                <span id="dirWClock">10:00</span>
+                <span id="dirWPerf" class="count-badge">perf 0%</span>
+              </div>
+              <input id="dirWHour" type="range" min="0" max="24" step="0.1" value="10" class="dir-full-range">
+              <div class="dir-grid">
+                <label class="npc-field"><span>Day length (hours)</span><input id="dirWDayLen" type="number" step="1" min="0.1"></label>
+                <label class="npc-field"><span>Start hour</span><input id="dirWStartHour" type="number" step="0.5" min="0" max="24"></label>
+                <label class="npc-field"><span>Cycle speed (0 = frozen)</span><input id="dirWSpeed" type="number" step="0.1" min="0"></label>
+                <label class="npc-field"><span>Sun tilt (°)</span><input id="dirWTilt" type="number" step="1"></label>
+                <label class="npc-field"><span>Fog color override (CSS hex, empty = auto)</span><input id="dirWFogColor" placeholder="#aebfd0"></label>
+                <label class="npc-field"><span>Ambient multiplier</span><input id="dirWAmbient" type="number" step="0.1" min="0"></label>
+              </div>
+              <div class="dir-grid dir-sliders" id="dirWSliders"></div>
+              <div id="dirWReadout" class="dir-readout"></div>
+              <div id="dirWIssues" class="dir-issues"></div>
+            </section>
+
+            <!-- 3. Procedural world generator -->
+            <section class="glass-card dir-card" id="dirWorldgenCard">
+              <div class="dir-card-head">
+                <h4>🗺️ Procedural World Generator</h4>
+                <div class="dir-actions">
+                  <button id="dirWGSave" class="mini-btn">Save Spec</button>
+                  <button id="dirWGApply" class="ins-chip active">Apply to Scene</button>
+                </div>
+              </div>
+              <div class="dir-grid">
+                <label class="npc-field"><span>World kind</span>
+                  <select id="dirWGKind">
+                    <option value="village">Village</option>
+                    <option value="forest">Forest</option>
+                    <option value="dungeon">Dungeon</option>
+                    <option value="city">City block</option>
+                  </select>
+                </label>
+                <label class="npc-field"><span>Seed</span><input id="dirWGSeed" type="number" step="1"></label>
+                <label class="npc-field"><span>World size (m)</span><input id="dirWGSize" type="number" step="5" min="10"></label>
+                <label class="npc-field"><span>Building density</span><input id="dirWGBuildDensity" type="number" step="0.1" min="0" max="2"></label>
+                <label class="npc-field"><span>Prop density</span><input id="dirWGPropDensity" type="number" step="0.1" min="0" max="2"></label>
+                <label class="npc-field"><span>Player spawns</span><input id="dirWGSpawns" type="number" step="1" min="0" max="8"></label>
+                <label class="npc-field"><span>NPC spawns</span><input id="dirWGNpcs" type="number" step="1" min="0" max="8"></label>
+                <label class="npc-field"><span>Path style</span>
+                  <select id="dirWGPath">
+                    <option value="ring">Ring road</option>
+                    <option value="cross">Cross</option>
+                    <option value="grid">Grid</option>
+                  </select>
+                </label>
+                <label class="trig-check"><input type="checkbox" id="dirWGGoal"><span>Quest goal marker</span></label>
+              </div>
+              <div class="dir-grid">
+                <label class="npc-field"><span>Building prefabs (comma separated)</span><input id="dirWGBuildings"></label>
+                <label class="npc-field"><span>Prop prefabs (comma separated)</span><input id="dirWGProps"></label>
+                <label class="npc-field"><span>Tree prefabs (comma separated)</span><input id="dirWGTrees"></label>
+              </div>
+              <div class="dir-actions">
+                <button id="dirWGGenerate" class="primary">🎲 Generate World</button>
+                <span id="dirWGCount" class="count-badge">0 placements</span>
+              </div>
+              <div id="dirWGPlacements" class="dir-placements"></div>
+              <div id="dirWGIssues" class="dir-issues"></div>
+            </section>
+
+            <!-- 4. Quest tracker & minimap -->
+            <section class="glass-card dir-card" id="dirTrackerCard">
+              <div class="dir-card-head">
+                <h4>🧭 Quest Tracker &amp; Minimap Builder</h4>
+                <div class="dir-actions">
+                  <select id="dirTrPreset" aria-label="Tracker preset">
+                    <option value="full">Preset: Full HUD</option>
+                    <option value="minimal">Preset: Minimal (quest list only)</option>
+                  </select>
+                  <button id="dirTrLoadPreset" class="mini-btn">Load Preset</button>
+                  <button id="dirTrSave" class="ins-chip active">Save Tracker</button>
+                </div>
+              </div>
+              <div class="dir-grid">
+                <label class="trig-check"><input type="checkbox" id="dirTrShowQuests"><span>Quest list</span></label>
+                <label class="trig-check"><input type="checkbox" id="dirTrShowCompass"><span>Compass</span></label>
+                <label class="trig-check"><input type="checkbox" id="dirTrShowMinimap"><span>Minimap</span></label>
+                <label class="npc-field"><span>Minimap range (m)</span><input id="dirTrRange" type="number" step="5" min="10"></label>
+                <label class="npc-field"><span>Minimap size (px)</span><input id="dirTrMapSize" type="number" step="8" min="64"></label>
+                <label class="npc-field"><span>Max quests shown</span><input id="dirTrMaxQuests" type="number" step="1" min="1" max="10"></label>
+                <label class="npc-field"><span>Quest list color</span><input id="dirTrColor" type="color"></label>
+                <label class="npc-field"><span>Quest font size (px)</span><input id="dirTrFont" type="number" step="1" min="8" max="32"></label>
+                <label class="npc-field"><span>Compass width (px)</span><input id="dirTrCompassW" type="number" step="10" min="120"></label>
+              </div>
+              <div class="dir-two-col">
+                <div>
+                  <div class="dir-subhead">Quests <button id="dirTrAddQuest" class="mini-btn">＋ Quest</button></div>
+                  <div id="dirTrQuests"></div>
+                  <div class="dir-subhead">Markers <button id="dirTrAddMarker" class="mini-btn">＋ Marker</button></div>
+                  <div id="dirTrMarkers"></div>
+                </div>
+                <div>
+                  <div class="dir-subhead">Live HUD preview</div>
+                  <label class="npc-field"><span>Flags (one per line: name=value)</span>
+                    <textarea id="dirTrFlags" rows="4" placeholder="quest_rat_cellar=active"></textarea>
+                  </label>
+                  <div class="dir-actions">
+                    <button id="dirTrRefreshHud" class="mini-btn">↻ Refresh HUD</button>
+                    <span class="count-badge">player at 0,0</span>
+                  </div>
+                  <div class="dir-hud" id="dirTrHud">
+                    <div class="dir-compass" id="dirTrCompass"></div>
+                    <div class="dir-hud-row">
+                      <div class="dir-minimap" id="dirTrMinimap"></div>
+                      <div class="dir-quest-list" id="dirTrQuestList"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="dirTrIssues" class="dir-issues"></div>
+            </section>
+
+            <!-- 5. Subtitles & languages -->
+            <section class="glass-card dir-card" id="dirLangCard">
+              <div class="dir-card-head">
+                <h4>💬 Subtitles &amp; Language System</h4>
+                <div class="dir-actions">
+                  <button id="dirLangSave" class="ins-chip active">Save Languages</button>
+                </div>
+              </div>
+              <div class="dir-grid">
+                <label class="npc-field"><span>Active language</span><select id="dirLangCurrent"></select></label>
+                <label class="npc-field"><span>Fallback language</span><select id="dirLangFallback"></select></label>
+                <label class="trig-check"><input type="checkbox" id="dirLangSubs"><span>Subtitles enabled</span></label>
+                <label class="npc-field"><span>Font size (px)</span><input id="dirLangFont" type="number" step="1" min="10" max="48"></label>
+                <label class="npc-field"><span>Text color</span><input id="dirLangColor" type="color"></label>
+                <label class="npc-field"><span>Background color</span><input id="dirLangBg" type="color"></label>
+                <label class="npc-field"><span>Background alpha</span><input id="dirLangAlpha" type="number" step="0.05" min="0" max="1"></label>
+                <label class="npc-field"><span>Position</span>
+                  <select id="dirLangPos">
+                    <option value="bottom">bottom</option>
+                    <option value="top">top</option>
+                    <option value="center">center</option>
+                  </select>
+                </label>
+                <label class="trig-check"><input type="checkbox" id="dirLangBold"><span>Bold</span></label>
+              </div>
+              <div class="dir-subhead">Language packs
+                <input id="dirLangNewCode" placeholder="code e.g. de" size="10">
+                <button id="dirLangAddPack" class="mini-btn">＋ Add Pack</button>
+              </div>
+              <div id="dirLangPacks"></div>
+              <div class="dir-subhead">Subtitle preview</div>
+              <div class="dir-subtitle-preview" id="dirLangPreview">Every legend starts with a single step.</div>
+              <div id="dirLangIssues" class="dir-issues"></div>
+            </section>
+
+            <!-- 6. Gamepad & touch controls -->
+            <section class="glass-card dir-card" id="dirInputCard">
+              <div class="dir-card-head">
+                <h4>🎮 Gamepad &amp; Touch Control Editor</h4>
+                <div class="dir-actions">
+                  <button id="dirInSave" class="ins-chip active">Save Controls</button>
+                </div>
+              </div>
+              <div class="dir-grid">
+                <label class="trig-check"><input type="checkbox" id="dirInTouchOn"><span>On-screen touch controls</span></label>
+                <label class="trig-check"><input type="checkbox" id="dirInPadPrompts"><span>Gamepad button prompts</span></label>
+                <label class="npc-field"><span>Joystick radius (px)</span><input id="dirInJoyR" type="number" step="4" min="24" max="160"></label>
+                <label class="npc-field"><span>Touch button size (px)</span><input id="dirInBtnSize" type="number" step="4" min="28" max="120"></label>
+                <label class="npc-field"><span>Touch opacity</span><input id="dirInOpacity" type="number" step="0.05" min="0.1" max="1"></label>
+              </div>
+              <div class="dir-subhead">Action bindings <button id="dirInAdd" class="mini-btn">＋ Action</button></div>
+              <div id="dirInBindings" class="dir-bindings"></div>
+              <div class="dir-two-col">
+                <div>
+                  <div class="dir-subhead">Live test pad — press a key, tap a touch button, or use the stick</div>
+                  <div class="dir-testpad" id="dirInTestpad" tabindex="0">
+                    <div class="dir-stick" id="dirInStick"><div class="dir-stick-knob" id="dirInStickKnob"></div></div>
+                    <div class="dir-touch-layer" id="dirInTouchLayer"></div>
+                  </div>
+                  <div id="dirInLast" class="dir-readout">No input yet — click the test pad and press a key.</div>
+                </div>
+                <div>
+                  <div class="dir-subhead">Touch layout preview</div>
+                  <div class="dir-touch-preview" id="dirInPreview"></div>
+                </div>
+              </div>
+              <div id="dirInIssues" class="dir-issues"></div>
+            </section>
           </div>
         </article>
       </div>

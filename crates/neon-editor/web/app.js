@@ -1224,6 +1224,7 @@ function switchPane(id) {
   if (id === 'npcs') run(initNpcPane)()
   if (id === 'playtest') run(runPlaytest)()
   if (id === 'ai') initAiPane()
+  if (id === 'director') run(initDirectorPane)()
   inspector()
   renderF3()
 }
@@ -2610,6 +2611,7 @@ const commandCatalog = [
   ['Pane: Auto Playtest & Bug-Hunter', 'Ctrl+8', () => switchPane('playtest')],
   ['Run Auto Playtest', '', () => { switchPane('playtest'); return runPlaytest() }],
   ['Pane: AI Game Coding Agent (OpenAI-Compatible)', 'Ctrl+9', () => switchPane('ai')],
+  ['Pane: Director — Cutscenes, Weather, Worldgen, Tracker, Languages & Controls', 'Ctrl+0', () => switchPane('director')],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],
@@ -2771,6 +2773,7 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '7') { e.preventDefault(); switchPane('npcs') }
   else if (mod && k === '8') { e.preventDefault(); switchPane('playtest') }
   else if (mod && k === '9') { e.preventDefault(); switchPane('ai') }
+  else if (mod && k === '0') { e.preventDefault(); switchPane('director') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }

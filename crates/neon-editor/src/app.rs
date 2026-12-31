@@ -3,15 +3,21 @@ use crate::game_code;
 use neon_core::{
     ai_agent,
     auto_tuner,
+    cutscene::Cutscene,
     dialogue::DialogueGraph,
     highlight::{Highlighter, Language},
+    inputmap::InputMap,
+    language::LanguageSystem,
     mesh::{self, PrimitiveKind},
     npc::{self, NpcAppearance, NpcSpec},
     playtest,
     process::Job,
     render::{self, AtmospherePreset, Instance, Material, PointLight, QualityPreset, RenderCache, SurfacePattern},
     tools::{self, HotReloadTracker, TriggerGraph},
+    tracker::TrackerConfig,
     viewport::{self, Camera, Vec3},
+    weather::Weather,
+    worldgen::WorldGenSpec,
     Json, McpServer, Project, Scene, Theme, Transform,
 };
 use std::{
@@ -3516,8 +3522,297 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             dialogue_list_sounds,
             dialogue_save,
             dialogue_compile_triggers,
-            dialogue_apply_to_npc
+            dialogue_apply_to_npc,
+            cutscene_load,
+            cutscene_save,
+            cutscene_sample,
+            weather_load,
+            weather_save,
+            weather_sample,
+            weather_presets,
+            worldgen_load,
+            worldgen_save,
+            worldgen_generate,
+            worldgen_apply_scene,
+            tracker_load,
+            tracker_save,
+            tracker_hud,
+            language_load,
+            language_save,
+            language_set,
+            language_subtitle,
+            input_load,
+            input_save,
+            input_resolve
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
+}
+// ---------------------------------------------------------------------------
+// Director pane: cutscenes, weather/day-night, procedural worldgen,
+// quest tracker/minimap, subtitles/languages, gamepad/touch controls.
+// ---------------------------------------------------------------------------
+
+fn director_save(state: &Editor, path: &str, pretty: &str, label: &str) -> Result<String, String> {
+    let clean = clean_relative_path(path)?;
+    let ws = state.lock().unwrap();
+    let dest = ws.project.root().join(&clean);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let canonical_parent = dest
+        .parent()
+        .ok_or_else(|| format!("Invalid {label} path"))?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !canonical_parent.starts_with(ws.project.root()) {
+        return Err(format!("{label} path escapes project folder"));
+    }
+    fs::write(&dest, pretty).map_err(|e| e.to_string())?;
+    Ok(clean.to_string_lossy().replace('\\', "/"))
+}
+
+fn director_load_file(state: &Editor, rel: &str) -> Option<String> {
+    let ws = state.lock().unwrap();
+    let file = ws.path(rel).ok()?;
+    fs::read_to_string(file).ok()
+}
+
+#[tauri::command]
+fn cutscene_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(Cutscene::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/cutscene.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let cs = Cutscene::from_json(&parsed)?;
+        return Ok(cs.to_json().to_pretty_string());
+    }
+    Ok(Cutscene::preset("intro").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn cutscene_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cs = Cutscene::from_json(&parsed)?;
+    let pretty = format!("{}\n", cs.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Cutscene")
+}
+
+#[tauri::command]
+fn cutscene_sample(json_text: String, time: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cs = Cutscene::from_json(&parsed)?;
+    Ok(cs.sample_json(time as f32).to_compact_string())
+}
+
+#[tauri::command]
+fn weather_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(Weather::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/weather.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let w = Weather::from_json(&parsed)?;
+        return Ok(w.to_json().to_pretty_string());
+    }
+    Ok(Weather::preset("clear_day").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn weather_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let w = Weather::from_json(&parsed)?;
+    let pretty = format!("{}\n", w.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Weather")
+}
+
+#[tauri::command]
+fn weather_sample(json_text: String, hour: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let w = Weather::from_json(&parsed)?;
+    Ok(w.sample_json(hour as f32).to_compact_string())
+}
+
+#[tauri::command]
+fn weather_presets() -> String {
+    Json::obj([(
+        "presets",
+        Json::Array(Weather::preset_names().into_iter().map(Json::from).collect()),
+    )])
+    .to_compact_string()
+}
+
+#[tauri::command]
+fn worldgen_load(state: Editor, path: Option<String>, kind: Option<String>) -> Result<String, String> {
+    if let Some(k) = kind.filter(|s| !s.is_empty()) {
+        return Ok(WorldGenSpec::preset(&k).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/worldgen.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let w = WorldGenSpec::from_json(&parsed)?;
+        return Ok(w.to_json().to_pretty_string());
+    }
+    Ok(WorldGenSpec::preset("village").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn worldgen_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let w = WorldGenSpec::from_json(&parsed)?;
+    let pretty = format!("{}\n", w.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Worldgen")
+}
+
+#[tauri::command]
+fn worldgen_generate(json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let mut w = WorldGenSpec::from_json(&parsed)?;
+    let issues = w.validate();
+    w.generate();
+    Ok(Json::obj([
+        ("spec", w.to_json()),
+        ("issues", Json::Array(issues.into_iter().map(Json::from).collect())),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn worldgen_apply_scene(state: Editor, json_text: String, scene_path: Option<String>) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let w = WorldGenSpec::from_json(&parsed)?;
+    let issues = w.validate();
+    if w.has_errors() {
+        return Err(format!("Worldgen spec has errors: {}", issues.join("; ")));
+    }
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let rel = match scene_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => clean_relative_path(&p)?.to_string_lossy().replace('\\', "/"),
+        None => resolve_scene_rel(&root),
+    };
+    let dest = root.join(&rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scene = w.to_scene();
+    scene.save_atomic(&dest).map_err(|e| e.to_string())?;
+    let entities = scene.entities.len();
+    let scene_text = scene.to_pretty_string();
+    ws.scene = Some(scene);
+    ws.scene_cache = None;
+    ws.preview_cache = None;
+    Ok(Json::obj([
+        ("scene_path", rel.into()),
+        ("scene_text", scene_text.into()),
+        ("entities", (entities as f64).into()),
+        ("issues", Json::Array(issues.into_iter().map(Json::from).collect())),
+        ("message", "Generated world applied to scene".into()),
+    ])
+    .to_compact_string())
+}
+
+#[tauri::command]
+fn tracker_load(state: Editor, path: Option<String>, preset: Option<String>) -> Result<String, String> {
+    if let Some(name) = preset.filter(|s| !s.is_empty()) {
+        return Ok(TrackerConfig::preset(&name).to_json().to_pretty_string());
+    }
+    let rel = path.unwrap_or_else(|| "logic/tracker.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let t = TrackerConfig::from_json(&parsed)?;
+        return Ok(t.to_json().to_pretty_string());
+    }
+    Ok(TrackerConfig::preset("full").to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn tracker_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let t = TrackerConfig::from_json(&parsed)?;
+    let pretty = format!("{}\n", t.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Tracker")
+}
+
+#[tauri::command]
+fn tracker_hud(json_text: String, flags_json: String, player_x: f64, player_z: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let t = TrackerConfig::from_json(&parsed)?;
+    let mut flags: HashMap<String, String> = HashMap::new();
+    if !flags_json.trim().is_empty() {
+        if let Ok(Json::Object(entries)) = Json::parse(&flags_json) {
+            for (k, v) in entries {
+                flags.insert(k, v.to_display_string());
+            }
+        }
+    }
+    Ok(t.hud_state(&flags, [player_x as f32, 0.0, player_z as f32]).to_compact_string())
+}
+
+#[tauri::command]
+fn language_load(state: Editor, path: Option<String>) -> Result<String, String> {
+    let rel = path.unwrap_or_else(|| "assets/lang/language.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let sys = LanguageSystem::from_json(&parsed)?;
+        return Ok(sys.to_json().to_pretty_string());
+    }
+    Ok(LanguageSystem::preset().to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn language_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let sys = LanguageSystem::from_json(&parsed)?;
+    let pretty = format!("{}\n", sys.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Language")
+}
+
+#[tauri::command]
+fn language_set(json_text: String, code: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let mut sys = LanguageSystem::from_json(&parsed)?;
+    let ok = sys.set_language(&code);
+    Ok(Json::obj([("ok", ok.into()), ("system", sys.to_json())]).to_compact_string())
+}
+
+#[tauri::command]
+fn language_subtitle(json_text: String, key: String, fallback_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let sys = LanguageSystem::from_json(&parsed)?;
+    Ok(Json::obj([("subtitle", sys.subtitle_for(&key, &fallback_text).unwrap_or(Json::Null))]).to_compact_string())
+}
+
+#[tauri::command]
+fn input_load(state: Editor, path: Option<String>) -> Result<String, String> {
+    let rel = path.unwrap_or_else(|| "logic/controls.json".into());
+    if let Some(text) = director_load_file(&state, &rel) {
+        let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+        let m = InputMap::from_json(&parsed)?;
+        return Ok(m.to_json().to_pretty_string());
+    }
+    Ok(InputMap::preset().to_json().to_pretty_string())
+}
+
+#[tauri::command]
+fn input_save(state: Editor, path: String, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let m = InputMap::from_json(&parsed)?;
+    let pretty = format!("{}\n", m.to_json().to_pretty_string());
+    director_save(&state, &path, &pretty, "Controls")
+}
+
+#[tauri::command]
+fn input_resolve(json_text: String, device: String, control: String, axis_value: f64) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let m = InputMap::from_json(&parsed)?;
+    let action = m.resolve(&device, &control, axis_value as f32);
+    Ok(Json::obj([
+        ("action", action.map(Json::from).unwrap_or(Json::Null)),
+        ("touch_controls", Json::Array(m.touch_controls())),
+    ])
+    .to_compact_string())
 }

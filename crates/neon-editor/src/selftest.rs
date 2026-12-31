@@ -11,12 +11,18 @@ use std::time::Duration;
 
 use neon_core::buffer::{Cursor, TextBuffer};
 use neon_core::commands;
+use neon_core::cutscene::Cutscene;
 use neon_core::highlight::{Highlighter, Language, TokenKind};
+use neon_core::inputmap::InputMap;
 use neon_core::json::Json;
+use neon_core::language::LanguageSystem;
 use neon_core::mcp::McpServer;
 use neon_core::project::Project;
 use neon_core::scene::{Scene, Transform};
+use neon_core::tracker::TrackerConfig;
 use neon_core::viewport::{self, Camera, Vec3};
+use neon_core::weather::Weather;
+use neon_core::worldgen::WorldGenSpec;
 use neon_core::zip::ZipWriter;
 use neon_core::{human_bytes, VERSION};
 
@@ -182,6 +188,82 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         "command palette",
         !matches.is_empty() && commands::find("project.build").is_some(),
         format!("{} commands, {} match 'build'", commands::COMMANDS.len(), matches.len()),
+    ));
+
+    // Director systems -------------------------------------------------------
+    let cs_ok = {
+        let cs = Cutscene::preset("intro");
+        let parsed = Cutscene::from_json(&cs.to_json()).unwrap_or_default();
+        !cs.has_errors()
+            && parsed.clips.len() == cs.clips.len()
+            && cs.sample(5.0).dialogue_sound == "assets/sounds/intro_line.wav"
+    };
+    checks.push(Check::new(
+        "cutscene timeline",
+        cs_ok,
+        "intro preset samples camera, letterbox and dialogue".to_string(),
+    ));
+    let w_ok = {
+        let w = Weather::preset("sunset_rain");
+        let parsed = Weather::from_json(&w.to_json()).unwrap_or_default();
+        !w.has_errors()
+            && parsed.id == "sunset_rain"
+            && Weather::default().sample(12.0).sun_intensity > 0.5
+            && Weather::default().sample(0.0).is_night
+    };
+    checks.push(Check::new(
+        "weather day/night",
+        w_ok,
+        "sunset_rain preset, noon sun and midnight moon".to_string(),
+    ));
+    let wg_ok = {
+        let mut a = WorldGenSpec::preset("village");
+        a.generate();
+        let mut b = WorldGenSpec::preset("village");
+        b.generate();
+        let same = a.placements.len() == b.placements.len()
+            && a.placements.iter().zip(b.placements.iter()).all(|(x, y)| x.id == y.id);
+        same && !a.to_scene().entities.is_empty()
+    };
+    checks.push(Check::new(
+        "procedural worldgen",
+        wg_ok,
+        "seed 1337 village layout is deterministic and builds a scene".to_string(),
+    ));
+    let tr_ok = {
+        let t = TrackerConfig::preset("full");
+        let mut flags = std::collections::HashMap::new();
+        flags.insert("quest_rat_cellar".to_string(), "active".to_string());
+        let hud = t.hud_state(&flags, [0.0, 0.0, 0.0]);
+        hud.get("active_quests").and_then(Json::as_array).map(|a| a.len()) == Some(1)
+    };
+    checks.push(Check::new(
+        "quest tracker HUD",
+        tr_ok,
+        "rat cellar quest activates from its flag".to_string(),
+    ));
+    let lang_ok = {
+        let mut sys = LanguageSystem::preset();
+        sys.set_language("fa")
+            && sys.text("intro.line1").contains("افسانه")
+            && sys.subtitle_for("intro.line1", "").is_some()
+    };
+    checks.push(Check::new(
+        "subtitles & languages",
+        lang_ok,
+        "English/Persian packs switch and subtitle with RTL style".to_string(),
+    ));
+    let input_ok = {
+        let m = InputMap::preset();
+        m.resolve("keyboard", "w", 0.0).as_deref() == Some("move")
+            && m.resolve("gamepad", "south", 0.0).as_deref() == Some("jump")
+            && m.resolve("touch", "btn_interact", 0.0).as_deref() == Some("interact")
+            && !m.touch_controls().is_empty()
+    };
+    checks.push(Check::new(
+        "gamepad & touch controls",
+        input_ok,
+        "keyboard, gamepad and touch all resolve to actions".to_string(),
     ));
 
     // Packager -------------------------------------------------------------
