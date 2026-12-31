@@ -2545,7 +2545,8 @@ const actions = {
         return
       }
       const incl = Array.isArray(result.systems_included) ? ` Systems: ${result.systems_included.join(', ')}.` : ''
-      const summary = `Exported FULL game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds) → ${result.folder}.${incl}`
+      const media = result.media_copied ? `, +${result.media_copied} media files (MP4 videos, MP3/WAV sounds & speech)` : ''
+      const summary = `Exported FULL native game ${result.exe} (+${result.dlls_copied} DLLs, +${result.files_copied ?? result.assets_copied} game files: scenes, logic, dialogue, assets, sounds${media}) → ${result.folder}.${incl}`
       appendLog([summary])
       status(summary)
       toast('Export complete', 'ok')

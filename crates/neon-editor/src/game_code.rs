@@ -533,6 +533,45 @@ const EXPORT_EXCLUDED_DIRS: &[&str] = &[
     "build", "out", "Binaries", "Intermediate", "Saved", "DerivedDataCache",
 ];
 
+/// Web files never belong in a native Neon game export: the exported game is a
+/// real `.exe` with DLLs and game files, not a web page. HTML/CSS/JS sources
+/// (the IDE's own web UI, prototypes, etc.) are skipped wherever they sit in
+/// the project tree.
+const EXPORT_EXCLUDED_EXTENSIONS: &[&str] = &["html", "htm", "js", "mjs", "css"];
+
+/// Media extensions that always ship with the exported game (cutscene videos,
+/// music, voice/speech lines and sound effects).
+const EXPORT_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v",
+    "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "aiff", "aif",
+];
+
+fn has_export_extension(rel: &str, extensions: &[&str]) -> bool {
+    let ext = rel.rsplit('.').next().unwrap_or("");
+    // A dot in the first path segment (e.g. "assets.v2/file") is not an extension.
+    if !rel.contains('.') || ext.contains('/') {
+        return false;
+    }
+    extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn is_web_file(rel: &str) -> bool {
+    has_export_extension(rel, EXPORT_EXCLUDED_EXTENSIONS)
+}
+
+fn is_media_file(rel: &str) -> bool {
+    has_export_extension(rel, EXPORT_MEDIA_EXTENSIONS)
+}
+
+/// Media folders at the project root (in addition to `assets/`, which the
+/// scenes/assets systems already own). Files here ship with the Media system.
+const EXPORT_MEDIA_DIRS: &[&str] = &["media", "videos", "audio", "sounds", "cutscenes"];
+
+fn in_media_dir(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    EXPORT_MEDIA_DIRS.contains(&first)
+}
+
 /// Copies the FULL game content tree (scenes, logic/triggers/dialogue, assets,
 /// sounds, data files, ...) from the project root into `dest_dir`, preserving
 /// relative paths. Skips build/cache directories, the export folder itself when
@@ -541,12 +580,13 @@ const EXPORT_EXCLUDED_DIRS: &[&str] = &[
 /// checkbox id to the project-relative files that make the system work in the
 /// exported game. `None` (or an empty list) means "export everything".
 pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
-    ("scenes", "Scenes & levels", &["assets"]),
+    ("scenes", "Scenes & levels (assets/*.scene.json)", &["assets"]),
     ("logic", "Trigger graph & quests (logic/)", &["logic"]),
     ("director", "Director: cutscenes, weather, worldgen, tracker, languages, controls", &["assets/lang"]),
     ("gameplay", "Game Systems: combat, inventory, music, destructibles, progression", &["logic/combat.json", "logic/inventory.json", "logic/music.json", "logic/destructibles.json", "logic/progression.json"]),
     ("dialogue", "Dialogue & NPC conversations", &["logic/dialogue"]),
-    ("assets", "Models, textures & sounds (assets/)", &["assets"]),
+    ("assets", "Models & textures (assets/)", &["assets"]),
+    ("media", "Media: MP4 cutscene videos, MP3/WAV music, sounds & speech", &["assets", "media", "videos", "audio", "sounds", "cutscenes"]),
     ("saves", "Save slots data (saves/)", &["saves"]),
 ];
 
@@ -554,6 +594,19 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
 /// the user included in this export. Files owned by no listed system always
 /// pass; files owned by an excluded system are skipped.
 fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
+    // Native game export only: web files never ship, whatever is ticked.
+    if is_web_file(rel) {
+        return false;
+    }
+    // Media files (MP4 videos, MP3/WAV/OGG sounds & speech) ship with the
+    // Media system — plus the scenes/assets systems that own `assets/`.
+    if is_media_file(rel) || in_media_dir(rel) {
+        return match include {
+            None => true,
+            Some(list) if list.is_empty() => true,
+            Some(list) => list.iter().any(|x| x == "media" || x == "assets" || x == "scenes"),
+        };
+    }
     let Some(include) = include else { return true };
     if include.is_empty() { return true; }
     for (id, _label, paths) in EXPORT_SYSTEMS {
@@ -590,15 +643,21 @@ fn copy_full_project_content(project: &Project, dest_dir: &Path) -> usize {
     copy_full_project_content_filtered(project, dest_dir, None)
 }
 
-fn copy_full_project_content_filtered(project: &Project, dest_dir: &Path, include: Option<&[String]>) -> usize {
+/// (total files copied, media files copied) for the export report.
+fn copy_full_project_content_counted(project: &Project, dest_dir: &Path, include: Option<&[String]>) -> (usize, usize) {
     let dest_abs = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     let mut copied = 0usize;
+    let mut media_copied = 0usize;
     for entry in project.tree() {
         if entry.is_dir {
             continue;
         }
         let rel = entry.relative.replace('\\', "/");
         if rel.split('/').any(|part| EXPORT_EXCLUDED_DIRS.contains(&part)) {
+            continue;
+        }
+        // Native game export only — never ship web/HTML/JS/CSS files.
+        if is_web_file(&rel) {
             continue;
         }
         if !export_allows(&rel, include) {
@@ -615,7 +674,7 @@ fn copy_full_project_content_filtered(project: &Project, dest_dir: &Path, includ
         }
         let target = dest_dir.join(&rel);
         if target.is_file() {
-            continue; // already placed (exe/DLL/data files) - keep existing behavior
+            continue; // already placed (exe/DLLs/data files) - keep existing behavior
         }
         if let Some(parent) = target.parent() {
             if fs::create_dir_all(parent).is_err() {
@@ -624,9 +683,16 @@ fn copy_full_project_content_filtered(project: &Project, dest_dir: &Path, includ
         }
         if fs::copy(&entry.path, &target).is_ok() {
             copied += 1;
+            if is_media_file(&rel) || in_media_dir(&rel) {
+                media_copied += 1;
+            }
         }
     }
-    copied
+    (copied, media_copied)
+}
+
+fn copy_full_project_content_filtered(project: &Project, dest_dir: &Path, include: Option<&[String]>) -> usize {
+    copy_full_project_content_counted(project, dest_dir, include).0
 }
 
 fn neon_render_lib_name() -> String {
@@ -798,9 +864,12 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
     // triggers + dialogue, assets, sounds, data files) so the exported game is
     // complete - not just the exe and a couple of JSON files. Files already
     // placed above (exe, DLLs, game/level data) are kept, not overwritten.
-    let content_copied = copy_full_project_content_filtered(project, dest_dir, include);
+    // Native game export: `.exe` + DLLs + game files (scenes, logic, media —
+    // MP4 cutscene videos, MP3/WAV music, sounds & speech). Web/HTML files are
+    // never shipped.
+    let (content_copied, media_copied) = copy_full_project_content_counted(project, dest_dir, include);
     let assets_copied = content_copied;
-    log.push_str(&format!("\nExported full game content: {content_copied} files\n"));
+    log.push_str(&format!("\nExported full game content: {content_copied} files ({media_copied} media: videos/sounds/speech)\n"));
 
     Ok(Json::obj([
         ("ok", Json::Bool(true)),
@@ -810,6 +879,7 @@ pub fn export_standalone_filtered(project: &Project, dest_dir: &Path, include: O
         ("dlls", Json::Array(dll_names.into_iter().map(Json::from).collect())),
         ("assets_copied", Json::number(assets_copied as f64)),
         ("files_copied", Json::number(content_copied as f64)),
+        ("media_copied", Json::number(media_copied as f64)),
         ("full_export", Json::Bool(true)),
         ("systems_included", Json::Array(match include {
             Some(list) if !list.is_empty() => list.iter().map(|s| s.as_str().into()).collect(),
@@ -826,7 +896,7 @@ mod tests {
     #[test]
     fn export_filter_honors_system_choices() {
         let all = vec!["scenes".to_string(), "logic".to_string(), "director".to_string(),
-                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "saves".to_string()];
+                       "gameplay".to_string(), "dialogue".to_string(), "assets".to_string(), "media".to_string(), "saves".to_string()];
         // Everything included: gameplay + scenes ship.
         assert!(export_allows("logic/combat.json", Some(&all)));
         assert!(export_allows("assets/level.scene.json", Some(&all)));
@@ -835,21 +905,38 @@ mod tests {
         assert!(!export_allows("logic/combat.json", Some(&no_gameplay)));
         assert!(!export_allows("logic/progression.json", Some(&no_gameplay)));
         assert!(export_allows("logic/main.triggers.json", Some(&no_gameplay)));
-        // Excluding scenes+assets drops the whole assets tree.
-        let no_assets: Vec<String> = all.iter().filter(|s| *s != "scenes" && *s != "assets").cloned().collect();
+        // Excluding scenes+assets+media drops the whole assets tree and media.
+        let no_assets: Vec<String> = all.iter().filter(|s| *s != "scenes" && *s != "assets" && *s != "media").cloned().collect();
         assert!(!export_allows("assets/level.scene.json", Some(&no_assets)));
         assert!(!export_allows("assets/sounds/coin.wav", Some(&no_assets)));
+        assert!(!export_allows("media/intro.mp4", Some(&no_assets)));
+        assert!(!export_allows("assets/sounds/hello.mp3", Some(&no_assets)));
+        // Media ships with the Media system (or scenes/assets for assets/).
+        let only_media = vec!["media".to_string()];
+        assert!(export_allows("media/intro.mp4", Some(&only_media)));
+        assert!(export_allows("assets/sounds/hello.mp3", Some(&only_media)));
+        assert!(export_allows("cutscenes/final.webm", Some(&only_media)));
+        // A scene JSON is not media: with only Media ticked it stays behind
+        // (assets/ is owned by the excluded scenes/assets systems).
+        assert!(!export_allows("assets/level.scene.json", Some(&only_media)));
+        // Web files NEVER ship in a native exe export, whatever is ticked.
+        assert!(!export_allows("index.html", Some(&all)));
+        assert!(!export_allows("web/app.js", Some(&all)));
+        assert!(!export_allows("web/style.css", None));
+        assert!(!export_allows("page.HTM", Some(&all)));
         // Excluding director drops only the language packs.
         let no_director: Vec<String> = all.iter().filter(|s| *s != "director").cloned().collect();
         assert!(!export_allows("assets/lang/language.json", Some(&no_director)));
         // None / empty = export everything.
         assert!(export_allows("logic/combat.json", None));
         assert!(export_allows("logic/combat.json", Some(&[])));
+        assert!(export_allows("media/intro.mp4", None));
+        assert!(export_allows("assets/sounds/hello.mp3", Some(&[])));
         // Unowned files always pass.
         assert!(export_allows("README.md", Some(&no_gameplay)));
-        // The catalog JSON the chooser renders has all seven systems.
+        // The catalog JSON the chooser renders has all eight systems.
         let catalog = export_systems_json();
-        assert_eq!(catalog.as_array().map(|a| a.len()), Some(7));
+        assert_eq!(catalog.as_array().map(|a| a.len()), Some(8));
     }
 
     #[test]
@@ -920,6 +1007,13 @@ mod tests {
         fs::write(root.join("logic/dialogue/main.dialogue.json"), r#"{"format":"neon.dialogue.v1","id":"main","nodes":[]}"#).unwrap();
         fs::write(root.join("assets/level.scene.json"), r#"{"entities":[]}"#).unwrap();
         fs::write(root.join("assets/sounds/coin.wav"), b"RIFF").unwrap();
+        // Media fixtures: an MP4 cutscene video + MP3 speech line must ship,
+        // and web files must NOT (native exe export, not an HTML page).
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("media/intro.mp4"), b"fake-mp4").unwrap();
+        fs::write(root.join("assets/sounds/hello.mp3"), b"fake-mp3").unwrap();
+        fs::write(root.join("index.html"), "<html>web</html>").unwrap();
+        fs::write(root.join("app.js"), "web").unwrap();
 
         let report = export_standalone(&project, &dist).unwrap();
         assert_eq!(report.get("ok").and_then(Json::as_bool), Some(true), "{}", report.to_pretty_string());
@@ -939,6 +1033,13 @@ mod tests {
         assert!(dist.join("logic/dialogue/main.dialogue.json").is_file(), "dialogue must be exported");
         assert!(dist.join("assets/level.scene.json").is_file(), "scenes must be exported");
         assert!(dist.join("assets/sounds/coin.wav").is_file(), "sounds must be exported");
+        // Native exe + DLLs + media files — and NO web/HTML files.
+        assert!(dist.join("media/intro.mp4").is_file(), "MP4 cutscene videos must be exported");
+        assert!(dist.join("assets/sounds/hello.mp3").is_file(), "MP3 speech/sounds must be exported");
+        assert!(!dist.join("index.html").exists(), "HTML files must not be exported");
+        assert!(!dist.join("app.js").exists(), "JS web files must not be exported");
+        let media_copied = report.get("media_copied").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!(media_copied >= 3.0, "media count should cover wav+mp4+mp3, got {media_copied}");
         assert_eq!(report.get("full_export").and_then(Json::as_bool), Some(true));
         let files_copied = report.get("files_copied").and_then(Json::as_f64).unwrap_or(0.0);
         assert!(files_copied >= 6.0, "full export should copy many files, got {files_copied}");
