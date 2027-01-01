@@ -688,6 +688,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("shaders", "Visual Shader Graphs (logic/shaders/)", &["logic/shaders"]),
     ("streaming", "Open-world streaming chunks (assets/world/)", &["assets/world"]),
     ("debug", "Visual Debugger breakpoints & watches (logic/debug.json)", &["logic/debug.json"]),
+    ("pets", "Pets & Companions: loyalty, commands, sounds & emotions (logic/pets.json)", &["logic/pets.json"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -727,6 +728,13 @@ fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
     // included, and including only "debug" still ships it.
     if rel == "logic/debug.json" {
         return include.iter().any(|x| x == "debug");
+    }
+    // Pet configs live in logic/ but are owned by their own system:
+    // excluding "pets" drops logic/pets.json even when "logic" is
+    // included, and including only "pets" still ships it. Pet sounds are
+    // ordinary media files and ship with the media/assets systems.
+    if rel == "logic/pets.json" {
+        return include.iter().any(|x| x == "pets");
     }
     for (id, _label, paths) in EXPORT_SYSTEMS {
         if include.iter().any(|x| x == id) {

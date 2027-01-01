@@ -3081,6 +3081,7 @@ const commandCatalog = [
   ['Pane: Speech Creator — ElevenLabs Voices for Dialogue', '', () => switchPane('speech')],
   ['Pane: Open-World Streaming — Chunked Levels', '', () => switchPane('streaming')],
   ['Debugger: Start Paused Run (breakpoints, step, live variables)', '', () => { switchPane('triggers'); document.getElementById('dbgCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
+  ['Pets: Open Pet & Companion AI (NPC Creator section 4)', '', () => { switchPane('npcs'); document.getElementById('petCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Compile to TriggerGraph', '', () => { switchPane('triggers'); return compileDialogue() }],
   ['Dialogue: Apply to NPC in Scene', '', () => { switchPane('triggers'); return applyDialogueToNpc() }],
@@ -4315,6 +4316,7 @@ async function refreshNpcGlbs() {
 }
 
 async function initNpcPane() {
+  if (typeof initPetPane === 'function') run(initPetPane)()
   if (!npcLoaded) {
     const res = JSON.parse(await invoke('npcs_presets'))
     npcPresets = Array.isArray(res.presets) ? res.presets : []

@@ -13,6 +13,7 @@
   <script defer src="speech.js"></script>
   <script defer src="streaming.js"></script>
   <script defer src="debugger.js"></script>
+  <script defer src="pets.js"></script>
 </head>
 <body>
   <header>
@@ -760,6 +761,75 @@
                 </div>
                 <div id="npcResult" class="npc-result" hidden></div>
               </div>
+            </div>
+            <div class="glass-card" id="petCard">
+              <div class="prof-chart-head"><span>4 · Pet &amp; Companion AI — tame, commands, loyalty, sounds &amp; emotions</span><span id="petStateBadge" class="count-badge">wild</span></div>
+              <p class="npc-hint">Tameable pets that <strong>follow, sit, stay, fetch items, ride vehicles, or attack on command</strong>. Customize loyalty, speed, sounds, reactions and emotions — pets use the same dialogue/quest flags as NPCs (<code>pet_&lt;id&gt;_state</code>, <code>pet_&lt;id&gt;_loyalty</code>, <code>pet_&lt;id&gt;_tamed</code>, <code>pet_&lt;id&gt;_fetched</code>…). Cheap AI (throttled thinking + teleport catch-up) so it stays smooth on weak PCs and laptops.</p>
+              <div class="npc-field-grid">
+                <label class="npc-field"><span>Species Preset</span>
+                  <select id="petPresetSelect"></select>
+                </label>
+                <label class="npc-field"><span>Pet ID</span><input id="petId" value="buddy"></label>
+                <label class="npc-field"><span>Pet Name</span><input id="petName" value="Buddy"></label>
+                <label class="npc-field"><span>Attached NPC ID (optional)</span><input id="petNpcId" placeholder="scene NPC id"></label>
+                <label class="npc-field"><span>Loyalty (0–100)</span><input id="petLoyalty" type="number" min="0" max="100" step="1" value="80"></label>
+                <label class="npc-field"><span>Speed (m/s)</span><input id="petSpeed" type="number" step="0.1" min="0" max="40" value="5.5"></label>
+                <label class="npc-field"><span>Follow Distance (m)</span><input id="petFollowDist" type="number" step="0.1" min="0" max="50" value="2.0"></label>
+                <label class="npc-field"><span>Teleport Catch-up Range (m)</span><input id="petTeleportRange" type="number" step="1" min="0" max="500" value="30"></label>
+                <label class="npc-field"><span>Attack Damage</span><input id="petDamage" type="number" step="0.5" min="0" max="1000" value="10"></label>
+                <label class="npc-field"><span>Attack Range (m)</span><input id="petAttackRange" type="number" step="0.1" min="0" max="100" value="2.0"></label>
+                <label class="npc-field"><span>Attack Cooldown (s)</span><input id="petAttackCd" type="number" step="0.1" min="0.1" max="30" value="1.0"></label>
+                <label class="npc-field"><span>Tame Threshold (0–100)</span><input id="petTameThreshold" type="number" min="0" max="100" step="1" value="70"></label>
+                <label class="npc-field"><span>Tame Gain per Feed (0–100)</span><input id="petTameGain" type="number" min="0" max="100" step="1" value="25"></label>
+                <label class="npc-field"><span>Loyalty Decay /s (×1000)</span><input id="petDecay" type="number" min="0" max="100" step="1" value="4"></label>
+                <label class="npc-field"><span>Tame Item (inventory)</span><input id="petTameItem" value="bone" placeholder="optional"></label>
+                <label class="npc-field"><span>Tame Requires Flag</span><input id="petTameFlag" placeholder="optional quest flag"></label>
+              </div>
+              <div class="npc-checks">
+                <label class="trig-check"><input type="checkbox" id="petTameable" checked><span>Tameable (uncheck = born tame, like robots &amp; dragons)</span></label>
+                <label class="trig-check"><input type="checkbox" id="petCanFetch" checked><span>Can fetch items</span></label>
+                <label class="trig-check"><input type="checkbox" id="petCanRide" checked><span>Can ride vehicles</span></label>
+                <label class="trig-check"><input type="checkbox" id="petCanAttack" checked><span>Can attack on command</span></label>
+              </div>
+              <div class="prof-chart-head"><span>Sounds (media files in your project)</span></div>
+              <div class="npc-field-grid">
+                <label class="npc-field"><span>Idle</span><input id="petSndIdle" placeholder="assets/sounds/dog_idle.wav"></label>
+                <label class="npc-field"><span>Happy</span><input id="petSndHappy" placeholder="assets/sounds/dog_happy.wav"></label>
+                <label class="npc-field"><span>Alert</span><input id="petSndAlert" placeholder="assets/sounds/dog_bark.wav"></label>
+                <label class="npc-field"><span>Attack</span><input id="petSndAttack" placeholder="assets/sounds/dog_bite.wav"></label>
+                <label class="npc-field"><span>Fetch</span><input id="petSndFetch" placeholder="assets/sounds/dog_fetch.wav"></label>
+                <label class="npc-field"><span>Return</span><input id="petSndReturn" placeholder="assets/sounds/dog_return.wav"></label>
+                <label class="npc-field"><span>Sit</span><input id="petSndSit" placeholder="assets/sounds/dog_sit.wav"></label>
+              </div>
+              <div class="prof-chart-head"><span>Reactions (flags for dialogue &amp; quests) &amp; Emotions</span></div>
+              <div class="npc-field-grid">
+                <label class="npc-field"><span>On Tamed Flag</span><input id="petFlagTamed" placeholder="pet_buddy_tamed"></label>
+                <label class="npc-field"><span>On Fetched Flag</span><input id="petFlagFetched" placeholder="pet_buddy_fetched"></label>
+                <label class="npc-field"><span>On Attacked Flag</span><input id="petFlagAttacked" placeholder="pet_buddy_attacked"></label>
+                <label class="npc-field"><span>Happy Above Loyalty (0–100)</span><input id="petHappyAbove" type="number" min="0" max="100" value="75"></label>
+                <label class="npc-field"><span>Scared Below Loyalty (0–100)</span><input id="petScaredBelow" type="number" min="0" max="100" value="30"></label>
+                <label class="npc-field"><span>Hungry Below Trust (0–100)</span><input id="petHungryBelow" type="number" min="0" max="100" value="35"></label>
+              </div>
+              <div class="prof-chart-head"><span>Try Commands (live preview simulation)</span></div>
+              <div class="npc-btn-row">
+                <button type="button" class="mini-btn" id="petBtnFeed">Feed (tame)</button>
+                <button type="button" class="mini-btn" id="petBtnPet">Pet</button>
+                <button type="button" class="mini-btn" id="petBtnFollow">Follow</button>
+                <button type="button" class="mini-btn" id="petBtnSit">Sit</button>
+                <button type="button" class="mini-btn" id="petBtnStay">Stay</button>
+                <button type="button" class="mini-btn" id="petBtnFetch">Fetch Ball</button>
+                <button type="button" class="mini-btn" id="petBtnRide">Ride Vehicle</button>
+                <button type="button" class="mini-btn" id="petBtnAttack">Attack Target</button>
+                <button type="button" class="mini-btn" id="petBtnIgnore">Ignore 20s</button>
+                <button type="button" class="mini-btn" id="petBtnRelease">Release</button>
+              </div>
+              <div id="petSimLog" class="npc-glb-stats">Feed the pet a few times to tame it, then try Follow / Fetch / Attack. The preview runs the exact same brain as the native engine.</div>
+              <div class="npc-btn-row">
+                <button type="button" class="mini-btn" id="petSaveBtn">Save Pet Config (logic/pets.json)</button>
+                <button type="button" class="mini-btn" id="petLoadBtn">Reload Saved Pets</button>
+                <button type="button" class="primary" id="petSpawnBtn">＋ Spawn Pet into Scene</button>
+              </div>
+              <div id="petResult" class="npc-result" hidden></div>
             </div>
           </div>
         </article>

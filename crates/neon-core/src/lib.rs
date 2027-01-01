@@ -30,6 +30,7 @@ pub mod mesh;
 pub mod model;
 pub mod music;
 pub mod npc;
+pub mod pets;
 pub mod playtest;
 pub mod plugins;
 pub mod process;

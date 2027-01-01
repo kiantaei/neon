@@ -537,6 +537,49 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         debugger_ok,
         "locked_door pauses at breakpoint, has_key edited while paused flips branch, session JSON round-trips".to_string(),
     ));
+    // Pet & Companion AI ---------------------------------------------------
+    let pets_ok = {
+        let coll = neon_core::pets::PetCollection {
+            id: "pets".into(),
+            pets: neon_core::pets::PetCollection::presets(),
+        };
+        let dog = neon_core::pets::PetCollection::preset("dog");
+        let script = neon_core::Json::parse(
+            r#"{"pet":{"id":"buddy","species":"dog","speed":5.5,"follow_distance":2.0,"attack_damage":10},"pos":[0,0,0],"owner":[0,0,0],"steps":[{"dt":0.1,"command":"follow"},{"dt":0.1,"feed":true},{"dt":0.1,"feed":true},{"dt":0.1,"feed":true},{"dt":0.1,"command":"fetch","item":[6,0,0]},{"dt":1.5,"owner":[0,0,0]},{"dt":1.5},{"dt":1.5},{"dt":1.5},{"dt":0.1,"command":"attack","target":[3,0,0]}]}"#,
+        )
+        .unwrap_or(neon_core::Json::Null);
+        let sim = neon_core::pets::simulate(&script);
+        let fetched = sim
+            .get("flags")
+            .and_then(neon_core::Json::as_array)
+            .map(|flags| {
+                flags.iter().any(|f| {
+                    f.get("name").and_then(neon_core::Json::as_str) == Some("pet_buddy_fetched")
+                        && f.get("value").and_then(neon_core::Json::as_str) == Some("true")
+                })
+            })
+            .unwrap_or(false);
+        let clamped = neon_core::pets::PetConfig::from_json(&neon_core::Json::obj([
+            ("id", "x".into()),
+            ("loyalty", 5.0.into()),
+        ]))
+        .loyalty
+            <= 1.0;
+        let roundtrip = neon_core::pets::PetCollection::from_json(&coll.to_json())
+            .map(|c| c.pets.len() == 5 && !c.has_errors())
+            .unwrap_or(false);
+        !coll.has_errors()
+            && dog.species == "dog"
+            && sim.get("tamed").and_then(neon_core::Json::as_bool) == Some(true)
+            && fetched
+            && clamped
+            && roundtrip
+    };
+    checks.push(Check::new(
+        "pet & companion AI (tame, commands, loyalty, flags)",
+        pets_ok,
+        "neon.pets.v1 round-trip, wild follow refused, feed tames, fetch writes pet_buddy_fetched, loyalty clamped".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

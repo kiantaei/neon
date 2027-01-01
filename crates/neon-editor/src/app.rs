@@ -3603,7 +3603,12 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             debugger_state,
             debugger_load_config,
             debugger_save_config,
-            debugger_combat_snapshot
+            debugger_combat_snapshot,
+            pets_presets,
+            pets_load_config,
+            pets_save_config,
+            pets_simulate,
+            pet_spawn
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -5219,4 +5224,148 @@ fn debugger_combat_snapshot(state: Editor, fighter_id: String, hp_fraction: f64,
     let flags = debugger_flags_from_json(&flags_json);
     let frac = if hp_fraction.is_finite() { hp_fraction.clamp(0.0, 1.0) as f32 } else { 1.0 };
     Ok(neon_core::visual_debugger::combat_snapshot(&cfg, &fighter_id, frac, &flags).to_compact_string())
+}
+
+// ---------------------------------------------------------------------------
+// Pet & Companion AI pane: presets, project config (logic/pets.json),
+// command simulation preview, and spawning a pet as a real NPC entity.
+// ---------------------------------------------------------------------------
+#[tauri::command]
+fn pets_presets() -> String {
+    let items = neon_core::pets::PetCollection::presets()
+        .iter()
+        .map(|p| p.to_json())
+        .collect();
+    Json::obj([("presets", Json::Array(items))]).to_compact_string()
+}
+#[tauri::command]
+fn pets_load_config(state: Editor) -> Result<String, String> {
+    let rel = "logic/pets.json";
+    match director_load_file(&state, rel) {
+        Some(text) => {
+            let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+            let cfg = neon_core::pets::PetCollection::from_json(&parsed)?;
+            Ok(cfg.to_json().to_pretty_string())
+        }
+        None => Ok(neon_core::pets::PetCollection {
+            id: "pets".into(),
+            pets: neon_core::pets::PetCollection::presets(),
+        }
+        .to_json()
+        .to_pretty_string()),
+    }
+}
+#[tauri::command]
+fn pets_save_config(state: Editor, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cfg = neon_core::pets::PetCollection::from_json(&parsed)?;
+    if cfg.has_errors() {
+        return Err(cfg.validate().join("; "));
+    }
+    let pretty = format!("{}\n", cfg.to_json().to_pretty_string());
+    director_save(&state, "logic/pets.json", &pretty, "pet config")
+}
+#[tauri::command]
+fn pets_simulate(script_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&script_json).map_err(|e| e.to_string())?;
+    Ok(neon_core::pets::simulate(&parsed).to_compact_string())
+}
+/// Spawn a pet into the open scene as a real NPC entity (so it gets a GLB,
+/// model, dialogue and triggers like every other NPC) and record its full
+/// pet config in logic/pets.json plus `pet` metadata on the entity.
+#[tauri::command]
+fn pet_spawn(state: Editor, spec_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&spec_json).map_err(|e| e.to_string())?;
+    let pet_cfg = neon_core::pets::PetConfig::from_json(&parsed);
+    if pet_cfg.id.trim().is_empty() {
+        return Err("Pet needs an id".into());
+    }
+    let coll = neon_core::pets::PetCollection {
+        id: "pets".into(),
+        pets: vec![pet_cfg.clone()],
+    };
+    if coll.has_errors() {
+        return Err(coll.validate().join("; "));
+    }
+    // Build an NPC spec from the pet preset appearance so the pet spawns with
+    // a real model in the scene, using the same dialogue/quest flags.
+    let preset = npc::preset_for("companion");
+    let mut appearance = preset.appearance.clone();
+    appearance.body_type = match pet_cfg.species.as_str() {
+        "cat" => "tiny".into(),
+        "wolf" | "dragon" => "robust".into(),
+        "robot" => "robot".into(),
+        _ => "humanoid".into(),
+    };
+    if pet_cfg.species == "dragon" {
+        appearance.accessory = "wings".into();
+    }
+    let spec = NpcSpec {
+        id: pet_cfg.id.clone(),
+        name: if pet_cfg.name.trim().is_empty() {
+            pet_cfg.id.clone()
+        } else {
+            pet_cfg.name.clone()
+        },
+        role: "pet".into(),
+        behavior: "follow".into(),
+        health: 100.0,
+        speed: pet_cfg.speed,
+        aggro_range: pet_cfg.attack_range,
+        dialogue: format!("{} looks at you expectantly.", pet_cfg.name),
+        source_mode: "scratch_glb".into(),
+        import_glb_path: String::new(),
+        spawn_pos: [0.0, 0.0, 0.0],
+        add_patrol: false,
+        add_trigger: true,
+        appearance,
+    };
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let created = npc::create_and_spawn_npc(&root, &mut sc, &spec)?;
+    // Attach the full pet config to the spawned entity.
+    if let Some(entity) = sc.entities.last_mut() {
+        entity.extra.push(("pet".into(), pet_cfg.to_json()));
+    }
+    if let Some(parent) = scene_abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scene_text = format!("{}\n", sc.to_pretty_string());
+    fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+    ws.scene = Some(sc);
+    ws.scene_cache = None;
+    drop(ws);
+    // Merge into logic/pets.json (replace same-id pet, keep the others).
+    let mut collection = match director_load_file(&state, "logic/pets.json") {
+        Some(text) => {
+            let p = Json::parse(&text).map_err(|e| e.to_string())?;
+            neon_core::pets::PetCollection::from_json(&p)
+                .unwrap_or_else(|_| neon_core::pets::PetCollection::default())
+        }
+        None => neon_core::pets::PetCollection::default(),
+    };
+    if let Some(existing) = collection.pets.iter_mut().find(|p| p.id == pet_cfg.id) {
+        *existing = pet_cfg.clone();
+    } else {
+        collection.pets.push(pet_cfg.clone());
+    }
+    let pretty = format!("{}\n", collection.to_json().to_pretty_string());
+    let saved = director_save(&state, "logic/pets.json", &pretty, "pet config")?;
+    let mut out = created.to_json();
+    out.set("scene_path", scene_rel.into());
+    out.set("scene_text", scene_text.into());
+    out.set("pets_path", "logic/pets.json".into());
+    out.set("pets_saved", saved.into());
+    out.set("pet", pet_cfg.to_json());
+    Ok(out.to_compact_string())
 }
