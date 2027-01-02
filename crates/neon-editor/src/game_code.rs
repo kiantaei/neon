@@ -690,6 +690,7 @@ pub const EXPORT_SYSTEMS: &[(&str, &str, &[&str])] = &[
     ("debug", "Visual Debugger breakpoints & watches (logic/debug.json)", &["logic/debug.json"]),
     ("pets", "Pets & Companions: loyalty, commands, sounds & emotions (logic/pets.json)", &["logic/pets.json"]),
     ("traffic", "Traffic & City Life: lights, cars, crowds & rush hour (logic/traffic.json)", &["logic/traffic.json"]),
+    ("characters", "Player Character Creator: presets & appearance (logic/characters.json)", &["logic/characters.json"]),
 ];
 
 /// True when `rel` (project-relative, forward slashes) belongs to a system
@@ -743,6 +744,14 @@ fn export_allows(rel: &str, include: Option<&[String]>) -> bool {
     // are ordinary media files and ship with the media/assets systems.
     if rel == "logic/traffic.json" {
         return include.iter().any(|x| x == "traffic");
+    }
+    // Player character presets live in logic/ but are owned by their own
+    // system: excluding "characters" drops logic/characters.json even when
+    // "logic" is included, and including only "characters" still ships it.
+    // Portrait/speech media are ordinary media files and ship with the
+    // media/assets systems.
+    if rel == "logic/characters.json" {
+        return include.iter().any(|x| x == "characters");
     }
     for (id, _label, paths) in EXPORT_SYSTEMS {
         if include.iter().any(|x| x == id) {

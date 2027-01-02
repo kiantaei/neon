@@ -1632,6 +1632,7 @@ function switchPane(id) {
   if (id === 'speech') run(initSpeechPane)()
   if (id === 'streaming') run(initStreamingPane)()
   if (id === 'traffic') run(initTrafficPane)()
+  if (id === 'characters') run(initCharacterPane)()
   if (id === 'triggers' && typeof initDebuggerPane === 'function') run(initDebuggerPane)()
   inspector()
   renderF3()
@@ -3082,6 +3083,7 @@ const commandCatalog = [
   ['Pane: Speech Creator — ElevenLabs Voices for Dialogue', '', () => switchPane('speech')],
   ['Pane: Open-World Streaming — Chunked Levels', '', () => switchPane('streaming')],
   ['Pane: Traffic & City Life — Cars, Pedestrians, Crowds & Rush Hour', 'Ctrl+Shift+T', () => switchPane('traffic')],
+  ['Pane: Player Character Creator — Presets, Sliders & Instant Switching', 'Ctrl+Shift+C', () => switchPane('characters')],
   ['Debugger: Start Paused Run (breakpoints, step, live variables)', '', () => { switchPane('triggers'); document.getElementById('dbgCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Pets: Open Pet & Companion AI (NPC Creator section 4)', '', () => { switchPane('npcs'); document.getElementById('petCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
   ['Dialogue: Open Branching Dialogue & Quest Editor', '', () => { switchPane('triggers'); document.getElementById('dqPreset')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }],
@@ -3248,6 +3250,7 @@ document.addEventListener('keydown', e => {
   else if (mod && k === '0') { e.preventDefault(); switchPane('director') }
   else if (mod && e.shiftKey && k === 'g') { e.preventDefault(); switchPane('gameplay') }
   else if (mod && e.shiftKey && k === 't') { e.preventDefault(); switchPane('traffic') }
+  else if (mod && e.shiftKey && k === 'c') { e.preventDefault(); switchPane('characters') }
   else if (e.key === 'F5') { e.preventDefault(); run(actions.play)() }
   else if (e.key === 'F7') { e.preventDefault(); run(actions.buildGame)() }
   else if (e.key === 'F3') { e.preventDefault(); toggleF3() }

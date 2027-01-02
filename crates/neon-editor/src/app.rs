@@ -3613,7 +3613,12 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             traffic_load_config,
             traffic_save_config,
             traffic_simulate,
-            traffic_apply_scene
+            traffic_apply_scene,
+            characters_presets,
+            characters_load_config,
+            characters_save_config,
+            characters_simulate,
+            character_apply_scene
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -5561,5 +5566,137 @@ fn traffic_apply_scene(state: Editor, json_text: String) -> Result<String, Strin
         ("created", Json::Array(created)),
     ]);
     out.set("traffic", collection.to_json());
+    Ok(out.to_compact_string())
+}
+
+/// Player Character Creator (`logic/characters.json`, format
+/// `neon.characters.v1`): sliders for body, face, hair, skin, outfit,
+/// tattoos, scars, and accessories. Characters save as presets, switch
+/// instantly, and the same active character drives gameplay appearance,
+/// dialogue speaker/portrait resolution, and cutscene close-ups.
+#[tauri::command]
+fn characters_presets() -> String {
+    let items = neon_core::characters::CharacterCollection::presets()
+        .iter()
+        .map(|c| c.to_json())
+        .collect();
+    Json::obj([("presets", Json::Array(items))]).to_compact_string()
+}
+
+#[tauri::command]
+fn characters_load_config(state: Editor) -> Result<String, String> {
+    let rel = "logic/characters.json";
+    match director_load_file(&state, rel) {
+        Some(text) => {
+            let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+            let cfg = neon_core::characters::CharacterCollection::from_json(&parsed)?;
+            Ok(cfg.to_json().to_pretty_string())
+        }
+        None => Ok(neon_core::characters::CharacterCollection {
+            id: "characters".into(),
+            active_id: "knight".into(),
+            characters: neon_core::characters::CharacterCollection::presets(),
+        }
+        .to_json()
+        .to_pretty_string()),
+    }
+}
+
+#[tauri::command]
+fn characters_save_config(state: Editor, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cfg = neon_core::characters::CharacterCollection::from_json(&parsed)?;
+    if cfg.has_errors() {
+        return Err(cfg.validate().join("; "));
+    }
+    let pretty = format!("{}\n", cfg.to_json().to_pretty_string());
+    director_save(&state, "logic/characters.json", &pretty, "characters config")
+}
+
+#[tauri::command]
+fn characters_simulate(script_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&script_json).map_err(|e| e.to_string())?;
+    Ok(neon_core::characters::simulate(&parsed).to_compact_string())
+}
+
+/// Spawn (or update) the player entity in the open scene with the active
+/// character's appearance + full config as metadata, and merge the whole
+/// collection into logic/characters.json — so the same character shows up
+/// in gameplay, dialogue, and cutscene close-ups with zero extra wiring.
+#[tauri::command]
+fn character_apply_scene(state: Editor, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let collection = neon_core::characters::CharacterCollection::from_json(&parsed)?;
+    if collection.has_errors() {
+        return Err(collection.validate().join("; "));
+    }
+    let Some(active) = collection.active().cloned() else {
+        return Err("Characters config has no character to apply".into());
+    };
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let name = format!("player_{}", active.id);
+    let handle = name.clone();
+    let meta = active.to_json();
+    let appearance = active.appearance_json();
+    let morph = active.morph_params();
+    let extra = vec![
+        ("character".into(), meta),
+        ("appearance".into(), appearance),
+        ("morph_params".into(), morph),
+        (
+            "portrait_prompt".into(),
+            Json::from(active.portrait_prompt()),
+        ),
+    ];
+    if let Some(entity) = sc.entities.iter_mut().find(|e| e.handle == handle) {
+        entity.name = name.clone();
+        entity.extra = extra;
+    } else {
+        sc.entities.push(neon_core::scene::Entity {
+            handle,
+            name: name.clone(),
+            transform: neon_core::scene::Transform {
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            has_transform: true,
+            extra,
+        });
+    }
+    if let Some(parent) = scene_abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scene_text = format!("{}\n", sc.to_pretty_string());
+    fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+    ws.scene = Some(sc);
+    ws.scene_cache = None;
+    drop(ws);
+    let pretty = format!("{}\n", collection.to_json().to_pretty_string());
+    let saved = director_save(&state, "logic/characters.json", &pretty, "characters config")?;
+    let mut out = Json::obj([
+        ("scene_path", scene_rel.into()),
+        ("scene_text", scene_text.into()),
+        ("characters_path", "logic/characters.json".into()),
+        ("characters_saved", saved.into()),
+        ("entity", name.into()),
+        ("active_id", active.id.clone().into()),
+        ("display_name", active.display_name().to_string().into()),
+        ("description", active.describe().into()),
+        ("portrait_prompt", active.portrait_prompt().into()),
+        ("appearance", active.appearance_json()),
+    ]);
+    out.set("characters", collection.to_json());
     Ok(out.to_compact_string())
 }

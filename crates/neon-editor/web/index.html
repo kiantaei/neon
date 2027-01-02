@@ -15,6 +15,7 @@
   <script defer src="debugger.js"></script>
   <script defer src="pets.js"></script>
   <script defer src="traffic.js"></script>
+  <script defer src="characters.js"></script>
 </head>
 <body>
   <header>
@@ -184,6 +185,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="3" width="6" height="18" rx="1"/><circle cx="12" cy="7" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="17" r="1.4"/></svg>
         <span>Traffic</span>
       </button>
+      <button data-pane="characters" title="Player Character Creator — body, face, hair, skin, outfit, tattoos, scars &amp; accessories (logic/characters.json)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="3.6"/><path d="M5.5 20c1.2-3.4 3.8-5 6.5-5s5.3 1.6 6.5 5"/></svg>
+        <span>Hero</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -264,6 +269,7 @@
           <button data-pane="speech">Speech</button>
           <button data-pane="streaming">Streaming</button>
           <button data-pane="traffic">Traffic</button>
+          <button data-pane="characters">Hero</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1951,6 +1957,290 @@
                 <h4>Agents per streaming chunk</h4>
                 <div id="tcChunkOut" class="gs-preview">Run the simulation to see the per-chunk budget.</div>
                 <div id="tcStatus" class="gs-preview">Traffic &amp; City Life ready.</div>
+              </section>
+            </div>
+          </div>
+        </article>
+        <article id="characters" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Player Character Creator — Body, Face, Hair, Skin, Outfit, Tattoos, Scars &amp; Accessories</h3>
+                <p>Design your hero with sliders, save characters as presets, and switch between them instantly. The SAME active character appears in gameplay, in dialogue (speakers named “player”, “you”, or the character's name resolve to it), and in cutscene close-ups with its portrait description. Everything saves to <code>logic/characters.json</code> and ships in the native export; the preview runs the exact same rules as the C++ engine. Perfect for RPGs and story games.</p>
+              </div>
+              <span id="chBadge" class="pt-badge">hero</span>
+            </div>
+            <div class="glass-grid">
+              <section class="glass-card">
+                <h4>Character &amp; preset</h4>
+                <label>Preset
+                  <select id="chPreset">
+                    <option value="knight">Knight (knight)</option>
+                  </select>
+                </label>
+                <div class="gs-row">
+                  <label>Character ID (saved preset name)
+                    <input id="chId" type="text" value="hero" />
+                  </label>
+                  <label>Display name
+                    <input id="chName" type="text" value="Hero" />
+                  </label>
+                </div>
+                <div class="gs-row">
+                  <label>Dialogue name (blank = display name)
+                    <input id="chDialogueName" type="text" placeholder="Name shown in dialogue" />
+                  </label>
+                  <label>Portrait asset (optional)
+                    <input id="chPortrait" type="text" placeholder="assets/portraits/hero.png" />
+                  </label>
+                </div>
+                <label>Cutscene close-up offset (x,y,z)
+                  <input id="chCloseup" type="text" value="0,0.1,1.6" />
+                </label>
+                <div id="chDescOut" class="gs-preview">Design your hero…</div>
+                <div id="chPortraitOut" class="gs-preview">Portrait prompt…</div>
+                <div class="gs-row">
+                  <button id="chSaveBtn" class="mini-btn primary" type="button">Save preset (becomes active player)</button>
+                  <button id="chLoadBtn" class="mini-btn" type="button">Reload saved characters</button>
+                </div>
+                <div class="gs-row">
+                  <button id="chSpawnBtn" class="mini-btn" type="button">Spawn player into scene</button>
+                  <button id="chTestBtn" class="mini-btn" type="button">Test instant switch + dialogue speakers</button>
+                </div>
+                <div class="gs-row">
+                  <button id="chRandomBtn" class="mini-btn" type="button">Randomize hero</button>
+                  <button id="chResetBtn" class="mini-btn" type="button">Reset to preset</button>
+                </div>
+                <div id="chStatus" class="gs-preview">Character Creator ready.</div>
+                <p class="gs-note">Switching is instant: the active character's appearance, dialogue name, portrait prompt, and <code>player_*</code> flags all follow <code>active_id</code> — no restart, no re-export. NPC speakers are never renamed.</p>
+              </section>
+              <section class="glass-card">
+                <h4>Body</h4>
+                <label>Body type
+                  <select id="chBodyType">
+                    <option value="slender">Slender</option>
+                    <option value="average" selected>Average</option>
+                    <option value="athletic">Athletic</option>
+                    <option value="robust">Robust</option>
+                    <option value="tiny">Tiny</option>
+                  </select>
+                </label>
+                <label>Height <span id="chHeightVal">1.00</span>
+                  <input id="chHeight" type="range" min="0.7" max="1.4" step="0.01" value="1" />
+                </label>
+                <label>Build (slim..heavy) <span id="chBuildVal">50%</span>
+                  <input id="chBuild" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Shoulder width <span id="chShoulderVal">1.00</span>
+                  <input id="chShoulder" type="range" min="0.5" max="1.6" step="0.01" value="1" />
+                </label>
+                <label>Hip width <span id="chHipVal">1.00</span>
+                  <input id="chHip" type="range" min="0.5" max="1.6" step="0.01" value="1" />
+                </label>
+                <label>Muscle <span id="chMuscleVal">40%</span>
+                  <input id="chMuscle" type="range" min="0" max="100" step="1" value="40" />
+                </label>
+                <label>Posture (slouched..upright) <span id="chPostureVal">70%</span>
+                  <input id="chPosture" type="range" min="0" max="100" step="1" value="70" />
+                </label>
+                <h4>Face</h4>
+                <label>Face shape
+                  <select id="chFaceShape">
+                    <option value="oval" selected>Oval</option>
+                    <option value="square">Square</option>
+                    <option value="round">Round</option>
+                    <option value="heart">Heart</option>
+                    <option value="long">Long</option>
+                  </select>
+                </label>
+                <label>Head size <span id="chHeadScaleVal">1.00</span>
+                  <input id="chHeadScale" type="range" min="0.7" max="1.4" step="0.01" value="1" />
+                </label>
+                <label>Jaw width <span id="chJawVal">50%</span>
+                  <input id="chJaw" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Cheekbones <span id="chCheekbonesVal">50%</span>
+                  <input id="chCheekbones" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Brow <span id="chBrowVal">50%</span>
+                  <input id="chBrow" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Nose size <span id="chNoseVal">50%</span>
+                  <input id="chNose" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Eye size <span id="chEyeSizeVal">50%</span>
+                  <input id="chEyeSize" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Eye spacing <span id="chEyeSpacingVal">50%</span>
+                  <input id="chEyeSpacing" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Chin <span id="chChinVal">50%</span>
+                  <input id="chChin" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Ears <span id="chEarsVal">50%</span>
+                  <input id="chEars" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+                <label>Forehead <span id="chForeheadVal">50%</span>
+                  <input id="chForehead" type="range" min="0" max="100" step="1" value="50" />
+                </label>
+              </section>
+              <section class="glass-card">
+                <h4>Skin</h4>
+                <label>Skin tone
+                  <input id="chSkinTone" type="color" value="#d9a680" />
+                </label>
+                <label>Skin roughness <span id="chSkinRoughnessVal">60%</span>
+                  <input id="chSkinRoughness" type="range" min="0" max="100" step="1" value="60" />
+                </label>
+                <label>Freckles <span id="chFrecklesVal">0%</span>
+                  <input id="chFreckles" type="range" min="0" max="100" step="1" value="0" />
+                </label>
+                <label>Blush <span id="chBlushVal">10%</span>
+                  <input id="chBlush" type="range" min="0" max="100" step="1" value="10" />
+                </label>
+                <label>Wrinkles <span id="chWrinklesVal">0%</span>
+                  <input id="chWrinkles" type="range" min="0" max="100" step="1" value="0" />
+                </label>
+                <label>Dirt <span id="chDirtVal">0%</span>
+                  <input id="chDirt" type="range" min="0" max="100" step="1" value="0" />
+                </label>
+                <label>Tan <span id="chTanVal">0%</span>
+                  <input id="chTan" type="range" min="0" max="100" step="1" value="0" />
+                </label>
+                <h4>Hair</h4>
+                <label>Hair style
+                  <select id="chHairStyle">
+                    <option value="bald">Bald</option>
+                    <option value="short" selected>Short</option>
+                    <option value="buzz">Buzz</option>
+                    <option value="long">Long</option>
+                    <option value="ponytail">Ponytail</option>
+                    <option value="bun">Bun</option>
+                    <option value="mohawk">Mohawk</option>
+                    <option value="bob">Bob</option>
+                    <option value="spiky">Spiky</option>
+                    <option value="curly">Curly</option>
+                    <option value="braids">Braids</option>
+                  </select>
+                </label>
+                <label>Hair color
+                  <input id="chHairColor" type="color" value="#402614" />
+                </label>
+                <label>Hair length <span id="chHairLengthVal">40%</span>
+                  <input id="chHairLength" type="range" min="0" max="100" step="1" value="40" />
+                </label>
+                <label>Hair thickness <span id="chHairThicknessVal">60%</span>
+                  <input id="chHairThickness" type="range" min="0" max="100" step="1" value="60" />
+                </label>
+                <label>Facial hair
+                  <select id="chFacialHair">
+                    <option value="none" selected>None</option>
+                    <option value="stubble">Stubble</option>
+                    <option value="beard">Beard</option>
+                    <option value="mustache">Mustache</option>
+                    <option value="goatee">Goatee</option>
+                  </select>
+                </label>
+                <label>Facial hair color
+                  <input id="chFacialHairColor" type="color" value="#402614" />
+                </label>
+              </section>
+              <section class="glass-card">
+                <h4>Outfit</h4>
+                <label>Outfit style
+                  <select id="chOutfitStyle">
+                    <option value="casual" selected>Casual</option>
+                    <option value="armor">Armor</option>
+                    <option value="robe">Robe</option>
+                    <option value="uniform">Uniform</option>
+                    <option value="suit">Suit</option>
+                    <option value="sporty">Sporty</option>
+                    <option value="fantasy">Fantasy</option>
+                    <option value="scifi">Sci-fi</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+                <label>Outfit primary color
+                  <input id="chPrimary" type="color" value="#4d73cc" />
+                </label>
+                <label>Outfit secondary color
+                  <input id="chSecondary" type="color" value="#333340" />
+                </label>
+                <label>Outfit accent color
+                  <input id="chAccent" type="color" value="#e6cc4d" />
+                </label>
+                <label>Outfit pattern
+                  <select id="chOutfitPattern">
+                    <option value="solid" selected>Solid</option>
+                    <option value="striped">Striped</option>
+                    <option value="checked">Checked</option>
+                    <option value="camo">Camo</option>
+                    <option value="trim">Trim</option>
+                  </select>
+                </label>
+                <h4>Tattoos</h4>
+                <label>Tattoo style
+                  <select id="chTattooStyle">
+                    <option value="none" selected>None</option>
+                    <option value="tribal">Tribal</option>
+                    <option value="flame">Flame</option>
+                    <option value="dragon">Dragon</option>
+                    <option value="symbol">Symbol</option>
+                    <option value="band">Band</option>
+                  </select>
+                </label>
+                <label>Tattoo color
+                  <input id="chTattooColor" type="color" value="#1a1a1a" />
+                </label>
+                <label>Tattoo opacity <span id="chTattooOpacityVal">80%</span>
+                  <input id="chTattooOpacity" type="range" min="0" max="100" step="1" value="80" />
+                </label>
+                <label>Tattoo side
+                  <select id="chTattooSide">
+                    <option value="left">Left</option>
+                    <option value="right">Right</option>
+                    <option value="both" selected>Both</option>
+                  </select>
+                </label>
+                <h4>Scars</h4>
+                <label>Scar style
+                  <select id="chScarStyle">
+                    <option value="none" selected>None</option>
+                    <option value="cheek">Cheek</option>
+                    <option value="brow">Brow</option>
+                    <option value="chin">Chin</option>
+                    <option value="multiple">Multiple</option>
+                  </select>
+                </label>
+                <label>Scar opacity <span id="chScarOpacityVal">70%</span>
+                  <input id="chScarOpacity" type="range" min="0" max="100" step="1" value="70" />
+                </label>
+                <h4>Accessories</h4>
+                <label>Accessory
+                  <select id="chAccessory">
+                    <option value="none" selected>None</option>
+                    <option value="glasses">Glasses</option>
+                    <option value="hat">Hat</option>
+                    <option value="cap">Cap</option>
+                    <option value="helmet">Helmet</option>
+                    <option value="earrings">Earrings</option>
+                    <option value="necklace">Necklace</option>
+                    <option value="scarf">Scarf</option>
+                    <option value="hood">Hood</option>
+                    <option value="backpack">Backpack</option>
+                    <option value="visor">Visor</option>
+                    <option value="halo">Halo</option>
+                    <option value="crown">Crown</option>
+                  </select>
+                </label>
+                <label>Accessory color
+                  <input id="chAccessoryColor" type="color" value="#996b4d" />
+                </label>
+                <h4>Voice</h4>
+                <label>Voice pitch <span id="chVoicePitchVal">1.00</span>
+                  <input id="chVoicePitch" type="range" min="0.5" max="2" step="0.01" value="1" />
+                </label>
+                <p class="gs-note">Voice pitch feeds dialogue/cutscene speech. The portrait prompt above is the exact close-up description of this character — paste it into any portrait generator and the face matches gameplay.</p>
               </section>
             </div>
           </div>

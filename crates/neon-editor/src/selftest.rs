@@ -655,6 +655,104 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         traffic_ok,
         "neon.traffic.v1 round-trip, green/amber/red cycle, cars wait at red, crowd flees danger, rush density clamped, far agents sleep".to_string(),
     ));
+    // Player Character Creator ------------------------------------------
+    let characters_ok = {
+        let mut coll = neon_core::characters::CharacterCollection {
+            id: "characters".into(),
+            active_id: "knight".into(),
+            characters: neon_core::characters::CharacterCollection::presets(),
+        };
+        // Instant switch: the active player changes in one call.
+        let switched = coll.set_active("mage") && coll.active().map(|c| c.id == "mage").unwrap_or(false);
+        // Dialogue/cutscene speakers: player aliases resolve to the ACTIVE
+        // character; NPC speakers pass through untouched.
+        let resolved_player = coll.resolve_speaker("player").map(|c| c.id == "mage").unwrap_or(false);
+        let resolved_you = coll.resolve_speaker("YOU").is_some();
+        let npc_untouched = coll.resolve_speaker("Shopkeeper").is_none();
+        // Appearance matches the shared NPC shape used in gameplay.
+        let appearance = coll.active().map(|c| c.appearance_json());
+        let app_ok = appearance
+            .as_ref()
+            .map(|a| {
+                a.get("body_type").and_then(neon_core::Json::as_str) == Some("slender")
+                    && a.get("accessory").and_then(neon_core::Json::as_str) == Some("necklace")
+                    && a.get("weapon").and_then(neon_core::Json::as_str) == Some("none")
+                    && a.get("primary_color").and_then(neon_core::Json::as_array).map(|v| v.len() == 3).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        // Simulate: switch mid-script, patch a slider (clamped), and a
+        // "player" line resolves to whoever is active at that moment.
+        let script = neon_core::Json::parse(
+            r#"{"characters":[{"id":"hero","name":"Hero","body_type":"athletic","outfit_style":"armor"},
+                              {"id":"mage","name":"Mage","body_type":"slender","outfit_style":"robe"}],
+              "active_id":"hero",
+              "steps":[{"dt":0.1,"say":"player"},
+                       {"dt":0.1,"switch_to":"mage","set":{"height":9.0,"jaw_width":0.8},"say":"player"},
+                       {"dt":0.1,"say":"Shopkeeper"}]}"#,
+        )
+        .unwrap_or(neon_core::Json::Null);
+        let sim = neon_core::characters::simulate(&script);
+        let trace = sim.get("trace").and_then(neon_core::Json::as_array);
+        let (first_hero, switched_mage, npc_pass) = trace
+            .map(|tr| {
+                let is_player = |i: usize| {
+                    tr.get(i)
+                        .and_then(|s| s.get("is_player"))
+                        .map(|v| matches!(v, neon_core::Json::Bool(true)))
+                        .unwrap_or(false)
+                };
+                let cid = |i: usize| {
+                    tr.get(i)
+                        .and_then(|s| s.get("character_id"))
+                        .and_then(neon_core::Json::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                (
+                    cid(0) == "hero" && is_player(0),
+                    cid(1) == "mage" && is_player(1),
+                    !is_player(2),
+                )
+            })
+            .unwrap_or((false, false, false));
+        let flags = sim.get("flags").and_then(neon_core::Json::as_array);
+        let flag_ok = flags
+            .map(|f| {
+                f.iter().any(|x| {
+                    x.get("name").and_then(neon_core::Json::as_str) == Some("player_character_mage")
+                        && x.get("value").and_then(neon_core::Json::as_str) == Some("true")
+                })
+            })
+            .unwrap_or(false);
+        // Out-of-range sliders clamp on load instead of breaking the mesh.
+        let clamped = neon_core::characters::CharacterConfig::from_json(
+            &neon_core::Json::parse(r#"{"id":"wild","height":9.0,"build":-3.0,"voice_pitch":99.0}"#)
+                .unwrap_or(neon_core::Json::Null),
+        );
+        let clamp_ok = (clamped.height - 1.4).abs() < 1e-4
+            && clamped.build == 0.0
+            && (clamped.voice_pitch - 2.0).abs() < 1e-4;
+        let roundtrip = neon_core::characters::CharacterCollection::from_json(&coll.to_json())
+            .map(|c| c.characters.len() == 5 && !c.has_errors())
+            .unwrap_or(false);
+        !coll.has_errors()
+            && switched
+            && resolved_player
+            && resolved_you
+            && npc_untouched
+            && app_ok
+            && first_hero
+            && switched_mage
+            && npc_pass
+            && flag_ok
+            && clamp_ok
+            && roundtrip
+    };
+    checks.push(Check::new(
+        "player character creator (presets, sliders, instant switch, speaker resolution)",
+        characters_ok,
+        "neon.characters.v1 round-trip (5 presets), slider clamping, instant set_active switch, player/you speaker resolution with NPCs untouched, appearance shape, simulate flags".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");
