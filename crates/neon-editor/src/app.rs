@@ -3608,7 +3608,12 @@ pub fn launch(workspace_project: Project, cli: Option<PathBuf>, light: bool) -> 
             pets_load_config,
             pets_save_config,
             pets_simulate,
-            pet_spawn
+            pet_spawn,
+            traffic_presets,
+            traffic_load_config,
+            traffic_save_config,
+            traffic_simulate,
+            traffic_apply_scene
         ])
         .run(tauri::generate_context!())
         .map_err(|e| e.to_string())
@@ -5367,5 +5372,194 @@ fn pet_spawn(state: Editor, spec_json: String) -> Result<String, String> {
     out.set("pets_path", "logic/pets.json".into());
     out.set("pets_saved", saved.into());
     out.set("pet", pet_cfg.to_json());
+    Ok(out.to_compact_string())
+}
+
+/// Traffic & City Life (`logic/traffic.json`, format `neon.traffic.v1`):
+/// cars that stop at traffic lights, pedestrians crossing streets, and
+/// crowds that flee danger — fully data-driven, previewed with the exact
+/// rules the native engine runs.
+#[tauri::command]
+fn traffic_presets() -> String {
+    let items = neon_core::traffic::TrafficCollection::presets()
+        .iter()
+        .map(|c| traffic_config_json_pub(c))
+        .collect();
+    Json::obj([("presets", Json::Array(items))]).to_compact_string()
+}
+
+fn traffic_config_json_pub(c: &neon_core::traffic::TrafficConfig) -> Json {
+    // Serialize one config through the collection shape so the editor and
+    // engine agree byte-for-byte on the JSON field names.
+    let coll = neon_core::traffic::TrafficCollection {
+        id: "traffic".into(),
+        configs: vec![c.clone()],
+    };
+    let j = coll.to_json();
+    j.get("traffic")
+        .and_then(Json::as_array)
+        .and_then(|a| a.first().cloned())
+        .unwrap_or(Json::Null)
+}
+
+#[tauri::command]
+fn traffic_load_config(state: Editor) -> Result<String, String> {
+    let rel = "logic/traffic.json";
+    match director_load_file(&state, rel) {
+        Some(text) => {
+            let parsed = Json::parse(&text).map_err(|e| e.to_string())?;
+            let cfg = neon_core::traffic::TrafficCollection::from_json(&parsed)?;
+            Ok(cfg.to_json().to_pretty_string())
+        }
+        None => Ok(neon_core::traffic::TrafficCollection {
+            id: "traffic".into(),
+            configs: neon_core::traffic::TrafficCollection::presets(),
+        }
+        .to_json()
+        .to_pretty_string()),
+    }
+}
+
+#[tauri::command]
+fn traffic_save_config(state: Editor, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let cfg = neon_core::traffic::TrafficCollection::from_json(&parsed)?;
+    if cfg.has_errors() {
+        return Err(cfg.validate().join("; "));
+    }
+    let pretty = format!("{}\n", cfg.to_json().to_pretty_string());
+    director_save(&state, "logic/traffic.json", &pretty, "traffic config")
+}
+
+#[tauri::command]
+fn traffic_simulate(script_json: String) -> Result<String, String> {
+    let parsed = Json::parse(&script_json).map_err(|e| e.to_string())?;
+    Ok(neon_core::traffic::simulate(&parsed).to_compact_string())
+}
+
+/// Spawn traffic-light / lane / crosswalk marker entities into the open scene
+/// (so the city layout lives in the level like everything else) and merge the
+/// full traffic config into logic/traffic.json.
+#[tauri::command]
+fn traffic_apply_scene(state: Editor, json_text: String) -> Result<String, String> {
+    let parsed = Json::parse(&json_text).map_err(|e| e.to_string())?;
+    let collection = neon_core::traffic::TrafficCollection::from_json(&parsed)?;
+    if collection.has_errors() {
+        return Err(collection.validate().join("; "));
+    }
+    if collection.configs.is_empty() {
+        return Err("Traffic config has no city to apply".into());
+    }
+    let mut ws = state.lock().unwrap();
+    let root = ws.project.root().to_path_buf();
+    let scene_rel = resolve_scene_rel(&root);
+    let scene_abs = root.join(&scene_rel);
+    let mut sc = if let Some(existing) = ws.scene.clone() {
+        existing
+    } else if scene_abs.exists() {
+        let txt = fs::read_to_string(&scene_abs).map_err(|e| e.to_string())?;
+        Scene::parse(&txt)?
+    } else {
+        Scene::new("Level")
+    };
+    let mut created: Vec<Json> = Vec::new();
+    let mut n_lights = 0usize;
+    let mut n_lanes = 0usize;
+    let mut n_crosswalks = 0usize;
+    for cfg in &collection.configs {
+        for light in &cfg.lights {
+            let name = format!("traffic_light_{}", light.id);
+            let pos = light.pos;
+            sc.entities.push(neon_core::scene::Entity {
+                handle: format!("traffic_light_{}", light.id),
+                name: name.clone(),
+                transform: neon_core::scene::Transform {
+                    position: pos,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+                has_transform: true,
+                extra: vec![
+                    ("traffic_light".into(), light.to_json()),
+                    ("traffic_config".into(), cfg.id.clone().into()),
+                ],
+            });
+            created.push(Json::obj([
+                ("kind", "traffic_light".into()),
+                ("name", name.into()),
+                ("id", light.id.clone().into()),
+            ]));
+            n_lights += 1;
+        }
+        for lane in &cfg.lanes {
+            let name = format!("traffic_lane_{}", lane.id);
+            let pos = lane.points.first().copied().unwrap_or([0.0; 3]);
+            sc.entities.push(neon_core::scene::Entity {
+                handle: format!("traffic_lane_{}", lane.id),
+                name: name.clone(),
+                transform: neon_core::scene::Transform {
+                    position: pos,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+                has_transform: true,
+                extra: vec![
+                    ("traffic_lane".into(), lane.to_json()),
+                    ("traffic_config".into(), cfg.id.clone().into()),
+                ],
+            });
+            created.push(Json::obj([
+                ("kind", "traffic_lane".into()),
+                ("name", name.into()),
+                ("id", lane.id.clone().into()),
+            ]));
+            n_lanes += 1;
+        }
+        for xw in &cfg.crosswalks {
+            let name = format!("traffic_crosswalk_{}", xw.id);
+            let pos = xw.points.first().copied().unwrap_or([0.0; 3]);
+            sc.entities.push(neon_core::scene::Entity {
+                handle: format!("traffic_crosswalk_{}", xw.id),
+                name: name.clone(),
+                transform: neon_core::scene::Transform {
+                    position: pos,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+                has_transform: true,
+                extra: vec![
+                    ("traffic_crosswalk".into(), xw.to_json()),
+                    ("traffic_config".into(), cfg.id.clone().into()),
+                ],
+            });
+            created.push(Json::obj([
+                ("kind", "traffic_crosswalk".into()),
+                ("name", name.into()),
+                ("id", xw.id.clone().into()),
+            ]));
+            n_crosswalks += 1;
+        }
+    }
+    if let Some(parent) = scene_abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scene_text = format!("{}\n", sc.to_pretty_string());
+    fs::write(&scene_abs, &scene_text).map_err(|e| e.to_string())?;
+    ws.scene = Some(sc);
+    ws.scene_cache = None;
+    drop(ws);
+    let pretty = format!("{}\n", collection.to_json().to_pretty_string());
+    let saved = director_save(&state, "logic/traffic.json", &pretty, "traffic config")?;
+    let mut out = Json::obj([
+        ("scene_path", scene_rel.into()),
+        ("scene_text", scene_text.into()),
+        ("traffic_path", "logic/traffic.json".into()),
+        ("traffic_saved", saved.into()),
+        ("lights", (n_lights as f64).into()),
+        ("lanes", (n_lanes as f64).into()),
+        ("crosswalks", (n_crosswalks as f64).into()),
+        ("created", Json::Array(created)),
+    ]);
+    out.set("traffic", collection.to_json());
     Ok(out.to_compact_string())
 }

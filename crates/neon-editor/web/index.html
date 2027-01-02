@@ -14,6 +14,7 @@
   <script defer src="streaming.js"></script>
   <script defer src="debugger.js"></script>
   <script defer src="pets.js"></script>
+  <script defer src="traffic.js"></script>
 </head>
 <body>
   <header>
@@ -179,6 +180,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
         <span>Streaming</span>
       </button>
+      <button data-pane="traffic" title="Traffic &amp; City Life — cars, pedestrians, crowds &amp; rush hour (logic/traffic.json)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="3" width="6" height="18" rx="1"/><circle cx="12" cy="7" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="17" r="1.4"/></svg>
+        <span>Traffic</span>
+      </button>
       <div class="activity-spacer"></div>
       <button data-action="doctor" title="Run toolchain diagnostics (doctor)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 7-6-14-3 7H2"/></svg>
@@ -258,6 +263,7 @@
           <button data-pane="shadergraph">Shader Graphs</button>
           <button data-pane="speech">Speech</button>
           <button data-pane="streaming">Streaming</button>
+          <button data-pane="traffic">Traffic</button>
           <button data-action="saveImage" id="saveImage" class="pane-action" title="Save viewport as PNG" hidden>Save PNG</button>
           <button data-action="save" id="save" class="pane-action primary-subtle" title="Save file (Ctrl+S)">Save</button>
         </nav>
@@ -1764,6 +1770,187 @@
                 </div>
                 <div id="stChunkList" class="gs-preview">No streaming world yet.</div>
                 <div id="stStatus" class="gs-preview">Split a scene to create a streaming world, then preview which chunks stay loaded around the player.</div>
+              </section>
+            </div>
+          </div>
+        </article>
+        <article id="traffic" hidden>
+          <div class="tool-pane">
+            <div class="tool-pane-head">
+              <div>
+                <h3>Traffic &amp; City Life — Cars, Pedestrians &amp; Crowds</h3>
+                <p>Cars that stop at traffic lights and queue behind each other, pedestrians who wait at the curb and cross on green, and crowds that walk, wait, and flee from danger. You control traffic density, schedules, and rush hour. Agents far from the player sleep inside the streaming chunks, so a huge city stays smooth on weak laptops. Everything saves to <code>logic/traffic.json</code> and ships in the native export; the preview runs the exact same rules as the C++ engine.</p>
+              </div>
+              <span id="tcBadge" class="pt-badge">City life</span>
+            </div>
+            <div class="glass-grid">
+              <section class="glass-card">
+                <h4>City preset</h4>
+                <label>Preset
+                  <select id="tcPreset">
+                    <option value="downtown">Downtown intersection</option>
+                    <option value="rush_hour">Rush hour jam</option>
+                    <option value="night_quiet">Night quiet</option>
+                  </select>
+                </label>
+                <label>Traffic density <span id="tcDensityVal">60%</span>
+                  <input id="tcDensity" type="range" min="0" max="100" step="1" value="60" />
+                </label>
+                <div class="gs-row">
+                  <label>Max cars
+                    <input id="tcMaxCars" type="number" min="0" step="1" value="24" />
+                  </label>
+                  <label>Max pedestrians
+                    <input id="tcMaxPeds" type="number" min="0" step="1" value="40" />
+                  </label>
+                  <label>Max crowd
+                    <input id="tcMaxCrowd" type="number" min="0" step="1" value="60" />
+                  </label>
+                </div>
+                <label>Agent think interval (seconds, higher = cheaper)
+                  <input id="tcThink" type="number" min="0.01" step="0.05" value="0.25" />
+                </label>
+                <p class="gs-note">Hard agent budgets + throttled thinking keep 8 GB laptops smooth. Cars also slow down in rain/snow (<code>weather_slowdown</code> below).</p>
+                <h4>Schedule &amp; rush hour</h4>
+                <div class="gs-row">
+                  <label>Start hour (0-24)
+                    <input id="tcStartHour" type="number" min="0" max="24" step="0.5" value="8" />
+                  </label>
+                  <label>Day length (real seconds per game day)
+                    <input id="tcDayLength" type="number" min="1" step="10" value="24" />
+                  </label>
+                  <label>Weather slowdown (0-1)
+                    <input id="tcWeatherSlowdown" type="number" min="0" max="1" step="0.05" value="0.7" />
+                  </label>
+                </div>
+                <div id="tcRushList"></div>
+                <div class="gs-row">
+                  <button id="tcAddRushBtn" class="mini-btn" type="button">Add rush window</button>
+                </div>
+                <p class="gs-note">Rush windows multiply density (evening rush ×1.8). Windows may wrap past midnight. The <code>city_rush_hour</code> and <code>city_traffic_density</code> flags update live for TriggerGraph and dialogue.</p>
+              </section>
+              <section class="glass-card">
+                <h4>Driving &amp; crowds</h4>
+                <div class="gs-row">
+                  <label>Car following gap (m)
+                    <input id="tcCarGap" type="number" min="0" step="0.5" value="4" />
+                  </label>
+                  <label>Brake distance (m)
+                    <input id="tcBrakeDistance" type="number" min="0" step="1" value="12" />
+                  </label>
+                  <label>Honk interval (s, 0 = silent)
+                    <input id="tcHornInterval" type="number" min="0" step="1" value="8" />
+                  </label>
+                </div>
+                <div class="gs-row">
+                  <label>Pedestrian speed (m/s)
+                    <input id="tcPedSpeed" type="number" min="0" step="0.1" value="1.4" />
+                  </label>
+                  <label>Flee speed multiplier
+                    <input id="tcFleeMult" type="number" min="0" step="0.1" value="2.2" />
+                  </label>
+                  <label>Danger radius (m)
+                    <input id="tcDangerRadius" type="number" min="0" step="1" value="18" />
+                  </label>
+                  <label>Flee memory (s)
+                    <input id="tcFleeMemory" type="number" min="0" step="0.5" value="6" />
+                  </label>
+                </div>
+                <h4>Sounds &amp; flags</h4>
+                <label>Horn sound
+                  <input id="tcHornSound" type="text" placeholder="assets/sounds/city_horn.wav" />
+                </label>
+                <label>Siren sound
+                  <input id="tcSirenSound" type="text" placeholder="assets/sounds/city_siren.wav" />
+                </label>
+                <label>Crowd sound
+                  <input id="tcCrowdSound" type="text" placeholder="assets/sounds/city_crowd.wav" />
+                </label>
+                <div class="gs-row">
+                  <label>Rush-hour flag name
+                    <input id="tcFlagRush" type="text" placeholder="city_rush_hour" />
+                  </label>
+                  <label>Density flag name
+                    <input id="tcFlagDensity" type="text" placeholder="city_traffic_density" />
+                  </label>
+                </div>
+                <h4>Streaming-chunk LOD</h4>
+                <div class="gs-row">
+                  <label>Chunk size (m)
+                    <input id="tcChunkSize" type="number" min="4" step="1" value="64" />
+                  </label>
+                  <label>Active radius (m)
+                    <input id="tcActiveRadius" type="number" min="0" step="1" value="96" />
+                  </label>
+                  <label>Sleep radius (m)
+                    <input id="tcSleepRadius" type="number" min="0" step="1" value="160" />
+                  </label>
+                </div>
+                <p class="gs-note">Agents inside the active radius fully simulate; beyond the sleep radius they freeze at zero decision cost. Keep chunk size in sync with your <code>assets/world/world.json</code> streaming manifest.</p>
+              </section>
+              <section class="glass-card">
+                <h4>Traffic lights</h4>
+                <div id="tcLightList"></div>
+                <div class="gs-row">
+                  <button id="tcAddLightBtn" class="mini-btn" type="button">Add traffic light</button>
+                </div>
+                <p class="gs-note">Cycle = green + amber + red. Give the opposing light a phase offset of green+amber so cross traffic takes turns. Cars stop on amber and red; pedestrians cross only on green man.</p>
+                <h4>Lanes</h4>
+                <div id="tcLaneList"></div>
+                <div class="gs-row">
+                  <button id="tcAddLaneBtn" class="mini-btn" type="button">Add lane</button>
+                </div>
+                <p class="gs-note">The lane's light guards the END of the lane. Loop lanes (ring road / roundabout) wrap back to the start.</p>
+                <h4>Crosswalks</h4>
+                <div id="tcCrosswalkList"></div>
+                <div class="gs-row">
+                  <button id="tcAddCrosswalkBtn" class="mini-btn" type="button">Add crosswalk</button>
+                </div>
+              </section>
+              <section class="glass-card">
+                <h4>Run the city simulation</h4>
+                <div class="gs-row">
+                  <label>Player X
+                    <input id="tcPlayerX" type="number" step="1" value="0" />
+                  </label>
+                  <label>Player Z
+                    <input id="tcPlayerZ" type="number" step="1" value="0" />
+                  </label>
+                  <label>Weather
+                    <select id="tcWeather">
+                      <option value="">Clear</option>
+                      <option value="rain">Rain (cars slow down)</option>
+                      <option value="snow">Snow (cars slow down)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="gs-row">
+                  <label>Steps
+                    <input id="tcSimSteps" type="number" min="1" step="10" value="120" />
+                  </label>
+                  <label>Step dt (s)
+                    <input id="tcSimDt" type="number" min="0.01" step="0.05" value="0.1" />
+                  </label>
+                  <label>Drop danger mid-run
+                    <input id="tcDangerOn" type="checkbox" />
+                  </label>
+                  <label>Danger X
+                    <input id="tcDangerX" type="number" step="1" value="0" />
+                  </label>
+                  <label>Danger Z
+                    <input id="tcDangerZ" type="number" step="1" value="-9" />
+                  </label>
+                </div>
+                <div class="gs-row">
+                  <button id="tcRunBtn" class="mini-btn primary" type="button">Run simulation</button>
+                  <button id="tcSaveBtn" class="mini-btn" type="button">Save to logic/traffic.json</button>
+                  <button id="tcLoadBtn" class="mini-btn" type="button">Reload saved config</button>
+                  <button id="tcApplyBtn" class="mini-btn" type="button">Place markers in open scene</button>
+                </div>
+                <div id="tcSimOut" class="gs-preview">Press Run simulation to watch cars wait at lights, pedestrians cross, and the crowd scatter when danger drops.</div>
+                <h4>Agents per streaming chunk</h4>
+                <div id="tcChunkOut" class="gs-preview">Run the simulation to see the per-chunk budget.</div>
+                <div id="tcStatus" class="gs-preview">Traffic &amp; City Life ready.</div>
               </section>
             </div>
           </div>

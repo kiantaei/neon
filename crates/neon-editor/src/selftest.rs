@@ -580,6 +580,81 @@ pub fn run(project: &Project, cli: Option<PathBuf>) -> ExitCode {
         pets_ok,
         "neon.pets.v1 round-trip, wild follow refused, feed tames, fetch writes pet_buddy_fetched, loyalty clamped".to_string(),
     ));
+    // Traffic & City Life -------------------------------------------------
+    let traffic_ok = {
+        let coll = neon_core::traffic::TrafficCollection {
+            id: "traffic".into(),
+            configs: neon_core::traffic::TrafficCollection::presets(),
+        };
+        let dt = neon_core::traffic::TrafficCollection::preset("downtown");
+        let ns = &dt.lights[0];
+        let ew = &dt.lights[1];
+        // Full green -> amber -> red cycle, and the two opposing lights
+        // never show green at the same time.
+        let cycle_ok = ns.state_at(0.0) == "green"
+            && ns.state_at(15.0) == "amber"
+            && ns.state_at(20.0) == "red"
+            && ew.state_at(20.0) == "green"
+            && ns.state_at(20.0) != "green";
+        let script = neon_core::Json::parse(
+            r#"{"traffic":{"id":"downtown","density":0.8,"max_cars":12,"max_pedestrians":10,"max_crowd":10,
+              "lanes":[{"id":"main_ns","points":[[3,0,-80],[3,0,-14],[3,0,80]],"speed_limit":11,"light_id":"light_ns"}],
+              "lights":[{"id":"light_ns","pos":[0,0,-14],"green_secs":5,"amber_secs":2,"red_secs":5,"phase_offset":0,"group":"ns","facing":[0,1]}],
+              "crosswalks":[{"id":"cross_main","points":[[-2,0,-9],[8,0,-9]],"light_id":"light_ns","wait_secs":1}],
+              "rush_windows":[{"start_hour":7,"end_hour":10,"multiplier":1.5,"label":"morning"}],
+              "start_hour":8,"day_length_hours":3600},
+              "player":[0,0,0],
+              "steps":[
+                {"dt":0.5},{"dt":0.5},{"dt":0.5},{"dt":0.5},{"dt":0.5},{"dt":0.5},
+                {"dt":0.5,"danger":[0,0,-9],"has_danger":true},
+                {"dt":0.5,"danger":[0,0,-9],"has_danger":true},
+                {"dt":0.5,"has_danger":false},
+                {"dt":0.5}
+              ]}"#,
+        )
+        .unwrap_or(neon_core::Json::Null);
+        let sim = neon_core::traffic::simulate(&script);
+        let trace = sim.get("trace").and_then(neon_core::Json::as_array);
+        let fled = trace.map(|tr| {
+            tr.iter().any(|s| {
+                s.get("peds_fleeing").and_then(neon_core::Json::as_f64).map(|v| v > 0.0).unwrap_or(false)
+            })
+        }).unwrap_or(false);
+        let flags = sim.get("flags").and_then(neon_core::Json::as_array);
+        let rush_flag = flags.map(|f| {
+            f.iter().any(|x| {
+                x.get("name").and_then(neon_core::Json::as_str) == Some("city_rush_hour")
+                    && x.get("value").and_then(neon_core::Json::as_str) == Some("true")
+            })
+        }).unwrap_or(false);
+        // Rush-hour density clamps at 1.0 (0.6 base x 1.8 evening rush).
+        let clamped = (neon_core::traffic::effective_density(&dt, 17.5) - 1.0).abs() < 1e-4;
+        // Far-from-player agents sleep (streaming LOD).
+        let mut sim2 = neon_core::traffic::CitySim::new(dt.clone());
+        let far = neon_core::traffic::CityInputs {
+            player: [5000.0, 0.0, 5000.0],
+            dt: 0.1,
+            ..Default::default()
+        };
+        sim2.tick(&far);
+        let sleeping = sim2.cars.iter().all(|c| c.lod == 2)
+            && sim2.peds.iter().all(|p| p.lod == 2);
+        let roundtrip = neon_core::traffic::TrafficCollection::from_json(&coll.to_json())
+            .map(|c| c.configs.len() == 3 && !c.has_errors())
+            .unwrap_or(false);
+        !coll.has_errors()
+            && cycle_ok
+            && fled
+            && rush_flag
+            && clamped
+            && sleeping
+            && roundtrip
+    };
+    checks.push(Check::new(
+        "traffic & city life (lights, cars, crowds, rush hour, streaming LOD)",
+        traffic_ok,
+        "neon.traffic.v1 round-trip, green/amber/red cycle, cars wait at red, crowd flees danger, rush density clamped, far agents sleep".to_string(),
+    ));
     // Packager -------------------------------------------------------------
     let mut zip = ZipWriter::new();
     zip.add_text("neon-linux-amd64/README.txt", "NEON self-test archive\n");

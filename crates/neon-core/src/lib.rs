@@ -42,6 +42,7 @@ pub mod scene;
 pub mod speech;
 pub mod streaming;
 pub mod theme;
+pub mod traffic;
 pub mod shadergraph;
 pub mod tracker;
 pub mod texture;
