@@ -13,7 +13,7 @@ tooling never re-implements engine behaviour.
 | Module | Responsibility | CLI surface |
 | --- | --- | --- |
 | `engine/core` | Types, assertions, logging, configuration, math, platform files/time/process queries | `neon doctor` |
-| `engine/memory` | System, fixed-block pool, stack, and linear allocators with balanced accounting | reported by diagnostics APIs |
+| `engine/memory` | Lock-free stats, size-class recycling cache, segregated pools, coalescing free-list arena, growable linear/stack arenas, RAM/core auto-tuning (LowRam/Balanced/HighPerformance) — see `docs/MEMORY.md` | reported by diagnostics APIs |
 | `engine/ecs` | Generation-checked entities, sparse-set component stores, views, and update systems | used by the validation sample |
 | `engine/jobs` | Worker pool, futures, parallel loops, and dependency-aware task scheduling | exercised by `neon profile --cpu` |
 | `engine/events` | Typed synchronous subscriptions with safe unsubscription | library API |
